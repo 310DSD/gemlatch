@@ -1,0 +1,1406 @@
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::fs::{self, File, Permissions};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+
+use grep_regex::RegexMatcher;
+use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
+use ignore::{WalkBuilder, overrides::OverrideBuilder};
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use quote::{ToTokens, quote};
+use regex::Regex;
+use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, model::*, service::RequestContext};
+use schemars::JsonSchema;
+use serde::{Deserialize, de::DeserializeOwned};
+use similar::TextDiff;
+use tempfile::NamedTempFile;
+use tokio_util::sync::CancellationToken;
+
+use crate::exec::AllowlistExecutor;
+use crate::guard::{ExecutionGuard, HARD_TIMEOUT_MS, truncate_utf8};
+use crate::sandbox::SandboxPath;
+use crate::snapshot::SnapshotManager;
+use crate::state::WorkspaceLedger;
+
+pub const TOOL_RESPONSE_BYTES: usize = 32768;
+const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const TRUNCATED: &str = "\n[output truncated at 32KiB; narrow the requested range/subpath]";
+const EXCLUDED: &[&str] = &[".git", ".mcp-trash", "target", "node_modules"];
+type ToolError = Box<dyn std::error::Error + Send + Sync>;
+type ToolResult<T> = Result<T, ToolError>;
+
+pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides sandboxed access to a local Rust workspace. Start with workspace_snapshot or code_outline to understand structure, use code_search and batch_read to inspect targeted line ranges in one call, combine edits into a single safe_patch (passing verify='cargo_check' after Rust edits to get diff and compiler diagnostics in one round-trip), and use rollback_last to undo any change.";
+
+pub fn tool_definitions() -> Vec<Tool> {
+    fn definition<A: JsonSchema>(
+        name: &'static str,
+        description: &'static str,
+        read_only: bool,
+    ) -> Tool {
+        let schema = schemars::schema_for!(A).to_value();
+        Tool::new(
+            name,
+            description,
+            schema
+                .as_object()
+                .expect("argument schema is an object")
+                .clone(),
+        )
+        .with_annotations(
+            ToolAnnotations::new()
+                .read_only(read_only)
+                .destructive(!read_only),
+        )
+    }
+    static DEFINITIONS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
+        vec![
+            definition::<WorkspaceSnapshotArgs>(
+                "workspace_snapshot",
+                "Read a bounded workspace tree, scoped git status/diff and recent workspace ledger.",
+                true,
+            ),
+            definition::<CodeOutlineArgs>(
+                "code_outline",
+                "Read Rust modules, types and function signatures with source line numbers.",
+                true,
+            ),
+            definition::<CodeSearchArgs>(
+                "code_search",
+                "Search workspace text by regex, optional glob/subpath and bounded context.",
+                true,
+            ),
+            definition::<BatchReadArgs>(
+                "batch_read",
+                "Read up to 8 targeted file fragments with 1-based inclusive line ranges.",
+                true,
+            ),
+            definition::<SafePatchArgs>(
+                "safe_patch",
+                "Apply exact-match edits with a recovery snapshot and unified diff; use verify='cargo_check' after Rust edits. A failed verification keeps edits for rollback_last.",
+                false,
+            ),
+            definition::<ScopedExecArgs>(
+                "scoped_exec",
+                "Run a configured allowlist preset without a shell; accepts only permitted arguments and bounded execution/output.",
+                false,
+            ),
+            definition::<RollbackLastArgs>(
+                "rollback_last",
+                "Restore the most recent recovery snapshot or a specified snapshot_id. The previous compiler check becomes stale.",
+                false,
+            ),
+        ]
+    });
+    DEFINITIONS.clone()
+}
+
+/// Every stateless HTTP request shares the same workspace, mutation lock and guard.
+#[derive(Clone)]
+pub struct McpServer {
+    core: Arc<AgentTools>,
+    guard: ExecutionGuard,
+    next_call: Arc<AtomicU64>,
+}
+
+struct ActiveCall {
+    guard: ExecutionGuard,
+    id: String,
+    cancel: CancellationToken,
+}
+
+impl Drop for ActiveCall {
+    fn drop(&mut self) {
+        // Also runs if rmcp drops the handler future; do not leak registry entries
+        // or leave a detached verifier running after its HTTP call has gone away.
+        self.cancel.cancel();
+        self.guard.remove(&self.id);
+    }
+}
+
+impl McpServer {
+    pub fn new(core: AgentTools, guard: ExecutionGuard) -> Self {
+        Self {
+            core: Arc::new(core),
+            guard,
+            next_call: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    pub fn execution_guard(&self) -> ExecutionGuard {
+        self.guard.clone()
+    }
+
+    async fn guarded_call(
+        &self,
+        request: CallToolRequestParams,
+        client_cancel: CancellationToken,
+    ) -> Result<CallToolResponse, McpError> {
+        if !tool_definitions()
+            .iter()
+            .any(|tool| tool.name == request.name)
+        {
+            return Err(McpError::new(
+                ErrorCode::METHOD_NOT_FOUND,
+                "unknown tool",
+                None,
+            ));
+        }
+        // JSON-RPC request IDs can be reused by different stateless clients.
+        let id = format!("tool-{}", self.next_call.fetch_add(1, Ordering::Relaxed));
+        let cancel = client_cancel.child_token();
+        let _active = ActiveCall {
+            guard: self.guard.clone(),
+            id: id.clone(),
+            cancel: cancel.clone(),
+        };
+        let core = self.core.clone();
+        let worker_cancel = cancel.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let output = self.guard.run_with_guard(id, HARD_TIMEOUT_MS, async move {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Ok("[ERROR] execution was cancelled".to_owned()),
+                output = async move {
+                    // Filesystem/AST work must not block the timer or /abort on
+                    // a Tokio runtime thread. Blocking I/O cancellation remains
+                    // cooperative; commit's non-awaiting atomic section finishes
+                    // consistently rather than being interrupted mid-rename.
+                    tokio::task::spawn_blocking(move || runtime.block_on(async move {
+                        tokio::select! {
+                            biased;
+                            _ = worker_cancel.cancelled() => Ok("[ERROR] execution was cancelled".to_owned()),
+                            output = dispatch_tool(core, request, worker_cancel.clone()) => output,
+                        }
+                    })).await.map_err(|_| McpError::internal_error("tool worker failed", None))?
+                } => output,
+            }
+        }).await;
+        let text = match output {
+            Ok(text) => text?,
+            Err(error) => {
+                format!("[ERROR] {error}; inspect workspace_snapshot before retrying a mutation")
+            }
+        };
+        let content = vec![ContentBlock::text(text.clone())];
+        let result = if text.starts_with("[ERROR]") {
+            CallToolResult::error(content)
+        } else {
+            CallToolResult::success(content)
+        };
+        Ok(result.into())
+    }
+}
+
+fn arguments<A: DeserializeOwned>(arguments: Option<JsonObject>) -> Result<A, McpError> {
+    serde_json::from_value(serde_json::Value::Object(arguments.unwrap_or_default()))
+        .map_err(|error| McpError::invalid_params(error.to_string(), None))
+}
+
+async fn dispatch_tool(
+    core: Arc<AgentTools>,
+    request: CallToolRequestParams,
+    cancel: CancellationToken,
+) -> Result<String, McpError> {
+    let args = request.arguments;
+    Ok(match request.name.as_ref() {
+        "workspace_snapshot" => bounded(
+            core.workspace_snapshot_inner(arguments(args)?, &cancel)
+                .await,
+        ),
+        "code_outline" => bounded(core.code_outline_inner(arguments(args)?, &cancel)),
+        "code_search" => bounded(core.code_search_inner(arguments(args)?, &cancel)),
+        "batch_read" => bounded(core.batch_read_inner(arguments(args)?, &cancel)),
+        "safe_patch" => core.safe_patch(arguments(args)?, cancel).await,
+        "scoped_exec" => core.scoped_exec(arguments(args)?, cancel).await,
+        "rollback_last" => core.rollback_last(arguments(args)?).await,
+        _ => {
+            return Err(McpError::new(
+                ErrorCode::METHOD_NOT_FOUND,
+                "unknown tool",
+                None,
+            ));
+        }
+    })
+}
+
+impl ServerHandler for McpServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_protocol_version(ProtocolVersion::V_2025_11_25)
+            .with_server_info(Implementation::new("gemlatch", env!("CARGO_PKG_VERSION")))
+            .with_instructions(SERVER_INSTRUCTIONS)
+    }
+
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Owned(vec![
+            ProtocolVersion::V_2025_11_25,
+            ProtocolVersion::V_2025_03_26,
+        ])
+    }
+
+    async fn list_tools(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        Ok(ListToolsResult::with_all_items(tool_definitions()))
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        tool_definitions()
+            .into_iter()
+            .find(|tool| tool.name == name)
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        self.guarded_call(request, context.ct).await
+    }
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceSnapshotArgs {
+    pub subpath: Option<String>,
+    pub depth: Option<u8>,
+    pub max_entries: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CodeOutlineArgs {
+    pub subpath: Option<String>,
+    pub max_files: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CodeSearchArgs {
+    pub pattern: String,
+    pub subpath: Option<String>,
+    pub glob: Option<String>,
+    pub context: Option<u8>,
+    pub max_hits: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReadItem {
+    pub path: String,
+    pub start_line: Option<usize>,
+    pub end_line: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BatchReadArgs {
+    pub items: Vec<ReadItem>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PatchEdit {
+    pub path: String,
+    pub old_str: String,
+    pub new_str: String,
+    pub expect: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SafePatchArgs {
+    pub edits: Vec<PatchEdit>,
+    pub verify: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScopedExecArgs {
+    pub preset: String,
+    pub args: Option<Vec<String>>,
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RollbackLastArgs {
+    pub snapshot_id: Option<String>,
+}
+
+/// Transport-independent B-2 core. B-3 can share one instance for all MCP calls.
+/// The mutation lock spans patch -> verify -> ledger and also serializes exec /
+/// rollback. Each file is replaced atomically; a failed batch compensates all
+/// files it already replaced. Snapshots remain available after a process crash.
+pub struct AgentTools {
+    sandbox: SandboxPath,
+    snapshots: SnapshotManager,
+    executor: AllowlistExecutor,
+    ledger: Mutex<WorkspaceLedger>,
+    mutation: tokio::sync::Mutex<()>,
+}
+
+impl AgentTools {
+    pub fn new(root: impl AsRef<Path>, allowlist: impl AsRef<Path>) -> ToolResult<Self> {
+        let root = root.as_ref();
+        // Fail closed before the caller can expose any tool endpoint.
+        let executor = AllowlistExecutor::load(root, allowlist)?;
+        Ok(Self {
+            sandbox: SandboxPath::new(root)?,
+            snapshots: SnapshotManager::new(root)?,
+            executor,
+            ledger: Mutex::new(WorkspaceLedger::load(root)?),
+            mutation: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    pub async fn workspace_snapshot(&self, args: WorkspaceSnapshotArgs) -> String {
+        bounded(
+            self.workspace_snapshot_inner(args, &CancellationToken::new())
+                .await,
+        )
+    }
+
+    async fn workspace_snapshot_inner(
+        &self,
+        args: WorkspaceSnapshotArgs,
+        cancel: &CancellationToken,
+    ) -> ToolResult<String> {
+        let _operation = self.mutation.lock().await;
+        let path = self.resolve_path(args.subpath.as_deref().unwrap_or("."))?;
+        let depth = usize::from(args.depth.unwrap_or(3));
+        let max_entries = args.max_entries.unwrap_or(500);
+        let mut builder = walk(&path);
+        builder.max_depth(Some(depth));
+        let mut tree = format!("[WORKSPACE TREE] {}\n", self.relative(&path));
+        let mut count = 0;
+        let mut folded = false;
+        for entry in builder.build() {
+            if cancel.is_cancelled() {
+                return Err(problem("execution was cancelled"));
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    tree.push_str(&format!("[walk warning] {error}\n"));
+                    continue;
+                }
+            };
+            if entry.depth() == 0 {
+                if path.is_file() {
+                    tree.push_str(&format!("{}\n", entry.file_name().to_string_lossy()));
+                }
+                continue;
+            }
+            if count >= max_entries || tree.len() >= 19 * 1024 {
+                folded = true;
+                break;
+            }
+            let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
+            tree.push_str(&format!(
+                "{}{}{}{}\n",
+                "  ".repeat(entry.depth().saturating_sub(1)),
+                entry.file_name().to_string_lossy(),
+                if is_dir { "/" } else { "" },
+                if is_dir && entry.depth() == depth {
+                    " … [depth folded]"
+                } else {
+                    ""
+                },
+            ));
+            count += 1;
+        }
+        if depth == 0 && path.is_dir() {
+            folded = true;
+        }
+        if folded {
+            tree.push_str("[entries folded; narrow subpath or increase depth/max_entries]\n");
+        }
+        let tree = truncate_utf8(&tree, 20 * 1024, "\n[tree folded; narrow subpath]");
+        let mut git = String::new();
+        // A workspace can be a subdirectory of a repository. The pathspec
+        // below always limits status/diff to this workspace, not its siblings.
+        if self
+            .sandbox
+            .root()
+            .ancestors()
+            .any(|path| path.join(".git").exists())
+        {
+            for (label, args) in [
+                ("git status --short", vec!["status", "--short", "--", "."]),
+                ("git diff --stat", vec!["diff", "--stat", "--", "."]),
+            ] {
+                let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
+                git.push_str(&format!("\n[{label}]\n"));
+                let output = match self.executor.validate_readonly("git_readonly", &args) {
+                    Ok(()) => match self
+                        .executor
+                        .execute("git_readonly", &args, Some(2000), cancel.clone())
+                        .await
+                    {
+                        Ok(result) if result.passed() => result.output,
+                        Ok(result) => format!("[git unavailable] {}", result.render()),
+                        Err(error) => format!("[git unavailable] {error}"),
+                    },
+                    Err(error) => format!("[git unavailable] {error}"),
+                };
+                git.push_str(&truncate_utf8(&output, 4800, "\n[git output truncated]"));
+                git.push('\n');
+            }
+        }
+        let summary = self.ledger.lock().map_err(poisoned)?.render_summary();
+        // Explicitly reserve the tail for the ledger, even on a huge tree/diff.
+        Ok(format!("{tree}{git}\n{summary}"))
+    }
+
+    pub fn code_outline(&self, args: CodeOutlineArgs) -> String {
+        bounded(self.code_outline_inner(args, &CancellationToken::new()))
+    }
+
+    fn code_outline_inner(
+        &self,
+        args: CodeOutlineArgs,
+        cancel: &CancellationToken,
+    ) -> ToolResult<String> {
+        let path = self.resolve_path(args.subpath.as_deref().unwrap_or("."))?;
+        let max_files = args.max_files.unwrap_or(40);
+        let mut output = String::new();
+        let mut count = 0;
+        for entry in walk(&path).build() {
+            if cancel.is_cancelled() {
+                return Err(problem("execution was cancelled"));
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    output.push_str(&format!("[walk warning] {error}\n"));
+                    continue;
+                }
+            };
+            if !entry.file_type().is_some_and(|kind| kind.is_file())
+                || entry.path().extension().is_none_or(|ext| ext != "rs")
+            {
+                continue;
+            }
+            if count >= max_files || output.len() >= TOOL_RESPONSE_BYTES {
+                output.push_str("[files folded; narrow subpath or increase max_files]\n");
+                break;
+            }
+            let safe_path = self.sandbox.resolve_existing(entry.path())?;
+            let relative = self.relative(&safe_path);
+            let source = match read_text(&safe_path) {
+                Ok(text) => text,
+                Err(error) => {
+                    output.push_str(&format!("{relative}: [read warning] {error}\n"));
+                    continue;
+                }
+            };
+            let mut signatures = Vec::new();
+            match syn::parse_file(&source) {
+                Ok(ast) => outline_items(&ast.items, &mut signatures),
+                Err(error) => {
+                    signatures.push(format!(
+                        "[syntax-fallback] {}",
+                        clip_chars(&error.to_string(), 120)
+                    ));
+                    outline_fallback(&source, &mut signatures);
+                }
+            }
+            output.push_str(&format!("{relative}: {}\n", signatures.join(" | ")));
+            count += 1;
+        }
+        if count == 0 && output.is_empty() {
+            output.push_str("(no Rust files)\n");
+        }
+        Ok(output)
+    }
+
+    pub fn code_search(&self, args: CodeSearchArgs) -> String {
+        bounded(self.code_search_inner(args, &CancellationToken::new()))
+    }
+
+    fn code_search_inner(
+        &self,
+        args: CodeSearchArgs,
+        cancel: &CancellationToken,
+    ) -> ToolResult<String> {
+        let path = self.resolve_path(args.subpath.as_deref().unwrap_or("."))?;
+        let matcher = RegexMatcher::new(&args.pattern)?;
+        let context = usize::from(args.context.unwrap_or(2));
+        let max_hits = args.max_hits.unwrap_or(60);
+        let filter = if let Some(glob) = &args.glob {
+            if glob.starts_with('!') || glob.is_empty() {
+                return Err(problem("glob must be a nonempty positive glob"));
+            }
+            let mut builder = OverrideBuilder::new(self.sandbox.root());
+            builder.add(glob)?;
+            Some(builder.build()?)
+        } else {
+            None
+        };
+        let mut output = String::new();
+        let mut hits = 0;
+        let mut limited = max_hits == 0;
+        for entry in walk(&path).build() {
+            if cancel.is_cancelled() {
+                return Err(problem("execution was cancelled"));
+            }
+            if hits >= max_hits || output.len() >= TOOL_RESPONSE_BYTES {
+                limited = true;
+                break;
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    output.push_str(&format!("[walk warning] {error}\n"));
+                    continue;
+                }
+            };
+            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+                continue;
+            }
+            if filter
+                .as_ref()
+                .is_some_and(|filter| !filter.matched(entry.path(), false).is_whitelist())
+            {
+                continue;
+            }
+            let safe_path = self.sandbox.resolve_existing(entry.path())?;
+            let mut sink = SearchSink::new(max_hits - hits, context);
+            let result = SearcherBuilder::new()
+                .line_number(true)
+                .before_context(context)
+                .after_context(context)
+                .binary_detection(BinaryDetection::quit(b'\0'))
+                .heap_limit(Some(MAX_FILE_BYTES as usize))
+                .build()
+                .search_path(&matcher, &safe_path, &mut sink);
+            if let Err(error) = result {
+                output.push_str(&format!(
+                    "{}: [search warning] {error}\n",
+                    self.relative(&safe_path)
+                ));
+                continue;
+            }
+            if sink.binary {
+                continue;
+            }
+            let relative = self.relative(&safe_path);
+            for (line, text) in sink.rows {
+                output.push_str(&format!("{relative}:{line}: {text}\n"));
+                if output.len() >= TOOL_RESPONSE_BYTES {
+                    limited = true;
+                    break;
+                }
+            }
+            hits += sink.hits;
+            limited |= sink.limited;
+        }
+        if limited {
+            output.push_str("[hits/output limited; narrow pattern or subpath]\n");
+        }
+        if hits == 0 && output.is_empty() {
+            output.push_str("(no matches)\n");
+        }
+        Ok(output)
+    }
+
+    pub fn batch_read(&self, args: BatchReadArgs) -> String {
+        bounded(self.batch_read_inner(args, &CancellationToken::new()))
+    }
+
+    fn batch_read_inner(
+        &self,
+        args: BatchReadArgs,
+        cancel: &CancellationToken,
+    ) -> ToolResult<String> {
+        if args.items.len() > 8 {
+            return Err(problem("batch_read accepts at most 8 fragments"));
+        }
+        let mut output = String::new();
+        for item in args.items {
+            if cancel.is_cancelled() {
+                return Err(problem("execution was cancelled"));
+            }
+            let path = self.resolve_path(&item.path)?;
+            let text = read_text(&path)?;
+            let lines = text.lines().collect::<Vec<_>>();
+            let start = item.start_line.unwrap_or(1);
+            if start == 0 || item.end_line.is_some_and(|end| end < start) {
+                return Err(problem(
+                    "line ranges must be 1-based with end_line >= start_line",
+                ));
+            }
+            let end = item.end_line.unwrap_or(lines.len()).min(lines.len());
+            output.push_str(&format!(
+                "=== {} [Lines {start}-{end} / {}] ===\n",
+                self.relative(&path),
+                lines.len()
+            ));
+            if start > end {
+                output.push_str("(no lines in requested range)\n");
+            }
+            for (index, line) in lines.iter().enumerate().take(end).skip(start - 1) {
+                output.push_str(&format!("L{}: {line}\n", index + 1));
+                if output.len() > TOOL_RESPONSE_BYTES {
+                    return Ok(output);
+                }
+            }
+        }
+        Ok(output)
+    }
+
+    pub async fn safe_patch(&self, args: SafePatchArgs, cancel: CancellationToken) -> String {
+        bounded(self.safe_patch_inner(args, cancel).await)
+    }
+
+    async fn safe_patch_inner(
+        &self,
+        args: SafePatchArgs,
+        cancel: CancellationToken,
+    ) -> ToolResult<String> {
+        let _operation = self.mutation.lock().await;
+        if cancel.is_cancelled() {
+            return Err(problem("patch cancelled; no files changed"));
+        }
+        if let Some(preset) = &args.verify {
+            self.executor.validate_verify(preset)?;
+        }
+        // No await inside preflight/commit: dropping a cancelled MCP future
+        // cannot strand a partially applied batch between rename operations.
+        let (snapshot_id, diff) = self.commit_patch(args.edits, &cancel)?;
+        let mut suffix = String::new();
+        if let Some(preset) = &args.verify {
+            let result = self.executor.execute(preset, &[], None, cancel).await;
+            suffix.push_str(&format!("\n[VERIFY RESULT] {preset}\n"));
+            match result {
+                Ok(result) => {
+                    let rendered = result.render();
+                    if let Err(error) = self.ledger.lock().map_err(poisoned)?.record_verification(
+                        preset,
+                        result.passed(),
+                        &rendered,
+                    ) {
+                        suffix.push_str(&format!(
+                            "[LEDGER ERROR] verification ran but state was not saved: {error}\n"
+                        ));
+                    }
+                    suffix.push_str(&rendered);
+                    if !result.passed() {
+                        suffix.push_str(
+                            "\n[files kept; use rollback_last to restore the snapshot]\n",
+                        );
+                    }
+                }
+                Err(error) => {
+                    let message = format!("[execution error] {error}");
+                    if let Err(error) = self
+                        .ledger
+                        .lock()
+                        .map_err(poisoned)?
+                        .record_verification(preset, false, &message)
+                    {
+                        suffix.push_str(&format!("[LEDGER ERROR] {error}\n"));
+                    }
+                    suffix.push_str(&message);
+                    suffix.push_str("\n[files kept; use rollback_last to restore the snapshot]\n");
+                }
+            }
+        }
+        let header = snapshot_id.map_or_else(
+            || "[NO CHANGES]\n".to_owned(),
+            |id| format!("[SNAPSHOT] {id}\n"),
+        );
+        // Verification must remain visible even if a unified diff exceeds 32KiB.
+        let suffix = truncate_utf8(&suffix, 20 * 1024, "\n[verification output truncated]");
+        let budget = TOOL_RESPONSE_BYTES.saturating_sub(header.len() + suffix.len());
+        Ok(format!(
+            "{header}{}{suffix}",
+            truncate_utf8(&diff, budget, "\n[diff truncated; narrow edits]")
+        ))
+    }
+
+    fn commit_patch(
+        &self,
+        edits: Vec<PatchEdit>,
+        cancel: &CancellationToken,
+    ) -> ToolResult<(Option<String>, String)> {
+        if edits.is_empty() {
+            return Err(problem("safe_patch requires at least one edit"));
+        }
+        let mut files: Vec<PreparedFile> = Vec::new();
+        let mut indices = BTreeMap::new();
+        // Phase 1: all counts and paths are checked in memory, sequentially for
+        // edits to the same file. No snapshots/temp files/ledger writes here.
+        for edit in edits {
+            if cancel.is_cancelled() {
+                return Err(problem("patch cancelled; no files changed"));
+            }
+            if edit.old_str.is_empty() {
+                return Err(problem("old_str must not be empty"));
+            }
+            let path = self.resolve_path(&edit.path)?;
+            let index = match indices.get(&path).copied() {
+                Some(index) => index,
+                None => {
+                    let original = read_text(&path)?;
+                    let permissions = fs::metadata(&path)?.permissions();
+                    let index = files.len();
+                    files.push(PreparedFile {
+                        path: path.clone(),
+                        relative: self.relative(&path),
+                        updated: original.clone(),
+                        original,
+                        permissions,
+                    });
+                    indices.insert(path, index);
+                    index
+                }
+            };
+            let file = &mut files[index];
+            let matches = file
+                .updated
+                .match_indices(&edit.old_str)
+                .map(|(offset, _)| offset)
+                .collect::<Vec<_>>();
+            let expected = edit.expect.unwrap_or(1);
+            if matches.len() != expected {
+                let lines = matches
+                    .iter()
+                    .take(20)
+                    .map(|&offset| {
+                        (file.updated[..offset]
+                            .bytes()
+                            .filter(|byte| *byte == b'\n')
+                            .count()
+                            + 1)
+                        .to_string()
+                    })
+                    .collect::<Vec<_>>();
+                return Err(problem(format!(
+                    "{}: expected {expected} matches, actual {}; lines: [{}]{}; no files changed",
+                    file.relative,
+                    matches.len(),
+                    lines.join(", "),
+                    if matches.len() > 20 {
+                        " (first 20)"
+                    } else {
+                        ""
+                    }
+                )));
+            }
+            file.updated = file.updated.replace(&edit.old_str, &edit.new_str);
+            if file.updated.len() as u64 > MAX_FILE_BYTES {
+                return Err(problem(
+                    "patched file exceeds 8MiB safety limit; no files changed",
+                ));
+            }
+        }
+        files.retain(|file| file.original != file.updated);
+        if files.is_empty() {
+            return Ok((None, String::new()));
+        }
+        ensure_unchanged(&self.sandbox, &files)?;
+        if cancel.is_cancelled() {
+            return Err(problem("patch cancelled; no files changed"));
+        }
+        // Acquire the ledger before changing files: a poisoned lock must not
+        // become an uncompensated error after the last rename.
+        let mut ledger = self.ledger.lock().map_err(poisoned)?;
+        let paths = files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect::<Vec<_>>();
+        // Phase 2: snapshot first, stage every replacement, then rename.
+        let snapshot_id = self.snapshots.create_snapshot(&paths)?;
+        let mut staged = Vec::with_capacity(files.len());
+        for file in &files {
+            staged.push(stage_text(&file.path, &file.updated, &file.permissions)?);
+        }
+        ensure_unchanged(&self.sandbox, &files)?;
+        if cancel.is_cancelled() {
+            return Err(problem(format!(
+                "patch cancelled; no files changed; snapshot: {snapshot_id}"
+            )));
+        }
+        let records = files
+            .iter()
+            .map(|file| {
+                let diff = TextDiff::from_lines(&file.original, &file.updated)
+                    .unified_diff()
+                    .context_radius(3)
+                    .header(
+                        &format!("a/{}", file.relative),
+                        &format!("b/{}", file.relative),
+                    )
+                    .to_string();
+                (file.relative.clone(), diff)
+            })
+            .collect::<Vec<_>>();
+        for (index, (file, temporary)) in files.iter().zip(staged).enumerate() {
+            let write_result = (|| -> ToolResult<()> {
+                if self.sandbox.resolve_existing(&file.path)? != file.path
+                    || fs::read(&file.path)? != file.original.as_bytes()
+                {
+                    return Err(problem(format!(
+                        "{} changed externally during commit",
+                        file.relative
+                    )));
+                }
+                temporary.persist(&file.path).map_err(|error| error.error)?;
+                Ok(())
+            })();
+            if let Err(error) = write_result {
+                return Err(compensate(&files[..index], &snapshot_id, error));
+            }
+        }
+        let ledger_result = ledger.record_edits(&records, &snapshot_id);
+        if let Err(error) = ledger_result {
+            return Err(compensate(&files, &snapshot_id, Box::new(error)));
+        }
+        Ok((
+            Some(snapshot_id),
+            records
+                .into_iter()
+                .map(|(_, diff)| diff)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ))
+    }
+
+    pub async fn scoped_exec(&self, args: ScopedExecArgs, cancel: CancellationToken) -> String {
+        bounded(self.scoped_exec_inner(args, cancel).await)
+    }
+
+    async fn scoped_exec_inner(
+        &self,
+        args: ScopedExecArgs,
+        cancel: CancellationToken,
+    ) -> ToolResult<String> {
+        let _operation = self.mutation.lock().await;
+        // Validation failures are rejected calls, not a failed cargo check.
+        self.executor
+            .validate(&args.preset, args.args.as_deref().unwrap_or(&[]))?;
+        let result = self
+            .executor
+            .execute(
+                &args.preset,
+                args.args.as_deref().unwrap_or(&[]),
+                args.timeout_ms,
+                cancel,
+            )
+            .await;
+        let (passed, text) = match result {
+            Ok(result) => (result.passed(), result.render()),
+            Err(error) => (false, format!("[execution error] {error}")),
+        };
+        if args.preset == "cargo_check" {
+            self.ledger
+                .lock()
+                .map_err(poisoned)?
+                .record_check(passed, &text)?;
+        }
+        Ok(text)
+    }
+
+    pub async fn rollback_last(&self, args: RollbackLastArgs) -> String {
+        bounded(self.rollback_last_inner(args).await)
+    }
+
+    async fn rollback_last_inner(&self, args: RollbackLastArgs) -> ToolResult<String> {
+        let _operation = self.mutation.lock().await;
+        let id = match args.snapshot_id {
+            Some(id) => id,
+            None => self.snapshots.most_recent_id()?,
+        };
+        self.snapshots.restore_snapshot(Some(&id))?;
+        if let Err(error) = self.ledger.lock().map_err(poisoned)?.record_rollback(&id) {
+            return Ok(format!(
+                "[RESTORED] {id}\n[LEDGER ERROR] files restored, state not saved: {error}"
+            ));
+        }
+        Ok(format!(
+            "[RESTORED] {id}\nprevious check is stale; run cargo_check to revalidate"
+        ))
+    }
+
+    fn relative(&self, path: &Path) -> String {
+        let relative = path.strip_prefix(self.sandbox.root()).unwrap_or(path);
+        if relative.as_os_str().is_empty() {
+            ".".into()
+        } else {
+            relative.to_string_lossy().replace('\\', "/")
+        }
+    }
+
+    fn resolve_path(&self, input: &str) -> ToolResult<PathBuf> {
+        reject_reserved(Path::new(input))?;
+        let resolved = self.sandbox.resolve_existing(input)?;
+        reject_reserved(resolved.strip_prefix(self.sandbox.root())?)?;
+        Ok(resolved)
+    }
+}
+
+fn bounded(result: ToolResult<String>) -> String {
+    let text = match result {
+        Ok(text) => text,
+        Err(error) => format!("[ERROR] {error}"),
+    };
+    truncate_utf8(&text, TOOL_RESPONSE_BYTES, TRUNCATED)
+}
+
+fn problem(message: impl Into<String>) -> ToolError {
+    io::Error::other(message.into()).into()
+}
+fn poisoned<T>(_: std::sync::PoisonError<T>) -> io::Error {
+    io::Error::other("workspace ledger lock poisoned")
+}
+
+fn reject_reserved(path: &Path) -> ToolResult<()> {
+    for component in path.components() {
+        if let Component::Normal(part) = component {
+            let name = part.to_string_lossy();
+            if EXCLUDED
+                .iter()
+                .any(|reserved| name.eq_ignore_ascii_case(reserved))
+                || name.contains(':')
+            {
+                return Err(problem(format!(
+                    "reserved/generated workspace path: {}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn walk(path: &Path) -> WalkBuilder {
+    let mut builder = WalkBuilder::new(path);
+    builder
+        .git_ignore(true)
+        .git_exclude(true)
+        .git_global(false)
+        .hidden(false)
+        .require_git(false)
+        .follow_links(false)
+        .sort_by_file_name(|a, b| a.cmp(b))
+        .filter_entry(|entry| {
+            !entry.file_type().is_some_and(|kind| kind.is_symlink())
+                && (entry.depth() == 0
+                    || !EXCLUDED.iter().any(|name| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(name)
+                    }))
+        });
+    builder
+}
+
+fn read_text(path: &Path) -> ToolResult<String> {
+    if !path.is_file() {
+        return Err(problem(format!("not a regular file: {}", path.display())));
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(problem("file exceeds 8MiB safety limit; narrow the input"));
+    }
+    if bytes.contains(&0) {
+        return Err(problem("binary file is not supported by this text tool"));
+    }
+    Ok(String::from_utf8(bytes)?)
+}
+
+fn clip_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_owned()
+    } else {
+        text.chars()
+            .take(max.saturating_sub(1))
+            .chain(std::iter::once('…'))
+            .collect()
+    }
+}
+
+fn signature(line: usize, tokens: TokenStream, output: &mut Vec<String>) {
+    output.push(format!("L{line} {}", clip_chars(&tokens.to_string(), 500)));
+}
+
+fn without_empty_body(tokens: TokenStream) -> TokenStream {
+    let mut tokens = tokens.into_iter().collect::<Vec<_>>();
+    if matches!(tokens.last(), Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Brace && group.stream().is_empty())
+    {
+        tokens.pop();
+    }
+    tokens.into_iter().collect()
+}
+
+fn outline_items(items: &[syn::Item], output: &mut Vec<String>) {
+    for item in items {
+        match item {
+            syn::Item::Mod(item) => {
+                let (vis, ident) = (&item.vis, &item.ident);
+                signature(
+                    item.mod_token.span.start().line,
+                    quote!(#vis mod #ident),
+                    output,
+                );
+                if let Some((_, items)) = &item.content {
+                    outline_items(items, output);
+                }
+            }
+            syn::Item::Struct(item) => {
+                let (vis, ident, generics, clause) = (
+                    &item.vis,
+                    &item.ident,
+                    &item.generics,
+                    &item.generics.where_clause,
+                );
+                signature(
+                    item.struct_token.span.start().line,
+                    quote!(#vis struct #ident #generics #clause),
+                    output,
+                );
+            }
+            syn::Item::Enum(item) => {
+                let (vis, ident, generics, clause) = (
+                    &item.vis,
+                    &item.ident,
+                    &item.generics,
+                    &item.generics.where_clause,
+                );
+                signature(
+                    item.enum_token.span.start().line,
+                    quote!(#vis enum #ident #generics #clause),
+                    output,
+                );
+            }
+            syn::Item::Trait(item) => {
+                let mut header = item.clone();
+                header.attrs.clear();
+                header.items.clear();
+                signature(
+                    item.trait_token.span.start().line,
+                    without_empty_body(header.to_token_stream()),
+                    output,
+                );
+                for member in &item.items {
+                    if let syn::TraitItem::Fn(member) = member {
+                        signature(
+                            member.sig.fn_token.span.start().line,
+                            member.sig.to_token_stream(),
+                            output,
+                        );
+                    }
+                }
+            }
+            syn::Item::Impl(item) => {
+                let mut header = item.clone();
+                header.attrs.clear();
+                header.items.clear();
+                signature(
+                    item.impl_token.span.start().line,
+                    without_empty_body(header.to_token_stream()),
+                    output,
+                );
+                for member in &item.items {
+                    if let syn::ImplItem::Fn(member) = member {
+                        let (vis, sig) = (&member.vis, &member.sig);
+                        signature(sig.fn_token.span.start().line, quote!(#vis #sig), output);
+                    }
+                }
+            }
+            syn::Item::Fn(item) => {
+                let (vis, sig) = (&item.vis, &item.sig);
+                signature(sig.fn_token.span.start().line, quote!(#vis #sig), output);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn outline_fallback(source: &str, output: &mut Vec<String>) {
+    static DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r#"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|unsafe|safe|const|default|auto)\s+|extern(?:\s+\"[^\"]*\")?\s+)*(?:mod|struct|enum|trait|impl|fn)\b"#
+    ).expect("static outline expression")
+    });
+    for (index, line) in source.lines().enumerate() {
+        if DECLARATION.is_match(line) {
+            let header = line.split(['{', ';']).next().unwrap_or(line).trim();
+            output.push(format!("L{} {}", index + 1, clip_chars(header, 500)));
+        }
+    }
+}
+
+struct SearchSink {
+    rows: Vec<(u64, String)>,
+    hits: usize,
+    max_hits: usize,
+    context: usize,
+    last_hit: u64,
+    binary: bool,
+    limited: bool,
+    bytes: usize,
+}
+
+impl SearchSink {
+    fn new(max_hits: usize, context: usize) -> Self {
+        Self {
+            rows: Vec::new(),
+            hits: 0,
+            max_hits,
+            context,
+            last_hit: 0,
+            binary: false,
+            limited: false,
+            bytes: 0,
+        }
+    }
+
+    fn push(&mut self, line: u64, bytes: &[u8]) -> bool {
+        if self.rows.last().is_some_and(|(last, _)| *last == line) {
+            return true;
+        }
+        if self.bytes >= TOOL_RESPONSE_BYTES {
+            self.limited = true;
+            return false;
+        }
+        let text = clip_chars(
+            String::from_utf8_lossy(bytes).trim_end_matches(['\n', '\r']),
+            200,
+        );
+        self.bytes += text.len() + 32;
+        self.rows.push((line, text));
+        true
+    }
+}
+
+impl Sink for SearchSink {
+    type Error = io::Error;
+
+    fn matched(&mut self, _: &Searcher, found: &SinkMatch<'_>) -> io::Result<bool> {
+        let line = found.line_number().unwrap_or(1);
+        if self.hits >= self.max_hits {
+            self.limited = true;
+            if line > self.last_hit.saturating_add(self.context as u64) {
+                return Ok(false);
+            }
+        } else {
+            self.hits += 1;
+            self.last_hit = line;
+        }
+        Ok(self.push(line, found.bytes()))
+    }
+
+    fn context(&mut self, _: &Searcher, context: &SinkContext<'_>) -> io::Result<bool> {
+        let line = context.line_number().unwrap_or(1);
+        if self.hits >= self.max_hits && line > self.last_hit.saturating_add(self.context as u64) {
+            self.limited = true;
+            return Ok(false);
+        }
+        Ok(self.push(line, context.bytes()))
+    }
+
+    fn binary_data(&mut self, _: &Searcher, _: u64) -> io::Result<bool> {
+        self.binary = true;
+        Ok(false)
+    }
+}
+
+struct PreparedFile {
+    path: PathBuf,
+    relative: String,
+    original: String,
+    updated: String,
+    permissions: Permissions,
+}
+
+fn ensure_unchanged(sandbox: &SandboxPath, files: &[PreparedFile]) -> ToolResult<()> {
+    for file in files {
+        if sandbox.resolve_existing(&file.path)? != file.path
+            || fs::read(&file.path)? != file.original.as_bytes()
+        {
+            return Err(problem(format!(
+                "{} changed externally; no files changed",
+                file.relative
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn stage_text(path: &Path, text: &str, permissions: &Permissions) -> io::Result<NamedTempFile> {
+    let mut temporary = NamedTempFile::new_in(
+        path.parent()
+            .ok_or_else(|| io::Error::other("missing file parent"))?,
+    )?;
+    temporary.write_all(text.as_bytes())?;
+    temporary.as_file().set_permissions(permissions.clone())?;
+    temporary.as_file().sync_all()?;
+    Ok(temporary)
+}
+
+fn compensate(files: &[PreparedFile], snapshot_id: &str, cause: ToolError) -> ToolError {
+    let mut failures = Vec::new();
+    for file in files.iter().rev() {
+        let result = stage_text(&file.path, &file.original, &file.permissions).and_then(|temp| {
+            temp.persist(&file.path)
+                .map(|_| ())
+                .map_err(|error| error.error)
+        });
+        if let Err(error) = result {
+            failures.push(format!("{}: {error}", file.relative));
+        }
+    }
+    if failures.is_empty() {
+        problem(format!(
+            "commit failed: {cause}; all applied writes restored; snapshot: {snapshot_id}"
+        ))
+    } else {
+        problem(format!(
+            "commit failed: {cause}; RECOVERY REQUIRED: {}; snapshot: {snapshot_id}",
+            failures.join("; ")
+        ))
+    }
+}
+
+#[cfg(test)]
+mod mcp_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use tempfile::{TempDir, tempdir};
+
+    fn server() -> (TempDir, McpServer) {
+        let directory = tempdir().unwrap();
+        // The allowlist must live outside --root; the sandbox root is a subdirectory.
+        let root = directory.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let allowlist = directory.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../allowlist.toml")).unwrap();
+        let core = AgentTools::new(&root, allowlist).unwrap();
+        (directory, McpServer::new(core, ExecutionGuard::new()))
+    }
+
+    #[test]
+    fn exact_tools_annotations_schemas_and_protocols() {
+        let (_directory, server) = server();
+        let info = server.get_info();
+        assert_eq!(info.protocol_version, ProtocolVersion::V_2025_11_25);
+        assert_eq!(info.instructions.as_deref(), Some(SERVER_INSTRUCTIONS));
+        assert_eq!(server.supported_protocol_versions().len(), 2);
+        let definitions = tool_definitions();
+        assert_eq!(definitions.len(), 7);
+        assert_eq!(
+            definitions
+                .iter()
+                .map(|t| t.name.as_ref())
+                .collect::<Vec<_>>(),
+            [
+                "workspace_snapshot",
+                "code_outline",
+                "code_search",
+                "batch_read",
+                "safe_patch",
+                "scoped_exec",
+                "rollback_last",
+            ]
+        );
+        for (index, tool) in definitions.iter().enumerate() {
+            let wire = serde_json::to_value(tool).unwrap();
+            assert_eq!(wire["annotations"]["readOnlyHint"], index < 4);
+            assert_eq!(wire["annotations"]["destructiveHint"], index >= 4);
+            assert_eq!(wire["inputSchema"]["type"], "object");
+            assert_eq!(wire["inputSchema"]["additionalProperties"], false);
+        }
+    }
+
+    #[tokio::test]
+    async fn abort_cancels_guarded_calls_and_cleans_registry() {
+        let (_directory, server) = server();
+        let lock = server.core.mutation.lock().await;
+        let running = server.clone();
+        let call = tokio::spawn(async move {
+            running
+                .guarded_call(
+                    CallToolRequestParams::new("workspace_snapshot"),
+                    CancellationToken::new(),
+                )
+                .await
+        });
+        while server.guard.cancel_all() == 0 {
+            tokio::task::yield_now().await;
+        }
+        let output =
+            serde_json::to_value(ServerResult::from(call.await.unwrap().unwrap())).unwrap();
+        assert_eq!(output["isError"], true);
+        assert!(
+            output["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("cancelled")
+        );
+        assert_eq!(server.guard.cancel_all(), 0);
+        drop(lock);
+    }
+
+    #[tokio::test]
+    async fn dropped_handler_does_not_leak_guard_registration() {
+        let (_directory, server) = server();
+        let lock = server.core.mutation.lock().await;
+        let running = server.clone();
+        let call = tokio::spawn(async move {
+            running
+                .guarded_call(
+                    CallToolRequestParams::new("workspace_snapshot"),
+                    CancellationToken::new(),
+                )
+                .await
+        });
+        while server.next_call.load(Ordering::Relaxed) == 1 {
+            tokio::task::yield_now().await;
+        }
+        tokio::task::yield_now().await;
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        assert_eq!(server.guard.cancel_all(), 0);
+        drop(lock);
+    }
+
+    #[tokio::test]
+    async fn queued_tool_really_times_out_at_twenty_seconds() {
+        let (_directory, server) = server();
+        let lock = server.core.mutation.lock().await;
+        let start = Instant::now();
+        let output = tokio::time::timeout(
+            Duration::from_secs(25),
+            server.guarded_call(
+                CallToolRequestParams::new("workspace_snapshot"),
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(HARD_TIMEOUT_MS));
+        let wire = serde_json::to_value(ServerResult::from(output)).unwrap();
+        assert_eq!(wire["isError"], true);
+        assert!(
+            wire["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("20000")
+        );
+        assert_eq!(server.guard.cancel_all(), 0);
+        drop(lock);
+    }
+}

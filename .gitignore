@@ -1,0 +1,9 @@
+/target/
+.runtime/
+secret.key
+current-mcp-url.txt
+*.log
+.mcp-trash/
+.claude/
+.DS_Store
+Thumbs.db
