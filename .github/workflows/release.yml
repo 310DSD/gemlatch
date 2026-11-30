@@ -1,0 +1,86 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: gemlatch-windows-x86_64.exe
+            binary: target/release/gemlatch.exe
+          - os: ubuntu-latest
+            artifact: gemlatch-linux-x86_64
+            binary: target/release/gemlatch
+          - os: macos-latest
+            artifact: gemlatch-macos-aarch64
+            binary: target/release/gemlatch
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Rename binary for release
+        shell: bash
+        run: cp "${{ matrix.binary }}" "${{ matrix.artifact }}"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}
+          if-no-files-found: error
+
+  publish:
+    name: publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Assemble release assets
+        run: |
+          mkdir -p release/examples
+          mv dist/* release/
+          cp allowlist.toml release/
+          cp examples/allowlist.writable.toml release/examples/
+          cp -r scripts release/scripts
+          ls -lR release
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release/gemlatch-windows-x86_64.exe
+            release/gemlatch-linux-x86_64
+            release/gemlatch-macos-aarch64
+            release/allowlist.toml
+            release/examples/allowlist.writable.toml
+            release/scripts/*
+          fail_on_unmatched_files: true

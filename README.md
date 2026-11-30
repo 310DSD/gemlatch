@@ -1,145 +1,140 @@
 # GemLatch
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+[![CI](https://github.com/DicSeek/gemlatch/actions/workflows/ci.yml/badge.svg)](https://github.com/DicSeek/gemlatch/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/DicSeek/gemlatch?sort=semver)](https://github.com/DicSeek/gemlatch/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![MCP](https://img.shields.io/badge/MCP-2025--11--25-blue.svg)](https://modelcontextprotocol.io)
+[![Rust Edition](https://img.shields.io/badge/Rust_Edition-2024-orange.svg)](https://doc.rust-lang.org/edition-guide/rust-2024/index.html)
 
-A single-binary Rust MCP gateway that latches Gemini Web natively onto your local workspace — 7 agent-grade compound tools, AST outline, atomic patch + cargo check, and instant rollback.
+简体中文 | [English](README.en.md)
 
-GemLatch (`gemlatch`) connects **Gemini Web's official Custom Apps / Developer Mode** (`gemini.google.com`) to a sandboxed local workspace over Streamable HTTP — **without browser extensions, DOM scraping, or consuming separate CLI/IDE Agent quotas**. It targets Rust projects (the AST outline and `cargo check` verification are Rust-specific); the remaining tools work on any text files.
+单二进制 Rust MCP 网关，把 Gemini 网页端原生“扣接”到你的本地工作区——7 个 Agent 级复合工具、AST 大纲、原子补丁 + `cargo check` 验证、一键即时回滚。
 
-Three cores:
+GemLatch（`gemlatch`）通过 **Streamable HTTP** 协议将本机受沙箱隔离的代码工作区直接接入 **Gemini 网页端官方 Custom Apps / Developer Mode**（`gemini.google.com`）——**无需浏览器扩展、不劫持网页 DOM、不消耗其他 IDE/CLI Agent 额度**。主要面向 Rust 项目（AST 大纲与 `cargo check` 验证是 Rust 专属），其余工具对任意文本文件同样适用。
 
-- **Architecture — the official protocol, not the page.** Streamable HTTP MCP plus a 256-bit private path turns the Gemini Web quota you already have into native function calling with multi-step tool chaining.
-- **Interaction — 7 composite tools for one whole edit loop.** Tree + ledger → AST outline → search → batch read → atomic patch with `cargo check` → rollback. A task typically takes a handful of turns instead of dozens.
-- **Security — the sandbox lives inside the process.** Canonicalized paths, no shell, exact-match atomic writes, `.mcp-trash/` snapshots: a confused model cannot leave the workspace, and a bad edit is one `rollback_last` away.
+三个核心：
 
----
-
-## Why GemLatch?
-
-Connecting a web chat UI to local code via browser-extension DOM injection is fragile (UI changes break selectors, JSONL parsing silently fails, every tool call takes extra turns, and external stdio servers often have soft permission bypasses).
-
-How each of those three cores is built:
-
-- **100% Official Protocol**: Implements MCP Streamable HTTP (`2025-11-25` and `2025-03-26`) via [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk), enabling native structured function calling, multi-step Tool Chaining, and Gemini's native **Allow / Deny** confirmation cards for mutating tools.
-- **7 Agent-Grade Composite Tools**: Designed to cut round-trips from 15–20 turns down to 2–4 turns while staying within bounded context budgets (`32 KiB` UTF-8 safe truncation).
-- **Hard Filesystem Sandbox**: Mandatory non-empty `--root`, `fs::canonicalize` path validation, parent-traversal rejection, symlink-escape detection, and hard exclusion of `.git/`, `.mcp-trash/`, `target/`, and `node_modules/`.
-- **Atomic Patch + Verify-on-Write + Rollback**: `safe_patch` preflights exact match counts in memory before touching disk, saves pre-write snapshots to `.mcp-trash/`, performs atomic temp-file renames with compensation on failure, optionally runs `cargo_check` in the same call, and supports one-click restoration via `rollback_last`.
-- **Shell-Free Command Allowlist**: `scoped_exec` spawns approved binaries directly via `Command::new` (no `cmd /c`, `powershell`, or `sh`), enforces an 18-second process timeout (`kill_on_drop`), and caps output to first `4 KiB` + last `12 KiB`.
-- **Private 256-bit Endpoint + Tunnel Isolation**: Constant-time comparison against a 43-char URL-safe base64 key (`/mcp/<key>`), `404` on unknown routes/keys, and `403` on `/health` or `/abort` if proxy/forwarding headers or non-loopback `Host` headers are present.
+- **架构核心——用官方协议替代网页抓取**：Streamable HTTP MCP + 256-bit 私密路径，把你已经拥有的 Gemini 网页额度直接转化为原生 Function Call 与多步 Tool Chaining。
+- **交互核心——7 个复合工具覆盖一整条编辑闭环**：目录树 + 任务账本 → AST 大纲 → 搜索 → 批量读 → 原子补丁 + `cargo check` → 回滚。一个任务通常只需几轮对话，而不是几十轮。
+- **安全核心——沙箱下沉到进程内部**：路径 `canonicalize`、彻底禁用 Shell、唯一匹配才落盘的原子写入、`.mcp-trash/` 快照兜底——模型就算跑偏也出不了工作区，改错了也能用 `rollback_last` 复原。
 
 ---
 
-## Architecture
+## 为什么做 GemLatch？
 
-```text
-┌─────────────────────────────────────────────────────────────────────────┐
-│  Gemini Web (gemini.google.com · Custom Apps / Developer Mode)          │
-│  • Native structured tool calling & multi-step tool chaining            │
-│  • Native Allow / Deny cards driven by readOnlyHint / destructiveHint   │
-└────────────────────────────────────┬────────────────────────────────────┘
-                                     │ HTTPS · Streamable HTTP (POST)
-                                     │ https://<subdomain>.trycloudflare.com/mcp/<256-bit-key>
-┌────────────────────────────────────▼────────────────────────────────────┐
-│  Cloudflare Tunnel (cloudflared)                                        │
-│  • Forwards public HTTPS traffic to local loopback 127.0.0.1:3006       │
-│  • Proxy headers trigger 403 on local-only ops (/health, /abort)        │
-└────────────────────────────────────┬────────────────────────────────────┘
-                                     │ 127.0.0.1:3006 (loopback only)
-┌────────────────────────────────────▼────────────────────────────────────┐
-│  GemLatch (single Rust binary: rmcp + axum + tokio + syn + ignore)      │
-│  • Constant-time 256-bit path key check + Origin validation             │
-│  • 20s request hard timeout & /abort cancellation token                 │
-│  • SandboxPath + .mcp-trash/ snapshots + WorkspaceLedger (state.json)   │
-└─────────────────────────────────────────────────────────────────────────┘
+此前通过“浏览器扩展劫持 DOM + 正则解析 JSONL + 本地 Node 代理”的方式存在几类固有问题：网页改版即失效、静默解析失败、每次工具调用多消耗对话轮次、无法真正中止卡死任务，且部分第三方 MCP 存在软权限绕过风险。
+
+这三个核心分别是怎么实现的：
+
+- **100% 官方标准协议**：基于官方 Rust SDK [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk) 实现无状态 Streamable HTTP（兼容 `2025-11-25` 与 `2025-03-26`），原生支持结构化 Function Call、多步 Tool Chaining，以及写/执行工具的官方 **Allow / Deny** 人工确认卡片。
+- **7 个 Agent 级复合工具**：将原本 40+ 个零散文件工具合并为 7 个高信息密度工具，显著压缩单任务对话轮次，统一执行 `32 KiB` UTF-8 边界安全截断。
+- **硬沙箱与路径隔离**：启动强制非空 `--root`、`fs::canonicalize` 路径规范化校验、拦截 `..` 越权与符号链接逃逸，并硬排除 `.git/`、`.mcp-trash/`、`target/`、`node_modules/`。
+- **两阶段原子补丁 + 写后编译验证 + 一键回滚**：`safe_patch` 先在内存全量校验 `old_str` 出现次数是否严格等于 `expect`（不符零落盘拒绝）→ 自动备份快照到 `.mcp-trash/` → 临时文件原子替换（失败自动补偿）→ 可选同轮执行 `verify="cargo_check"` → 随时可用 `rollback_last` 字节级复原或删除误建文件。
+- **无 Shell 命令白名单**：`scoped_exec` 通过 `Command::new` 直接传参（彻底禁用 `cmd /c`、`powershell`、`sh` 等解释器与元字符），硬超时 18 秒（`kill_on_drop`），输出仅保留首 `4 KiB` + 尾 `12 KiB`。
+- **256-bit 私密路径密钥 + 隧道隔离**：基于 `subtle` 对 43 位 URL-safe Base64 密钥做恒定时间比对（错误路径一律空体 `404`）；`/health` 与 `/abort` 检查回环连接与转发头，经隧道访问一律返回 `403`。
+
+---
+
+## 三层精简架构
+
+```mermaid
+flowchart TD
+    A["<b>第 3 层 · Gemini 网页端</b><br/>gemini.google.com · 英文界面 / Developer Mode<br/>官方原生 Custom MCP App<br/>结构化 Function Call 与多步 Tool Chaining<br/>基于 readOnlyHint / destructiveHint 自动弹出 Allow / Deny 确认卡片"]
+    B["<b>第 2 层 · Cloudflare 加密隧道（cloudflared）</b><br/>将公网 HTTPS 请求转发至本机回环 127.0.0.1:3006<br/>携带代理头访问 /health 或 /abort 一律返回 403"]
+    C["<b>第 1 层 · gemlatch（Rust 单二进制）</b><br/>rmcp + axum + tokio + syn + ignore<br/>恒定时间 256-bit 路径鉴权 + Origin 校验<br/>20s 请求硬超时熔断 + POST /abort 急停取消令牌<br/>SandboxPath 硬沙箱 + .mcp-trash/ 快照 + WorkspaceLedger 本地任务账本"]
+    A -->|"HTTPS · Streamable HTTP (POST)<br/>https://&lt;subdomain&gt;.trycloudflare.com/mcp/&lt;256-bit-key&gt;"| B
+    B -->|"127.0.0.1:3006（仅限本机回环）"| C
 ```
 
 ---
 
-## The 7 Built-in Tools
+## 7 个内置复合工具
 
-On `initialize`, the server automatically injects `SERVER_INSTRUCTIONS` into the model context so you don't have to paste manual rules into every chat.
+网关在 `initialize` 握手中会通过 `instructions` 自动向模型注入最佳实践规范，日常新开对话无需再手动粘贴提示词。
 
-| Tool | Annotation | Purpose & Guardrails |
+| 工具名 | 安全注解 | 核心能力与硬护栏 |
 |---|---|---|
-| `workspace_snapshot` | `readOnlyHint: true` | Respects `.gitignore` (via `ignore`), returns bounded directory tree (`depth=3`, `max_entries=500`), scoped `git status --short` / `git diff --stat`, and `WorkspaceLedger` summary (reserving tail budget so recent edits/checks aren't lost). |
-| `code_outline` | `readOnlyHint: true` | Parses `.rs` files using `syn` AST (with regex fallback for broken syntax) to list `mod`, `struct`, `enum`, `trait`, `impl`, and `fn` signatures + line numbers without function bodies. |
-| `code_search` | `readOnlyHint: true` | Embedded ripgrep engine (`grep-searcher` + `ignore`), skips binaries & `target/`, supports regex, optional `glob`, `subpath`, and line `context` (`context` defaults to 2 lines, `max_hits` to 60). |
-| `batch_read` | `readOnlyHint: true` | Reads up to 8 file fragments with 1-based inclusive `[start_line, end_line]` ranges (`L{n}:` prefixes and total line count), bounded at `32 KiB`. |
-| `safe_patch` | `destructiveHint: true` | Two-phase atomic multi-file patch: verifies every `old_str` occurrence count strictly matches `expect` (default `1`) before writing anything → creates `.mcp-trash/` snapshot → atomic rename → returns `similar` unified diff. Optional `verify: "cargo_check"` (or `"git_readonly"`) runs verification in the same turn. |
-| `scoped_exec` | `destructiveHint: true` | Executes a preset from `allowlist.toml` directly without a shell; rejects disallowed subcommands/metacharacters; 18s timeout. Ships with `cargo_check`, `cargo_test`, `git_readonly`; writable presets are opt-in — see [Configuration](#configuration-allowlisttoml). |
-| `rollback_last` | `destructiveHint: true` | Atomically restores the latest or specified `snapshot_id` from `.mcp-trash/`, including deleting files newly created in that snapshot. |
+| `workspace_snapshot` | `readOnlyHint: true` | 基于 `ignore` 生成遵守 `.gitignore` 的目录树（默认 `depth=3`、上限 500 条），自动拼接限定在工作区内的 `git status --short`、`git diff --stat` 与 `WorkspaceLedger` 最近编辑/验证账本摘要。 |
+| `code_outline` | `readOnlyHint: true` | 使用 `syn` 解析 `.rs` AST（语法残缺文件自动正则降级），一次性提取 `mod/struct/enum/trait/impl/fn` 签名与行号，不含函数体，极省上下文。 |
+| `code_search` | `readOnlyHint: true` | 内嵌 ripgrep 同源引擎（`grep-searcher` + `ignore`），跳过二进制文件与 `target/`，支持正则、可选 `glob`/`subpath` 与上下文行数（`context` 默认 2 行，`max_hits` 默认上限 60 条）。 |
+| `batch_read` | `readOnlyHint: true` | 单次批量读取最多 8 个文件的 1-based 指定行区间（附 `L{n}:` 行号与总行数），输出在 32 KiB UTF-8 字符边界安全截断。 |
+| `safe_patch` | `destructiveHint: true` | 两阶段原子多文件修改：全量预检 `old_str` 唯一性（或指定 `expect` 次数）→ 写前快照备份 → 原子 rename → 返回 `similar` unified diff；传入 `verify="cargo_check"`（或 `"git_readonly"`）可在同一次调用内完成验证。 |
+| `scoped_exec` | `destructiveHint: true` | 查表匹配 `allowlist.toml` 白名单预设，直接传参无 Shell；18 秒硬超时。默认附带 `cargo_check` / `cargo_test` / `git_readonly`；可写预设需自行启用，详见[命令白名单](#命令白名单allowlisttoml)。 |
+| `rollback_last` | `destructiveHint: true` | 从 `.mcp-trash/` 恢复最新或指定 `snapshot_id` 的文件快照（包含删除该次补丁新建的文件）。 |
 
 ---
 
-## Prerequisites
+## 环境准备
 
-- **Rust Toolchain**: Rust `1.96+` (Edition 2024; the pinned dependency set in `Cargo.lock` requires it).
-- **Cloudflare Tunnel CLI**: [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) installed and available in `PATH` (or placed in the repo root on Windows).
-- **Gemini Web Account Requirements** (per [Google's Custom Connected Apps guidelines](https://support.google.com/gemini/answer/17209137)):
-  - Gemini UI set to **English**
-  - Personal Google account in a supported region with **Gemini Apps Activity / History** enabled
-  - Access to Gemini Connected Apps / Developer Mode (`gemini.google.com/devmode`)
+- **Rust 工具链**：Rust `1.96+`（Edition `2024`；`Cargo.lock` 中锁定的依赖要求此版本）。
+- **Cloudflare 隧道工具**：安装 [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) 并加入 `PATH`（Windows 也可直接放到仓库根目录）。
+- **Gemini 网页端条件**（依据 [Google 官方 Custom Connected Apps 说明](https://support.google.com/gemini/answer/17209137)）：
+  - Gemini 网页界面语言设为 **English**
+  - 个人 Google 账号、受支持地区，且开启 **Gemini Apps Activity / History**
+  - 账号可进入 Connected Apps / Developer Mode（`gemini.google.com/devmode`）
 
 ---
 
-## Quick Start
+## 快速上手
 
-### 1. Build the Rust Gateway
+> **也可直接前往 [Releases 页面](https://github.com/DicSeek/gemlatch/releases/latest) 下载预编译二进制**（Windows / Linux / macOS，免装 Rust 工具链）。
+
+### 1. 编译发布版二进制
 
 ```powershell
-git clone https://github.com/3533546478/gemlatch.git
+git clone https://github.com/DicSeek/gemlatch.git
 cd gemlatch
 cargo build --release --locked
 ```
 
-This produces `target/release/gemlatch.exe` (or `target/release/gemlatch` on Linux/macOS).
+编译产物位于 `target/release/gemlatch.exe`（Linux / macOS 为 `target/release/gemlatch`）。
 
 ---
 
-### 2A. Windows (One-Command PowerShell Scripts)
+### 2A. Windows 一键脚本启动
 
-All Windows helper scripts live under `scripts/` and store runtime state (`.runtime/secret.key`, `.runtime/current-mcp-url.txt`, logs, and PIDs) inside `.runtime/` (gitignored).
+`scripts/` 下的脚本会在 `.runtime/` 目录中管理运行期产物（`secret.key`、`current-mcp-url.txt`、进程状态与日志，已默认 `.gitignore`）。
 
-**Start gateway + Cloudflare Quick Tunnel:**
+**启动网关与 Cloudflare Quick Tunnel：**
 
 ```powershell
 .\scripts\start.ps1 -Workspace "D:\path\to\your\rust-project"
 ```
 
-> **Tip for strict networks / proxies:** If UDP port `7844` (QUIC) is blocked or your proxy uses fake-IP DNS, switch to HTTP/2 or ensure `argotunnel.com` bypasses TUN/fake-IP:
+> **网络 / 代理提示**：若本地网络拦截了 UDP `7844`（QUIC）或使用了 Clash/Mihomo TUN fake-IP，可切换为 HTTP/2 并确保 `argotunnel.com` 走直连：
 > ```powershell
 > .\scripts\start.ps1 -Workspace "D:\path\to\your\rust-project" -TunnelProtocol http2
 > ```
 
-When startup succeeds:
-1. A 256-bit key is generated (or reused from `.runtime/secret.key`).
-2. `cloudflared` registers an HTTPS Quick Tunnel (`https://<random>.trycloudflare.com`).
-3. The script performs an actual public `POST /mcp/<key>` `initialize` check (`2025-11-25`) before printing success.
-4. The full private endpoint URL (`https://<subdomain>.trycloudflare.com/mcp/<43-char-key>`) is saved to `.runtime/current-mcp-url.txt` and copied to your clipboard.
+启动成功后脚本会自动完成：
+1. 生成或校验 `.runtime/secret.key` 中的 256-bit 随机密钥。
+2. 拉起 `cloudflared` Quick Tunnel 获取临时 HTTPS 域名。
+3. 主动向公网 `POST /mcp/<key>` 发起真实 `initialize` 握手验证（`2025-11-25`）。
+4. 将完整私密 URL 写入 `.runtime/current-mcp-url.txt` 并自动复制到系统剪贴板。
 
-> **Treat the complete MCP URL as a password.** Anyone with that URL can access the exposed workspace tools (subject to Gemini's Allow/Deny prompt in your own browser, or directly via HTTP if leaked).
+> **请将完整 MCP URL 视同密码保管**，不要发到公开仓库、截图或群聊中。
 
-**Other daily commands:**
+**日常运维命令：**
 
 ```powershell
-# Stop gateway and tunnel (removes current-mcp-url.txt, preserves secret.key)
+# 一键安全停止本方案拉起的网关与隧道（清除临时 URL，保留 secret.key）
 .\scripts\stop.ps1
 
-# Rotate the 256-bit key (invalidates the old URL immediately) and restart tunnel
+# 立即轮换 256-bit 密钥（旧 URL 永久作废）并重启隧道
 .\scripts\rotate-key.ps1
 
-# Read-only check of the public endpoint (never prints secret.key)
+# 公网端点只读体检（永不在控制台打印密钥）
 .\scripts\verify-public.ps1 -FullSmoke
 ```
 
 ---
 
-### 2B. Linux / macOS / Manual CLI
+### 2B. Linux / macOS / 手动命令行启动
 
-The Rust server is cross-platform. You can run it directly on any OS:
+Rust 网关本身跨平台，可在任意系统直接运行：
 
 ```bash
-# 1. Start the local MCP gateway (loopback-only)
+# 1. 启动本地 MCP 网关（仅绑定回环）
 ./target/release/gemlatch \
   --root /path/to/your/rust-project \
   --allowlist ./allowlist.toml \
@@ -148,15 +143,15 @@ The Rust server is cross-platform. You can run it directly on any OS:
   --port 3006
 ```
 
-> Keep `--allowlist` outside `--root`: startup refuses an allowlist that resolves inside the exposed workspace. The example above already does this.
+> `--allowlist` 必须位于 `--root` 之外：若白名单解析后落在被暴露的工作区内，网关会拒绝启动。上面的示例已满足这一点。
 
-In a second terminal, expose port `3006` over HTTPS using `cloudflared`:
+另开终端通过 `cloudflared` 暴露 HTTPS 入口：
 
 ```bash
 cloudflared tunnel --url http://127.0.0.1:3006 --no-autoupdate
 ```
 
-Combine the allocated `https://<subdomain>.trycloudflare.com` origin with the 43-character key inside `./secret.key`:
+将分配到的 `https://<subdomain>.trycloudflare.com` 与 `./secret.key` 中的 43 位密钥拼接即可：
 
 ```text
 https://<subdomain>.trycloudflare.com/mcp/<43-char-key>
@@ -164,68 +159,62 @@ https://<subdomain>.trycloudflare.com/mcp/<43-char-key>
 
 ---
 
-### 3. Connect in Gemini Web
+### 3. 在 Gemini 网页端绑定连接
 
-1. Open [gemini.google.com](https://gemini.google.com) (make sure the interface language is **English**).
-2. Open **Connected Apps / Developer Mode** (`gemini.google.com/devmode`) and add a Custom MCP App:
-   - **URL**: paste the complete `https://.../mcp/<key>` endpoint.
-   - **Protocol**: Streamable HTTP.
-3. Verify the 7 tools are listed in the developer panel.
-4. In chat, mention `@<Your App Name>` (e.g. ask it to inspect your project with `workspace_snapshot` or `code_outline`). Mutating tools (`safe_patch`, `scoped_exec`, `rollback_last`) will show Gemini's **Allow / Deny** confirmation card before execution.
-
----
-
-## Configuration (`allowlist.toml`)
-
-By default, `gemlatch` loads `allowlist.toml` from `--allowlist <path>` (or next to the executable). Startup **fails closed** if the resolved allowlist lies inside `--root`, so an AI model editing files inside the workspace can never modify its own command allowlist.
-
-Presets in the shipped [`allowlist.toml`](allowlist.toml) — none of them can modify tracked files:
-- `cargo_check` (`read_only = true`, runs `cargo check --message-format=short`, no extra args allowed; valid `verify` target)
-- `cargo_test` (runs `cargo test` only, extra args restricted to `^[a-zA-Z0-9_:\-]+$`; **not** a `verify` target because tests can write files)
-- `git_readonly` (`read_only = true`, restricted to read-only `status`, `diff`, `log`, `branch` subcommands and safe flags; injects `--no-ext-diff --no-textconv` on `diff`/`log`; valid `verify` target)
-
-Two **writable** presets are available but not shipped: [`examples/allowlist.writable.toml`](examples/allowlist.writable.toml) defines `cargo_any` (`build`/`check`/`clippy`/`fmt`/`run`/`test`) and `git_any` (read-only git commands plus `add`, `commit`, `switch`, `checkout`, `restore`, `stash`, `merge`, `rebase`, `tag`). Copy them into your own `allowlist.toml` if you want them. They cannot be used as a verifier, they are never snapshotted or rolled back, and they only run when a model explicitly calls `scoped_exec` with that preset and you approve the Allow card.
-
-Shell executables (`cmd`, `powershell`, `pwsh`, `sh`, `bash`, `.bat`, `.ps1`, etc.) and shell metacharacters are unconditionally rejected at startup and runtime.
+1. 打开 [gemini.google.com](https://gemini.google.com)，确认界面语言已切换为 **English**。
+2. 进入 **Connected Apps / Developer Mode**（`gemini.google.com/devmode`），新建 Custom MCP App：
+   - **URL**：填入完整 `https://.../mcp/<key>`
+   - **Protocol**：Streamable HTTP
+3. 保存后确认面板识别出全部 7 个工具。
+4. 对话中 `@<你的应用名称>` 即可直接让 Gemini 调用 `workspace_snapshot` / `code_outline` 分析代码；涉及 `safe_patch`、`scoped_exec`、`rollback_last` 时会自动弹出 **Allow / Deny** 卡片等待你确认。
 
 ---
 
-## Security & Operational Notes
+## 命令白名单（`allowlist.toml`）
 
-1. **Trust boundary for `cargo check` / `cargo test`**: `read_only = true` in `allowlist.toml` is an operator authorization flag for Verify-on-Write, not an OS container. Running `cargo check` or `cargo test` can still execute `build.rs` or test code in the target project. **Only point `--root` at trusted repositories.** If you opt into the writable presets from `examples/`, note that `cargo run` executes your program and `git_any` can rewrite history, and neither is snapshotted.
-2. **Tunnel & Local Endpoints**:
-   - The server refuses non-loopback `--host` values.
-   - `/health` and `POST /abort` check `ConnectInfo` loopback IP, local `Host` (`127.0.0.1` / `localhost`), and reject requests containing `CF-Connecting-IP`, `X-Forwarded-For`, `X-Real-IP`, `Forwarded`, or `Origin` (even if empty).
-   - If you run a reverse proxy in front of `127.0.0.1:3006` that strips forwarding headers, restrict the proxy route strictly to `/mcp/*` so `/health` and `/abort` are never exposed.
-3. **Quick Tunnel Rate Limits & Fixed URLs**:
-   - Free Cloudflare Quick Tunnels assign a new `*.trycloudflare.com` domain on each restart and enforce creation rate limits (`HTTP 429`) if restarted repeatedly in a short window.
-   - If you own a domain on Cloudflare DNS, replace the Quick Tunnel step with a **Cloudflare Named Tunnel** for a permanent URL (`https://mcp.yourdomain.com/mcp/<key>`).
-   - Note: `cloudflared tunnel --url` (Quick Tunnel) fails if `~/.cloudflared/config.yml` or `config.yaml` exists on your machine; `scripts/start.ps1` detects this and aborts safely without modifying your config.
-4. **Allowlist location is enforced**: startup fails if `--allowlist` resolves inside `--root`, because `safe_patch` could otherwise rewrite the allowlist and grant itself new commands. `scripts/start.ps1` handles this by copying the allowlist to `.runtime/` whenever the workspace is the repository itself.
-5. **Target Workspace `.gitignore`**: Add `.mcp-trash/` to your target repository's `.gitignore` so snapshots and `state.json` stay local.
+网关默认从 `--allowlist` 或可执行文件同级目录读取 [`allowlist.toml`](allowlist.toml)。若解析后的白名单路径位于 `--root` 内部，网关会**启动即失败**，因此模型无法通过修改工作区文件来篡改自身的命令白名单。
+
+随仓库提供的 [`allowlist.toml`](allowlist.toml) 中没有任何预设能改动受版本控制的文件：
+- `cargo_check`（`read_only = true`，运行 `cargo check --message-format=short`，禁止额外参数；可作为 `verify`）
+- `cargo_test`（只运行 `cargo test`，仅允许匹配 `^[a-zA-Z0-9_:\-]+$` 的过滤参数；因测试可能写文件，**不能**作为 `verify`）
+- `git_readonly`（`read_only = true`，仅放行只读 `status` / `diff` / `log` / `branch` 及安全参数，并自动注入 `--no-ext-diff --no-textconv`；可作为 `verify`）
+
+两个**可写**预设不随仓库启用，而放在 [`examples/allowlist.writable.toml`](examples/allowlist.writable.toml)：`cargo_any`（`build` / `check` / `clippy` / `fmt` / `run` / `test`）与 `git_any`（只读 git 命令外加 `add`、`commit`、`switch`、`checkout`、`restore`、`stash`、`merge`、`rebase`、`tag`）。需要时把它们复制进你自己的 `allowlist.toml`。它们不能作为验证器，不产生快照、不支持回滚，只有在模型显式以该预设调用 `scoped_exec` 且你点击 Allow 卡片后才会执行。
+
+所有 Shell 解释器（`cmd`、`powershell`、`pwsh`、`sh`、`bash`、`.bat`、`.ps1` 等）与管道/重定向元字符在启动期和运行期都会被严格拒绝。
 
 ---
 
-## Testing & Verification
+## 安全边界与日常注意事项
 
-Run the Rust unit & integration test suite (`cargo test` includes AST outline, ripgrep search, CRLF byte-exact rollback, concurrent patch serialization, 20s hard timeout, and real child-process kill tests):
+1. **`cargo check` / `cargo test` 的信任前提**：`allowlist.toml` 中的 `read_only = true` 属于配置授权语义而非 OS 级容器；`cargo check` 仍会执行目标项目自身的 `build.rs`。**请只将受信任的本地代码仓库设为 `--root`。** 若你自行启用了 `examples/` 中的可写预设，请注意 `cargo run` 会执行你的程序、`git_any` 可改写提交历史，且两者都不会生成快照。
+2. **本地运维接口隔离**：`/health` 与 `POST /abort` 强制校验 loopback 来源与本地 `Host`，一旦请求包含 `CF-Connecting-IP`、`X-Forwarded-For`、`X-Real-IP`、`Forwarded` 或 `Origin` 即返回 `403`。若自建反向代理且剥离了转发头，请确保代理仅转发 `/mcp/*`。
+3. **Quick Tunnel 限额与固定域名**：免费 Quick Tunnel 每次重启都会分配新的子域名，且短时间频繁启停可能触发 Cloudflare `HTTP 429` 创建限流。如果你拥有托管在 Cloudflare 的域名，可将隧道命令替换为 **Cloudflare Named Tunnel** 以获得永久固定 URL。此外，若本机存在 `~/.cloudflared/config.yml` 或 `config.yaml`，Quick Tunnel 会与其冲突，脚本会直接报错提示而不改动你的现有配置。
+4. **白名单位置强制校验**：若 `--allowlist` 解析后位于 `--root` 内部，网关会拒绝启动，避免 `safe_patch` 改写白名单为自己扩权。当工作区就是仓库本身时，`scripts/start.ps1` 会自动把白名单复制到 `.runtime/`。
+5. **目标仓库 `.gitignore`**：建议在目标项目仓库中加入 `.mcp-trash/`，避免将快照与 `state.json` 误纳入版本控制。
+
+---
+
+## 测试与验收
+
+运行完整的 Rust 单元测试与集成测试（覆盖 AST 提取、ripgrep 搜索、CRLF 字节级回滚、并发补丁串行化、20 秒硬超时熔断与真实子进程终止）：
 
 ```bash
 cargo test --locked
 ```
 
-> The tests that exercise real child processes compile `tests/support/process_fixture.rs` with `rustc` at runtime, so `rustc` must be on `PATH` (it is, in a normal `rustup` install).
+> 涉及真实子进程终止的测试会在运行时用 `rustc` 编译 `tests/support/process_fixture.rs`，因此 `rustc` 需在 `PATH` 中（常规 `rustup` 安装已满足）。
 
-When the gateway + tunnel are running on Windows, run the 14-item end-to-end verification suite against a target workspace:
+当 Windows 网关与公网隧道处于运行状态时，可执行 14 项端到端自动化验收脚本：
 
 ```powershell
 .\scripts\e2e-verify.ps1 -Workspace "D:\path\to\your\rust-project"
 ```
 
-There is also a standalone Python local HTTP smoke script in [`tests/b3_smoke.py`](tests/b3_smoke.py) for testing a locally running instance without a tunnel.
+此外仓库还附带本地 HTTP 只读冒烟脚本 [`tests/b3_smoke.py`](tests/b3_smoke.py)。
 
 ---
 
-## License
+## 开源协议
 
-MIT — see [LICENSE](LICENSE).
+本项目基于 [MIT License](LICENSE) 开源。
