@@ -20,6 +20,19 @@ GemLatch（`gemlatch`）通过 **Streamable HTTP** 协议将本机受沙箱隔�
 
 ---
 
+## <a id="prerequisites"></a>⚠️ 使用前提（硬性门槛）
+
+GemLatch 依赖 Google 官方的 **Connected Apps Platform（Custom MCP Apps）** 与 **Gemini Apps Developer Mode**（[gemini.google.com/devmode](https://gemini.google.com/devmode)）。依据 Google 官方说明，以下 4 个条件**缺一不可**，否则 Gemini 网页端会直接隐藏该入口：
+
+1. **界面语言必须切换为 English** —— 简体中文等非英文界面下入口会被隐藏。
+2. **账号与网络环境需处于美国（US）地区，且年满 18 岁。**
+3. **仅支持个人 Google 账号** —— Google Workspace 企业 / 教育账号暂不支持。
+4. **必须开启 Gemini Apps Activity / History**（历史记录）。
+
+此外，Google 官方**仅支持公网 HTTPS 的 Streamable HTTP 端点**（MCP 协议版本 `2025-03-26` 至 `2025-11-25`），**不支持 localhost 直连，也不支持旧版 SSE 传输**——这正是本项目必须搭配 Cloudflare 隧道使用的原因。
+
+---
+
 ## 为什么做 GemLatch？
 
 此前通过“浏览器扩展劫持 DOM + 正则解析 JSONL + 本地 Node 代理”的方式存在几类固有问题：网页改版即失效、静默解析失败、每次工具调用多消耗对话轮次、无法真正中止卡死任务，且部分第三方 MCP 存在软权限绕过风险。
@@ -68,10 +81,7 @@ flowchart TD
 
 - **Rust 工具链**：Rust `1.96+`（Edition `2024`；`Cargo.lock` 中锁定的依赖要求此版本）。
 - **Cloudflare 隧道工具**：安装 [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) 并加入 `PATH`（Windows 也可直接放到仓库根目录）。
-- **Gemini 网页端条件**（依据 [Google 官方 Custom Connected Apps 说明](https://support.google.com/gemini/answer/17209137)）：
-  - Gemini 网页界面语言设为 **English**
-  - 个人 Google 账号、受支持地区，且开启 **Gemini Apps Activity / History**
-  - 账号可进入 Connected Apps / Developer Mode（`gemini.google.com/devmode`）
+- **Gemini 网页端条件**（依据 [Google 官方 Custom Connected Apps 说明](https://support.google.com/gemini/answer/17209137)）：完整清单见上文[使用前提](#prerequisites)，核心是 **English 界面 + 美国地区 + 个人账号 + 开启 Gemini Apps Activity**，且账号能进入 Connected Apps / Developer Mode（`gemini.google.com/devmode`）。
 
 ---
 

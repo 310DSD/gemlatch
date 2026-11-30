@@ -20,6 +20,19 @@ Three cores:
 
 ---
 
+## <a id="prerequisites"></a>⚠️ Requirements (Hard Prerequisites)
+
+GemLatch depends on Google's official **Connected Apps Platform (Custom MCP Apps)** and **Gemini Apps Developer Mode** ([gemini.google.com/devmode](https://gemini.google.com/devmode)). Per Google's documentation, **all four** of the following are mandatory — if any is missing, the Gemini Web UI simply hides the entry point:
+
+1. **The UI language must be set to English.** The entry is hidden under Simplified Chinese and other non-English interfaces.
+2. **Your account and network environment must be in the US region, and you must be 18 or older.**
+3. **Personal Google accounts only.** Google Workspace business and education accounts are not supported yet.
+4. **Gemini Apps Activity / History must be enabled.**
+
+In addition, Google **only accepts a public HTTPS Streamable HTTP endpoint** (MCP protocol versions `2025-03-26` through `2025-11-25`). **Direct localhost connections are not supported, and neither is the legacy SSE transport** — which is exactly why this project must be paired with a Cloudflare tunnel.
+
+---
+
 ## Why GemLatch?
 
 Connecting a web chat UI to local code via browser-extension DOM injection is fragile (UI changes break selectors, JSONL parsing silently fails, every tool call takes extra turns, and external stdio servers often have soft permission bypasses).
@@ -68,10 +81,7 @@ On `initialize`, the server automatically injects `SERVER_INSTRUCTIONS` into the
 
 - **Rust Toolchain**: Rust `1.96+` (Edition 2024; the pinned dependency set in `Cargo.lock` requires it).
 - **Cloudflare Tunnel CLI**: [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) installed and available in `PATH` (or placed in the repo root on Windows).
-- **Gemini Web Account Requirements** (per [Google's Custom Connected Apps guidelines](https://support.google.com/gemini/answer/17209137)):
-  - Gemini UI set to **English**
-  - Personal Google account in a supported region with **Gemini Apps Activity / History** enabled
-  - Access to Gemini Connected Apps / Developer Mode (`gemini.google.com/devmode`)
+- **Gemini Web Account Requirements** (per [Google's Custom Connected Apps guidelines](https://support.google.com/gemini/answer/17209137)): see [Requirements](#prerequisites) above for the full list — in short, **English UI + US region + personal account + Gemini Apps Activity enabled**, plus access to Connected Apps / Developer Mode (`gemini.google.com/devmode`).
 
 ---
 
