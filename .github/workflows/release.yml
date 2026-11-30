@@ -24,7 +24,8 @@ jobs:
             binary: target/release/gemlatch.exe
           - os: ubuntu-latest
             artifact: gemlatch-linux-x86_64
-            binary: target/release/gemlatch
+            binary: target/x86_64-unknown-linux-musl/release/gemlatch
+            target: x86_64-unknown-linux-musl
           - os: macos-latest
             artifact: gemlatch-macos-aarch64
             binary: target/release/gemlatch
@@ -34,11 +35,34 @@ jobs:
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install musl toolchain (Linux only)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add x86_64-unknown-linux-musl
+
       - name: Cache cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
-        run: cargo build --release --locked
+        shell: bash
+        run: |
+          if [ -n "${{ matrix.target }}" ]; then
+            cargo build --release --locked --target "${{ matrix.target }}"
+          else
+            cargo build --release --locked
+          fi
+
+      - name: Verify the Linux binary is statically linked
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          file "${{ matrix.binary }}"
+          if ldd "${{ matrix.binary }}" 2>&1 | grep -q "=>"; then
+            echo "::error::binary is dynamically linked"
+            exit 1
+          fi
+          echo "statically linked"
 
       - name: Rename binary for release
         shell: bash
