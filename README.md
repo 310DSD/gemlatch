@@ -171,12 +171,34 @@ https://<subdomain>.trycloudflare.com/mcp/<43-char-key>
 
 ### 3. 在 Gemini 网页端绑定连接
 
-1. 打开 [gemini.google.com](https://gemini.google.com)，确认界面语言已切换为 **English**。
-2. 进入 **Connected Apps / Developer Mode**（`gemini.google.com/devmode`），新建 Custom MCP App：
-   - **URL**：填入完整 `https://.../mcp/<key>`
-   - **Protocol**：Streamable HTTP
-3. 保存后确认面板识别出全部 7 个工具。
-4. 对话中 `@<你的应用名称>` 即可直接让 Gemini 调用 `workspace_snapshot` / `code_outline` 分析代码；涉及 `safe_patch`、`scoped_exec`、`rollback_last` 时会自动弹出 **Allow / Deny** 卡片等待你确认。
+> 前置条件：请先确认已满足上方[使用前提](#prerequisites)的 4 项硬性要求。下面是把 **Developer Mode** 入口真正调出来的图文步骤。
+
+#### 第 1 步 · 把 Google 账号语言切换为 English (United States)
+
+打开 [Google 账号语言设置](https://myaccount.google.com/language)，将 **Preferred Language** 改为 `English` / `United States`。语言偏好会同步到 Gemini 网页端；改完若页面仍是中文，刷新一次即可。
+
+<img src="docs/images/step-1-language-english.png" alt="Google 账号语言设置：Preferred Language 为 English, United States" width="620">
+
+#### 第 2 步 · 在 Gemini 侧边栏打开 Developer Mode
+
+回到 [gemini.google.com](https://gemini.google.com)，点左上角菜单展开侧边栏，在 **Preferences** 分组下找到 `</> Developer Mode` 并点击。若该入口没有出现，说明第 1 步的语言或[使用前提](#prerequisites)中的地区条件尚未满足。
+
+<img src="docs/images/step-2-developer-mode.png" alt="Gemini 侧边栏 Preferences 分组下的 Developer Mode 入口（红圈标注）" width="260">
+
+#### 第 3 步 · 新建 Custom MCP App
+
+进入 Developer Mode 后新建一个 Custom MCP App，填写：
+
+- **URL**：完整 `https://.../mcp/<key>`（即 `.runtime/current-mcp-url.txt` 中的内容）
+- **Protocol**：`Streamable HTTP`
+
+#### 第 4 步 · 确认工具已识别
+
+保存后，面板应列出全部 **7 个工具**。若少于 7 个，通常是隧道未连通或密钥不匹配，可执行 `.\scripts\verify-public.ps1 -FullSmoke` 排查。
+
+#### 第 5 步 · 开始对话
+
+对话中 `@<你的应用名称>` 即可让 Gemini 调用 `workspace_snapshot` / `code_outline` 分析代码；涉及 `safe_patch`、`scoped_exec`、`rollback_last` 时会自动弹出 **Allow / Deny** 卡片等待你确认。
 
 ---
 

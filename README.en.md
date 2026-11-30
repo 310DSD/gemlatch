@@ -171,12 +171,34 @@ https://<subdomain>.trycloudflare.com/mcp/<43-char-key>
 
 ### 3. Connect in Gemini Web
 
-1. Open [gemini.google.com](https://gemini.google.com) (make sure the interface language is **English**).
-2. Open **Connected Apps / Developer Mode** (`gemini.google.com/devmode`) and add a Custom MCP App:
-   - **URL**: paste the complete `https://.../mcp/<key>` endpoint.
-   - **Protocol**: Streamable HTTP.
-3. Verify the 7 tools are listed in the developer panel.
-4. In chat, mention `@<Your App Name>` (e.g. ask it to inspect your project with `workspace_snapshot` or `code_outline`). Mutating tools (`safe_patch`, `scoped_exec`, `rollback_last`) will show Gemini's **Allow / Deny** confirmation card before execution.
+> Prerequisite: confirm the four hard requirements in [Requirements](#prerequisites) above first. The steps below are how you actually make the **Developer Mode** entry appear.
+
+#### Step 1 · Set your Google account language to English (United States)
+
+Open [Google account language settings](https://myaccount.google.com/language) and set **Preferred Language** to `English` / `United States`. The preference propagates to Gemini Web; if the page still shows another language, reload it once.
+
+<img src="docs/images/step-1-language-english.png" alt="Google account language settings with Preferred Language set to English, United States" width="620">
+
+#### Step 2 · Open Developer Mode from the Gemini sidebar
+
+Go back to [gemini.google.com](https://gemini.google.com), open the sidebar from the top-left menu, and click `</> Developer Mode` under the **Preferences** group. If the entry is missing, either the language from step 1 or the region requirement in [Requirements](#prerequisites) is not satisfied yet.
+
+<img src="docs/images/step-2-developer-mode.png" alt="Developer Mode entry under the Preferences group in the Gemini sidebar (circled in red)" width="260">
+
+#### Step 3 · Create a Custom MCP App
+
+Inside Developer Mode, create a new Custom MCP App and fill in:
+
+- **URL**: the complete `https://.../mcp/<key>` endpoint (the contents of `.runtime/current-mcp-url.txt`)
+- **Protocol**: `Streamable HTTP`
+
+#### Step 4 · Confirm the tools are discovered
+
+After saving, the panel should list all **7 tools**. Fewer than 7 usually means the tunnel is not reachable or the key does not match — run `.\scripts\verify-public.ps1 -FullSmoke` to diagnose.
+
+#### Step 5 · Start chatting
+
+In chat, mention `@<Your App Name>` and ask Gemini to inspect your project with `workspace_snapshot` or `code_outline`. Mutating tools (`safe_patch`, `scoped_exec`, `rollback_last`) will show Gemini's **Allow / Deny** confirmation card before execution.
 
 ---
 
