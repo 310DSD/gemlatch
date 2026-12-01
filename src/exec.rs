@@ -43,6 +43,10 @@ struct AllowlistConfig {
     max_timeout_ms: u64,
     #[serde(default = "default_response_bytes")]
     max_response_bytes: usize,
+    /// Safe-by-default: unrestricted shell execution stays off unless an
+    /// operator explicitly opts in here or via the CLI `--enable-shell-exec`.
+    #[serde(default)]
+    allow_shell_exec: bool,
     presets: BTreeMap<String, PresetConfig>,
 }
 
@@ -75,6 +79,8 @@ pub struct AllowlistExecutor {
     sandbox: SandboxPath,
     presets: BTreeMap<String, Preset>,
     max_timeout_ms: u64,
+    max_response_bytes: usize,
+    allow_shell_exec: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,7 +116,7 @@ fn default_timeout() -> u64 {
     MAX_EXEC_TIMEOUT_MS
 }
 fn default_response_bytes() -> usize {
-    32768
+    crate::tools::TOOL_RESPONSE_BYTES
 }
 
 impl AllowlistExecutor {
@@ -177,7 +183,19 @@ impl AllowlistExecutor {
             sandbox: SandboxPath::new(root)?,
             presets,
             max_timeout_ms: config.max_timeout_ms.min(MAX_EXEC_TIMEOUT_MS),
+            max_response_bytes: config.max_response_bytes,
+            allow_shell_exec: config.allow_shell_exec,
         })
+    }
+
+    pub fn max_response_bytes(&self) -> usize {
+        self.max_response_bytes
+    }
+
+    /// Whether unrestricted shell execution was explicitly allowed by the
+    /// operator's allowlist configuration. Defaults to false.
+    pub fn allow_shell_exec(&self) -> bool {
+        self.allow_shell_exec
     }
 
     pub fn validate(&self, preset: &str, args: &[String]) -> Result<(), ExecError> {

@@ -20,21 +20,25 @@ use tempfile::NamedTempFile;
 use tokio_util::sync::CancellationToken;
 
 use crate::exec::AllowlistExecutor;
+pub use crate::git_diff::GitDiffArgs;
 use crate::guard::{ExecutionGuard, HARD_TIMEOUT_MS, truncate_utf8};
 use crate::sandbox::SandboxPath;
+use crate::shell::Shell;
 use crate::snapshot::SnapshotManager;
-use crate::state::WorkspaceLedger;
+use crate::state::{CommandRecord, WorkspaceLedger};
 
-pub const TOOL_RESPONSE_BYTES: usize = 32768;
+pub const TOOL_RESPONSE_BYTES: usize = 96 * 1024;
+const MUTATION_RESPONSE_BYTES: usize = 32 * 1024;
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
-const TRUNCATED: &str = "\n[output truncated at 32KiB; narrow the requested range/subpath]";
+const TRUNCATED: &str =
+    "\n[output truncated at configured byte limit; narrow the requested range/subpath]";
 const EXCLUDED: &[&str] = &[".git", ".mcp-trash", "target", "node_modules"];
 type ToolError = Box<dyn std::error::Error + Send + Sync>;
 type ToolResult<T> = Result<T, ToolError>;
 
-pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides sandboxed access to a local Rust workspace. Start with workspace_snapshot or code_outline to understand structure, use code_search and batch_read to inspect targeted line ranges in one call, combine edits into a single safe_patch (passing verify='cargo_check' after Rust edits to get diff and compiler diagnostics in one round-trip), and use rollback_last to undo any change.";
+pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for a local Rust/TypeScript workspace. Start with workspace_snapshot or code_outline, then code_search and batch_read. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation; read-only output defaults to 96 KiB (configurable). Use git_diff for full per-file working-tree/staged/base-ref patches. Combine edits into safe_patch with verify='cargo_check' for Rust; rollback_last only undoes snapshotted patches, NOT commands. scoped_exec remains a no-shell allowlist. shell_exec is unrestricted OS shell access (PowerShell default, cmd optional), not a sandbox: obtain approval, avoid secrets in commands (logged locally), and inspect exit_code/timed_out/cancelled and the retained output tail.";
 
-pub fn tool_definitions() -> Vec<Tool> {
+pub fn tool_definitions(allow_shell_exec: bool) -> Vec<Tool> {
     fn definition<A: JsonSchema>(
         name: &'static str,
         description: &'static str,
@@ -64,17 +68,22 @@ pub fn tool_definitions() -> Vec<Tool> {
             ),
             definition::<CodeOutlineArgs>(
                 "code_outline",
-                "Read Rust modules, types and function signatures with source line numbers.",
+                "Read Rust (.rs) and TypeScript/TSX top-level types, functions, exported function components and class methods with 1-based source lines; no bodies. Skips .d.ts, dist and node_modules.",
                 true,
             ),
             definition::<CodeSearchArgs>(
                 "code_search",
-                "Search workspace text by regex, optional glob/subpath and bounded context.",
+                "Search workspace text by regex, optional glob/subpath and bounded context; default response cap 96 KiB, configurable via max_response_bytes.",
                 true,
             ),
             definition::<BatchReadArgs>(
                 "batch_read",
-                "Read up to 8 targeted file fragments with 1-based inclusive line ranges.",
+                "Read up to 8 targeted file fragments with 1-based inclusive line ranges. Default 96 KiB (configurable); truncation preserves complete lines and ends with BATCH_READ_TRUNCATION JSON listing every unread path, last_output_line and remaining_start_line/remaining_end_line for exact continuation.",
+                true,
+            ),
+            definition::<GitDiffArgs>(
+                "git_diff",
+                "Read a unified Git diff filtered by literal workspace-relative paths. staged defaults false; optional base_ref commit, context_lines default 3, max_bytes defaults to configured 96 KiB. Includes truncation file/hunk location and an untracked-file notice; no external diff/textconv.",
                 true,
             ),
             definition::<SafePatchArgs>(
@@ -87,6 +96,11 @@ pub fn tool_definitions() -> Vec<Tool> {
                 "Run a configured allowlist preset without a shell; accepts only permitted arguments and bounded execution/output.",
                 false,
             ),
+            definition::<ShellExecArgs>(
+                "shell_exec",
+                "Execute an unrestricted shell command (NOT an OS sandbox, no rollback). command required; optional workspace-relative subpath; shell powershell (default) or cmd; timeout_ms default 60000, maximum 300000. Windows UTF-8; entire process tree terminated on timeout/cancel. Returns JSON exit_code/stdout/stderr/duration_ms/timed_out/cancelled. Each stream keeps 8 KiB head + 56 KiB tail and marks omitted bytes; command/result recorded in workspace ledger.",
+                false,
+            ),
             definition::<RollbackLastArgs>(
                 "rollback_last",
                 "Restore the most recent recovery snapshot or a specified snapshot_id. The previous compiler check becomes stale.",
@@ -94,7 +108,12 @@ pub fn tool_definitions() -> Vec<Tool> {
             ),
         ]
     });
-    DEFINITIONS.clone()
+    let mut tools = DEFINITIONS.clone();
+    if !allow_shell_exec {
+        // Safe-by-default: omit shell_exec entirely unless explicitly enabled.
+        tools.retain(|tool| tool.name != "shell_exec");
+    }
+    tools
 }
 
 /// Every stateless HTTP request shares the same workspace, mutation lock and guard.
@@ -103,6 +122,7 @@ pub struct McpServer {
     core: Arc<AgentTools>,
     guard: ExecutionGuard,
     next_call: Arc<AtomicU64>,
+    allow_shell_exec: bool,
 }
 
 struct ActiveCall {
@@ -122,10 +142,12 @@ impl Drop for ActiveCall {
 
 impl McpServer {
     pub fn new(core: AgentTools, guard: ExecutionGuard) -> Self {
+        let allow_shell_exec = core.allow_shell_exec();
         Self {
             core: Arc::new(core),
             guard,
             next_call: Arc::new(AtomicU64::new(1)),
+            allow_shell_exec,
         }
     }
 
@@ -133,12 +155,24 @@ impl McpServer {
         self.guard.clone()
     }
 
+    /// Whether this server advertises and permits the `shell_exec` tool.
+    pub fn allow_shell_exec(&self) -> bool {
+        self.allow_shell_exec
+    }
+
     async fn guarded_call(
         &self,
         request: CallToolRequestParams,
         client_cancel: CancellationToken,
     ) -> Result<CallToolResponse, McpError> {
-        if !tool_definitions()
+        if request.name == "shell_exec" && !self.allow_shell_exec {
+            return Err(McpError::new(
+                ErrorCode::METHOD_NOT_FOUND,
+                "shell_exec is disabled in safe mode; restart with --enable-shell-exec or set allow_shell_exec = true",
+                None,
+            ));
+        }
+        if !tool_definitions(self.allow_shell_exec)
             .iter()
             .any(|tool| tool.name == request.name)
         {
@@ -159,7 +193,22 @@ impl McpServer {
         let core = self.core.clone();
         let worker_cancel = cancel.clone();
         let runtime = tokio::runtime::Handle::current();
-        let output = self.guard.run_with_guard(id, HARD_TIMEOUT_MS, async move {
+        let is_shell = request.name == "shell_exec";
+        let timeout_ms = if is_shell {
+            // The process deadline starts after acquiring the mutation lock.
+            // Reserve cleanup time without extending other tools' 20s contract.
+            request
+                .arguments
+                .as_ref()
+                .and_then(|a| a.get("timeout_ms"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(60_000)
+                .min(300_000)
+                .saturating_add(5_000)
+        } else {
+            HARD_TIMEOUT_MS
+        };
+        let output = self.guard.run_with_limit(id, timeout_ms, async move {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Ok("[ERROR] execution was cancelled".to_owned()),
@@ -169,6 +218,11 @@ impl McpServer {
                     // cooperative; commit's non-awaiting atomic section finishes
                     // consistently rather than being interrupted mid-rename.
                     tokio::task::spawn_blocking(move || runtime.block_on(async move {
+                        if is_shell {
+                            // Let the supervised process handle cancellation and
+                            // persist its final audit record even if HTTP drops.
+                            return dispatch_tool(core, request, worker_cancel).await;
+                        }
                         tokio::select! {
                             biased;
                             _ = worker_cancel.cancelled() => Ok("[ERROR] execution was cancelled".to_owned()),
@@ -206,13 +260,15 @@ async fn dispatch_tool(
 ) -> Result<String, McpError> {
     let args = request.arguments;
     Ok(match request.name.as_ref() {
-        "workspace_snapshot" => bounded(
+        "workspace_snapshot" => core.bounded_read(
             core.workspace_snapshot_inner(arguments(args)?, &cancel)
                 .await,
         ),
-        "code_outline" => bounded(core.code_outline_inner(arguments(args)?, &cancel)),
-        "code_search" => bounded(core.code_search_inner(arguments(args)?, &cancel)),
-        "batch_read" => bounded(core.batch_read_inner(arguments(args)?, &cancel)),
+        "code_outline" => core.bounded_read(core.code_outline_inner(arguments(args)?, &cancel)),
+        "code_search" => core.bounded_read(core.code_search_inner(arguments(args)?, &cancel)),
+        "batch_read" => core.bounded_read(core.batch_read_inner(arguments(args)?, &cancel)),
+        "git_diff" => core.git_diff(arguments(args)?, cancel).await,
+        "shell_exec" => core.shell_exec(arguments(args)?, cancel).await,
         "safe_patch" => core.safe_patch(arguments(args)?, cancel).await,
         "scoped_exec" => core.scoped_exec(arguments(args)?, cancel).await,
         "rollback_last" => core.rollback_last(arguments(args)?).await,
@@ -228,10 +284,15 @@ async fn dispatch_tool(
 
 impl ServerHandler for McpServer {
     fn get_info(&self) -> ServerConfig {
+        let instructions = if self.allow_shell_exec {
+            format!("{SERVER_INSTRUCTIONS} [full mode: shell_exec enabled]")
+        } else {
+            format!("{SERVER_INSTRUCTIONS} [safe mode: shell_exec disabled]")
+        };
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_protocol_version(ProtocolVersion::V_2025_11_25)
             .with_server_info(Implementation::new("gemlatch", env!("CARGO_PKG_VERSION")))
-            .with_instructions(SERVER_INSTRUCTIONS)
+            .with_instructions(instructions)
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
@@ -246,11 +307,13 @@ impl ServerHandler for McpServer {
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items(tool_definitions()))
+        Ok(ListToolsResult::with_all_items(tool_definitions(
+            self.allow_shell_exec,
+        )))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        tool_definitions()
+        tool_definitions(self.allow_shell_exec)
             .into_iter()
             .find(|tool| tool.name == name)
     }
@@ -327,6 +390,19 @@ pub struct ScopedExecArgs {
     pub timeout_ms: Option<u64>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ShellExecArgs {
+    /// Unrestricted shell code, not confined to the workspace by the OS.
+    pub command: String,
+    /// Relative working directory, default workspace root.
+    pub subpath: Option<String>,
+    /// powershell (default) or cmd.
+    pub shell: Option<Shell>,
+    /// Default 60000; values above 300000 are capped; zero is rejected.
+    pub timeout_ms: Option<u64>,
+}
+
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RollbackLastArgs {
@@ -341,8 +417,10 @@ pub struct AgentTools {
     sandbox: SandboxPath,
     snapshots: SnapshotManager,
     executor: AllowlistExecutor,
+    response_bytes: usize,
     ledger: Mutex<WorkspaceLedger>,
     mutation: tokio::sync::Mutex<()>,
+    allow_shell_exec: bool,
 }
 
 impl AgentTools {
@@ -350,17 +428,31 @@ impl AgentTools {
         let root = root.as_ref();
         // Fail closed before the caller can expose any tool endpoint.
         let executor = AllowlistExecutor::load(root, allowlist)?;
+        let allow_shell_exec = executor.allow_shell_exec();
         Ok(Self {
             sandbox: SandboxPath::new(root)?,
             snapshots: SnapshotManager::new(root)?,
+            response_bytes: executor.max_response_bytes(),
             executor,
             ledger: Mutex::new(WorkspaceLedger::load(root)?),
             mutation: tokio::sync::Mutex::new(()),
+            allow_shell_exec,
         })
     }
 
+    /// Whether the operator enabled unrestricted shell execution.
+    pub fn allow_shell_exec(&self) -> bool {
+        self.allow_shell_exec
+    }
+
+    /// Override the allowlist-derived shell setting (e.g. the CLI flag).
+    pub fn with_shell_exec(mut self, enabled: bool) -> Self {
+        self.allow_shell_exec = enabled;
+        self
+    }
+
     pub async fn workspace_snapshot(&self, args: WorkspaceSnapshotArgs) -> String {
-        bounded(
+        self.bounded_read(
             self.workspace_snapshot_inner(args, &CancellationToken::new())
                 .await,
         )
@@ -459,7 +551,7 @@ impl AgentTools {
     }
 
     pub fn code_outline(&self, args: CodeOutlineArgs) -> String {
-        bounded(self.code_outline_inner(args, &CancellationToken::new()))
+        self.bounded_read(self.code_outline_inner(args, &CancellationToken::new()))
     }
 
     fn code_outline_inner(
@@ -483,11 +575,25 @@ impl AgentTools {
                 }
             };
             if !entry.file_type().is_some_and(|kind| kind.is_file())
-                || entry.path().extension().is_none_or(|ext| ext != "rs")
+                || entry
+                    .path()
+                    .extension()
+                    .is_none_or(|ext| !matches!(ext.to_str(), Some("rs" | "ts" | "tsx")))
+                || entry.path().to_string_lossy().ends_with(".d.ts")
+                || entry
+                    .path()
+                    .strip_prefix(self.sandbox.root())
+                    .unwrap_or(entry.path())
+                    .components()
+                    .any(|part| {
+                        part.as_os_str()
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case("dist")
+                    })
             {
                 continue;
             }
-            if count >= max_files || output.len() >= TOOL_RESPONSE_BYTES {
+            if count >= max_files || output.len() >= self.response_bytes {
                 output.push_str("[files folded; narrow subpath or increase max_files]\n");
                 break;
             }
@@ -501,27 +607,31 @@ impl AgentTools {
                 }
             };
             let mut signatures = Vec::new();
-            match syn::parse_file(&source) {
-                Ok(ast) => outline_items(&ast.items, &mut signatures),
-                Err(error) => {
-                    signatures.push(format!(
-                        "[syntax-fallback] {}",
-                        clip_chars(&error.to_string(), 120)
-                    ));
-                    outline_fallback(&source, &mut signatures);
+            if safe_path.extension().is_some_and(|ext| ext == "rs") {
+                match syn::parse_file(&source) {
+                    Ok(ast) => outline_items(&ast.items, &mut signatures),
+                    Err(error) => {
+                        signatures.push(format!(
+                            "[syntax-fallback] {}",
+                            clip_chars(&error.to_string(), 120)
+                        ));
+                        outline_fallback(&source, &mut signatures);
+                    }
                 }
+            } else {
+                signatures = crate::typescript::outline(&source);
             }
             output.push_str(&format!("{relative}: {}\n", signatures.join(" | ")));
             count += 1;
         }
         if count == 0 && output.is_empty() {
-            output.push_str("(no Rust files)\n");
+            output.push_str("(no Rust/TypeScript/TSX files)\n");
         }
         Ok(output)
     }
 
     pub fn code_search(&self, args: CodeSearchArgs) -> String {
-        bounded(self.code_search_inner(args, &CancellationToken::new()))
+        self.bounded_read(self.code_search_inner(args, &CancellationToken::new()))
     }
 
     fn code_search_inner(
@@ -550,7 +660,7 @@ impl AgentTools {
             if cancel.is_cancelled() {
                 return Err(problem("execution was cancelled"));
             }
-            if hits >= max_hits || output.len() >= TOOL_RESPONSE_BYTES {
+            if hits >= max_hits || output.len() >= self.response_bytes {
                 limited = true;
                 break;
             }
@@ -571,7 +681,7 @@ impl AgentTools {
                 continue;
             }
             let safe_path = self.sandbox.resolve_existing(entry.path())?;
-            let mut sink = SearchSink::new(max_hits - hits, context);
+            let mut sink = SearchSink::new(max_hits - hits, context, self.response_bytes);
             let result = SearcherBuilder::new()
                 .line_number(true)
                 .before_context(context)
@@ -593,7 +703,7 @@ impl AgentTools {
             let relative = self.relative(&safe_path);
             for (line, text) in sink.rows {
                 output.push_str(&format!("{relative}:{line}: {text}\n"));
-                if output.len() >= TOOL_RESPONSE_BYTES {
+                if output.len() >= self.response_bytes {
                     limited = true;
                     break;
                 }
@@ -611,7 +721,7 @@ impl AgentTools {
     }
 
     pub fn batch_read(&self, args: BatchReadArgs) -> String {
-        bounded(self.batch_read_inner(args, &CancellationToken::new()))
+        self.bounded_read(self.batch_read_inner(args, &CancellationToken::new()))
     }
 
     fn batch_read_inner(
@@ -622,37 +732,33 @@ impl AgentTools {
         if args.items.len() > 8 {
             return Err(problem("batch_read accepts at most 8 fragments"));
         }
-        let mut output = String::new();
+        let mut fragments = Vec::new();
         for item in args.items {
             if cancel.is_cancelled() {
                 return Err(problem("execution was cancelled"));
             }
             let path = self.resolve_path(&item.path)?;
             let text = read_text(&path)?;
-            let lines = text.lines().collect::<Vec<_>>();
+            let total = text.lines().count();
             let start = item.start_line.unwrap_or(1);
             if start == 0 || item.end_line.is_some_and(|end| end < start) {
                 return Err(problem(
                     "line ranges must be 1-based with end_line >= start_line",
                 ));
             }
-            let end = item.end_line.unwrap_or(lines.len()).min(lines.len());
-            output.push_str(&format!(
-                "=== {} [Lines {start}-{end} / {}] ===\n",
-                self.relative(&path),
-                lines.len()
-            ));
-            if start > end {
-                output.push_str("(no lines in requested range)\n");
-            }
-            for (index, line) in lines.iter().enumerate().take(end).skip(start - 1) {
-                output.push_str(&format!("L{}: {line}\n", index + 1));
-                if output.len() > TOOL_RESPONSE_BYTES {
-                    return Ok(output);
-                }
-            }
+            let end = item.end_line.unwrap_or(total).min(total);
+            fragments.push(crate::read_output::Fragment {
+                path: self.relative(&path),
+                text,
+                start,
+                end,
+            });
         }
-        Ok(output)
+        Ok(crate::read_output::render(
+            &fragments,
+            self.response_bytes,
+            cancel,
+        )?)
     }
 
     pub async fn safe_patch(&self, args: SafePatchArgs, cancel: CancellationToken) -> String {
@@ -718,7 +824,7 @@ impl AgentTools {
         );
         // Verification must remain visible even if a unified diff exceeds 32KiB.
         let suffix = truncate_utf8(&suffix, 20 * 1024, "\n[verification output truncated]");
-        let budget = TOOL_RESPONSE_BYTES.saturating_sub(header.len() + suffix.len());
+        let budget = MUTATION_RESPONSE_BYTES.saturating_sub(header.len() + suffix.len());
         Ok(format!(
             "{header}{}{suffix}",
             truncate_utf8(&diff, budget, "\n[diff truncated; narrow edits]")
@@ -908,6 +1014,74 @@ impl AgentTools {
         Ok(text)
     }
 
+    pub async fn git_diff(&self, args: GitDiffArgs, cancel: CancellationToken) -> String {
+        // git_diff applies its own per-call limit and structured footer; do not
+        // re-truncate it through the generic read-only output wrapper.
+        let _operation = self.mutation.lock().await;
+        let max_bytes = args.max_bytes.unwrap_or(self.response_bytes);
+        crate::git_diff::diff(&self.sandbox, args, self.response_bytes, cancel)
+            .await
+            .unwrap_or_else(|error| {
+                truncate_utf8(&format!("[ERROR] {error}"), max_bytes.max(256), TRUNCATED)
+            })
+    }
+
+    pub async fn shell_exec(&self, args: ShellExecArgs, cancel: CancellationToken) -> String {
+        if !self.allow_shell_exec {
+            return "[ERROR] shell_exec is disabled in safe mode; restart with --enable-shell-exec or set allow_shell_exec = true".to_owned();
+        }
+        self.shell_exec_inner(args, cancel)
+            .await
+            .unwrap_or_else(|error| format!("[ERROR] {error}"))
+    }
+
+    async fn shell_exec_inner(
+        &self,
+        args: ShellExecArgs,
+        cancel: CancellationToken,
+    ) -> ToolResult<String> {
+        let _operation = tokio::select! {
+            _ = cancel.cancelled() => return Err(problem("execution was cancelled before starting")),
+            operation = self.mutation.lock() => operation,
+        };
+        let shell = args.shell.unwrap_or_default();
+        let shell_name = match shell {
+            Shell::PowerShell => "powershell",
+            Shell::Cmd => "cmd",
+        };
+        let result = crate::shell::execute(
+            self.sandbox.root(),
+            &args.command,
+            args.subpath.as_deref(),
+            shell,
+            args.timeout_ms,
+            cancel,
+        )
+        .await;
+        let record = CommandRecord {
+            command: args.command,
+            subpath: args.subpath.unwrap_or_else(|| ".".into()),
+            shell: shell_name.into(),
+            timestamp: String::new(),
+            duration_ms: result.as_ref().map_or(0, |r| r.duration_ms),
+            exit_code: result.as_ref().ok().and_then(|r| r.exit_code),
+            timed_out: result.as_ref().is_ok_and(|r| r.timed_out),
+            cancelled: result.as_ref().is_ok_and(|r| r.cancelled),
+            error: result.as_ref().err().map(ToString::to_string),
+        };
+        let ledger_error = self
+            .ledger
+            .lock()
+            .map_err(poisoned)?
+            .record_command(record)
+            .err();
+        let mut value = serde_json::to_value(result?)?;
+        if let Some(error) = ledger_error {
+            value["ledger_error"] = serde_json::Value::String(error.to_string());
+        }
+        Ok(serde_json::to_string(&value)?)
+    }
+
     pub async fn rollback_last(&self, args: RollbackLastArgs) -> String {
         bounded(self.rollback_last_inner(args).await)
     }
@@ -927,6 +1101,11 @@ impl AgentTools {
         Ok(format!(
             "[RESTORED] {id}\nprevious check is stale; run cargo_check to revalidate"
         ))
+    }
+
+    fn bounded_read(&self, result: ToolResult<String>) -> String {
+        let text = result.unwrap_or_else(|error| format!("[ERROR] {error}"));
+        truncate_utf8(&text, self.response_bytes, TRUNCATED)
     }
 
     fn relative(&self, path: &Path) -> String {
@@ -951,7 +1130,7 @@ fn bounded(result: ToolResult<String>) -> String {
         Ok(text) => text,
         Err(error) => format!("[ERROR] {error}"),
     };
-    truncate_utf8(&text, TOOL_RESPONSE_BYTES, TRUNCATED)
+    truncate_utf8(&text, MUTATION_RESPONSE_BYTES, TRUNCATED)
 }
 
 fn problem(message: impl Into<String>) -> ToolError {
@@ -961,7 +1140,7 @@ fn poisoned<T>(_: std::sync::PoisonError<T>) -> io::Error {
     io::Error::other("workspace ledger lock poisoned")
 }
 
-fn reject_reserved(path: &Path) -> ToolResult<()> {
+pub(crate) fn reject_reserved(path: &Path) -> ToolResult<()> {
     for component in path.components() {
         if let Component::Normal(part) = component {
             let name = part.to_string_lossy();
@@ -1151,10 +1330,11 @@ struct SearchSink {
     binary: bool,
     limited: bool,
     bytes: usize,
+    max_bytes: usize,
 }
 
 impl SearchSink {
-    fn new(max_hits: usize, context: usize) -> Self {
+    fn new(max_hits: usize, context: usize, max_bytes: usize) -> Self {
         Self {
             rows: Vec::new(),
             hits: 0,
@@ -1164,6 +1344,7 @@ impl SearchSink {
             binary: false,
             limited: false,
             bytes: 0,
+            max_bytes,
         }
     }
 
@@ -1171,7 +1352,7 @@ impl SearchSink {
         if self.rows.last().is_some_and(|(last, _)| *last == line) {
             return true;
         }
-        if self.bytes >= TOOL_RESPONSE_BYTES {
+        if self.bytes >= self.max_bytes {
             self.limited = true;
             return false;
         }
@@ -1291,17 +1472,36 @@ mod mcp_tests {
         (directory, McpServer::new(core, ExecutionGuard::new()))
     }
 
+    fn server_with_shell() -> (TempDir, McpServer) {
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let allowlist = directory.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../allowlist.toml")).unwrap();
+        let core = AgentTools::new(&root, allowlist)
+            .unwrap()
+            .with_shell_exec(true);
+        (directory, McpServer::new(core, ExecutionGuard::new()))
+    }
+
     #[test]
-    fn exact_tools_annotations_schemas_and_protocols() {
-        let (_directory, server) = server();
-        let info = server.get_info();
-        assert_eq!(info.protocol_version, ProtocolVersion::V_2025_11_25);
-        assert_eq!(info.instructions.as_deref(), Some(SERVER_INSTRUCTIONS));
-        assert_eq!(server.supported_protocol_versions().len(), 2);
-        let definitions = tool_definitions();
-        assert_eq!(definitions.len(), 7);
+    fn safe_mode_hides_shell_exec_and_full_mode_exposes_it() {
+        let (_directory, safe) = server();
+        assert!(!safe.allow_shell_exec());
+        let safe_info = safe.get_info();
+        assert_eq!(safe_info.protocol_version, ProtocolVersion::V_2025_11_25);
+        assert!(
+            safe_info
+                .instructions
+                .as_deref()
+                .unwrap()
+                .contains("safe mode")
+        );
+        assert_eq!(safe.supported_protocol_versions().len(), 2);
+        let safe_defs = tool_definitions(false);
+        assert_eq!(safe_defs.len(), 8);
         assert_eq!(
-            definitions
+            safe_defs
                 .iter()
                 .map(|t| t.name.as_ref())
                 .collect::<Vec<_>>(),
@@ -1310,18 +1510,67 @@ mod mcp_tests {
                 "code_outline",
                 "code_search",
                 "batch_read",
+                "git_diff",
                 "safe_patch",
                 "scoped_exec",
                 "rollback_last",
             ]
         );
-        for (index, tool) in definitions.iter().enumerate() {
+        assert!(safe.get_tool("shell_exec").is_none());
+
+        let (_directory, full) = server_with_shell();
+        assert!(full.allow_shell_exec());
+        assert!(
+            full.get_info()
+                .instructions
+                .as_deref()
+                .unwrap()
+                .contains("full mode")
+        );
+        let full_defs = tool_definitions(true);
+        assert_eq!(full_defs.len(), 9);
+        assert_eq!(
+            full_defs
+                .iter()
+                .map(|t| t.name.as_ref())
+                .collect::<Vec<_>>(),
+            [
+                "workspace_snapshot",
+                "code_outline",
+                "code_search",
+                "batch_read",
+                "git_diff",
+                "safe_patch",
+                "scoped_exec",
+                "shell_exec",
+                "rollback_last",
+            ]
+        );
+        assert!(full.get_tool("shell_exec").is_some());
+
+        for (index, tool) in full_defs.iter().enumerate() {
             let wire = serde_json::to_value(tool).unwrap();
-            assert_eq!(wire["annotations"]["readOnlyHint"], index < 4);
-            assert_eq!(wire["annotations"]["destructiveHint"], index >= 4);
+            assert_eq!(wire["annotations"]["readOnlyHint"], index < 5);
+            assert_eq!(wire["annotations"]["destructiveHint"], index >= 5);
             assert_eq!(wire["inputSchema"]["type"], "object");
             assert_eq!(wire["inputSchema"]["additionalProperties"], false);
         }
+    }
+
+    #[tokio::test]
+    async fn safe_mode_rejects_direct_shell_exec_without_executing() {
+        let (_directory, server) = server();
+        let request = CallToolRequestParams::new("shell_exec");
+        let error = server
+            .guarded_call(request, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::METHOD_NOT_FOUND);
+        assert!(
+            error.message.contains("shell_exec is disabled"),
+            "{error:?}"
+        );
+        assert_eq!(server.guard.cancel_all(), 0);
     }
 
     #[tokio::test]
@@ -1374,6 +1623,37 @@ mod mcp_tests {
         assert!(call.await.unwrap_err().is_cancelled());
         assert_eq!(server.guard.cancel_all(), 0);
         drop(lock);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn shell_mcp_call_can_run_longer_than_the_ordinary_twenty_second_guard() {
+        let (_directory, server) = server_with_shell();
+        let mut request = CallToolRequestParams::new("shell_exec");
+        request.arguments = Some(
+            serde_json::from_value(serde_json::json!({
+                "command": "Start-Sleep -Seconds 21; [Console]::Write('completed after 20s')",
+                "timeout_ms": 25_000,
+            }))
+            .unwrap(),
+        );
+        let result = server
+            .guarded_call(request, CancellationToken::new())
+            .await
+            .unwrap();
+        let wire = serde_json::to_value(ServerResult::from(result)).unwrap();
+        assert_ne!(wire["isError"], true, "{wire}");
+        let text = wire["content"][0]["text"].as_str().unwrap();
+        let result: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(result["timed_out"], false, "{text}");
+        assert_eq!(result["exit_code"], 0, "{text}");
+        assert!(
+            result["stdout"]
+                .as_str()
+                .unwrap()
+                .contains("completed after 20s")
+        );
+        assert_eq!(server.guard.cancel_all(), 0);
     }
 
     #[tokio::test]

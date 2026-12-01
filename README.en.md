@@ -8,15 +8,17 @@
 
 [简体中文](README.md) | English
 
-A single-binary Rust MCP gateway that latches Gemini Web natively onto your local workspace — 7 agent-grade compound tools, AST outline, atomic patch + cargo check, and instant rollback.
+A single-binary Rust MCP gateway that latches Gemini Web natively onto your local workspace — 9 agent-grade compound tools, AST outline, atomic patch + cargo check, and instant rollback.
 
-GemLatch (`gemlatch`) connects **Gemini Web's official Custom Apps / Developer Mode** (`gemini.google.com`) to a sandboxed local workspace over Streamable HTTP — **without browser extensions, DOM scraping, or consuming separate CLI/IDE Agent quotas**. It targets Rust projects (the AST outline and `cargo check` verification are Rust-specific); the remaining tools work on any text files.
+GemLatch (`gemlatch`) connects **Gemini Web's official Custom Apps / Developer Mode** (`gemini.google.com`) to a sandboxed local workspace over Streamable HTTP — **without browser extensions, DOM scraping, or consuming separate CLI/IDE Agent quotas**. It supports Rust and TypeScript/TSX outlines (`cargo check` verification remains Rust-specific); text tools work on any text files. The separate unrestricted shell tool is high-privilege access, not an OS sandbox.
 
 Three cores:
 
 - **Architecture — the official protocol, not the page.** Streamable HTTP MCP plus a 256-bit private path turns the Gemini Web quota you already have into native function calling with multi-step tool chaining.
-- **Interaction — 7 composite tools for one whole edit loop.** Tree + ledger → AST outline → search → batch read → atomic patch with `cargo check` → rollback. A task typically takes a handful of turns instead of dozens.
-- **Security — the sandbox lives inside the process.** Canonicalized paths, no shell, exact-match atomic writes, `.mcp-trash/` snapshots: a confused model cannot leave the workspace, and a bad edit is one `rollback_last` away.
+- **Interaction — 9 composite tools for one whole edit loop.** Tree + ledger → AST outline → search → batch read → atomic patch with `cargo check` → rollback. A task typically takes a handful of turns instead of dozens.
+- **Security — explicit trust boundaries.** File tools validate canonical paths and symlinks; `scoped_exec` retains its no-shell allowlist, and patches have recovery snapshots. New `shell_exec` runs unrestricted OS commands, can access files outside the workspace, and cannot be rolled back. Expose it only to trusted clients and approve each call.
+
+> **🔒 Safe-by-Default dual mode.** The out-of-the-box config exposes only **8 tools**; `shell_exec` is **hidden and direct calls are rejected (JSON-RPC `-32601`) without ever executing**. The 9th tool only appears when you explicitly set `allow_shell_exec = true` (`allowlist.toml`) or start with `--enable-shell-exec` (the `/health` `tools` and `shell_exec` fields reflect the active mode). **Once enabled it is unrestricted command execution with no OS sandbox and no `rollback_last` protection** — enable it only for trusted clients and approve each call.
 
 ---
 
@@ -40,7 +42,7 @@ Connecting a web chat UI to local code via browser-extension DOM injection is fr
 How each of those three cores is built:
 
 - **100% Official Protocol**: Implements MCP Streamable HTTP (`2025-11-25` and `2025-03-26`) via [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk), enabling native structured function calling, multi-step Tool Chaining, and Gemini's native **Allow / Deny** confirmation cards for mutating tools.
-- **7 Agent-Grade Composite Tools**: Designed to cut round-trips from 15–20 turns down to 2–4 turns while staying within bounded context budgets (`32 KiB` UTF-8 safe truncation).
+- **9 Agent-Grade Composite Tools**: Designed to cut round-trips from 15–20 turns down to 2–4 turns while staying within bounded context budgets (read-only output defaults to configurable `96 KiB`; batch reads preserve complete lines and structured continuation ranges).
 - **Hard Filesystem Sandbox**: Mandatory non-empty `--root`, `fs::canonicalize` path validation, parent-traversal rejection, symlink-escape detection, and hard exclusion of `.git/`, `.mcp-trash/`, `target/`, and `node_modules/`.
 - **Atomic Patch + Verify-on-Write + Rollback**: `safe_patch` preflights exact match counts in memory before touching disk, saves pre-write snapshots to `.mcp-trash/`, performs atomic temp-file renames with compensation on failure, optionally runs `cargo_check` in the same call, and supports one-click restoration via `rollback_last`.
 - **Shell-Free Command Allowlist**: `scoped_exec` spawns approved binaries directly via `Command::new` (no `cmd /c`, `powershell`, or `sh`), enforces an 18-second process timeout (`kill_on_drop`), and caps output to first `4 KiB` + last `12 KiB`.
@@ -54,23 +56,25 @@ How each of those three cores is built:
 flowchart TD
     A["<b>Layer 3 · Gemini Web</b><br/>gemini.google.com · English UI / Developer Mode<br/>Native Custom MCP App<br/>Structured function calling &amp; multi-step tool chaining<br/>Allow / Deny cards driven by readOnlyHint / destructiveHint"]
     B["<b>Layer 2 · Cloudflare Tunnel (cloudflared)</b><br/>Forwards public HTTPS to loopback 127.0.0.1:3006<br/>Proxy headers on /health or /abort are rejected with 403"]
-    C["<b>Layer 1 · gemlatch (single Rust binary)</b><br/>rmcp + axum + tokio + syn + ignore<br/>Constant-time 256-bit path key + Origin validation<br/>20s request hard timeout + POST /abort cancellation<br/>SandboxPath + .mcp-trash/ snapshots + WorkspaceLedger"]
+    C["<b>Layer 1 · gemlatch (single Rust binary)</b><br/>rmcp + axum + tokio + syn + ignore<br/>Constant-time 256-bit path key + Origin validation<br/>20s ordinary requests; shell up to 300s + cleanup grace<br/>POST /abort cancellation + process-tree termination<br/>SandboxPath + .mcp-trash/ snapshots + WorkspaceLedger"]
     A -->|"HTTPS · Streamable HTTP (POST)<br/>https://&lt;subdomain&gt;.trycloudflare.com/mcp/&lt;256-bit-key&gt;"| B
     B -->|"127.0.0.1:3006 (loopback only)"| C
 ```
 
 ---
 
-## The 7 Built-in Tools
+## The Built-in Tools (8 by default, 9 in full mode)
 
-On `initialize`, the server automatically injects `SERVER_INSTRUCTIONS` into the model context so you don't have to paste manual rules into every chat.
+On `initialize`, the server automatically injects `SERVER_INSTRUCTIONS` into the model context so you don't have to paste manual rules into every chat. The default safe mode registers the first 8 tools below; `shell_exec` is the 9th and appears only when `allow_shell_exec = true` or `--enable-shell-exec` is set.
 
 | Tool | Annotation | Purpose & Guardrails |
 |---|---|---|
 | `workspace_snapshot` | `readOnlyHint: true` | Respects `.gitignore` (via `ignore`), returns bounded directory tree (`depth=3`, `max_entries=500`), scoped `git status --short` / `git diff --stat`, and `WorkspaceLedger` summary (reserving tail budget so recent edits/checks aren't lost). |
-| `code_outline` | `readOnlyHint: true` | Parses `.rs` files using `syn` AST (with regex fallback for broken syntax) to list `mod`, `struct`, `enum`, `trait`, `impl`, and `fn` signatures + line numbers without function bodies. |
+| `code_outline` | `readOnlyHint: true` | `.rs`: `syn` AST with syntax fallback. `.ts/.tsx`: pure Rust lexical scanner for top-level `interface/type/enum/class/function`, exported functions/components and class methods, with exact 1-based lines and no bodies. Skips `.d.ts`, `dist/`, `node_modules/`. |
 | `code_search` | `readOnlyHint: true` | Embedded ripgrep engine (`grep-searcher` + `ignore`), skips binaries & `target/`, supports regex, optional `glob`, `subpath`, and line `context` (`context` defaults to 2 lines, `max_hits` to 60). |
-| `batch_read` | `readOnlyHint: true` | Reads up to 8 file fragments with 1-based inclusive `[start_line, end_line]` ranges (`L{n}:` prefixes and total line count), bounded at `32 KiB`. |
+| `batch_read` | `readOnlyHint: true` | Reads up to 8 file fragments with 1-based inclusive `[start_line, end_line]` ranges (`L{n}:` prefixes and total line count), default cap `96 KiB`; truncates at complete lines with JSON continuation ranges for every unfinished file. |
+| `git_diff` | `readOnlyHint: true` | Unified diffs for literal workspace `paths`, optional `staged`, `base_ref`, `context_lines`, `max_bytes` (default 96 KiB). Disables external diff/textconv; reports truncated file/hunk location and an untracked-file notice. |
+| `shell_exec` | `destructiveHint: true` | **Full mode only (explicit opt-in).** Unrestricted PowerShell (default)/CMD with relative `subpath`, 60s default/300s maximum timeout, UTF-8, process-tree termination, head/tail capture per stream and JSON results. Command, duration and exit code are logged locally; no OS sandbox or rollback. |
 | `safe_patch` | `destructiveHint: true` | Two-phase atomic multi-file patch: verifies every `old_str` occurrence count strictly matches `expect` (default `1`) before writing anything → creates `.mcp-trash/` snapshot → atomic rename → returns `similar` unified diff. Optional `verify: "cargo_check"` (or `"git_readonly"`) runs verification in the same turn. |
 | `scoped_exec` | `destructiveHint: true` | Executes a preset from `allowlist.toml` directly without a shell; rejects disallowed subcommands/metacharacters; 18s timeout. Ships with `cargo_check`, `cargo_test`, `git_readonly`; writable presets are opt-in — see [Configuration](#configuration-allowlisttoml). |
 | `rollback_last` | `destructiveHint: true` | Atomically restores the latest or specified `snapshot_id` from `.mcp-trash/`, including deleting files newly created in that snapshot. |
@@ -194,11 +198,11 @@ Inside Developer Mode, create a new Custom MCP App and fill in:
 
 #### Step 4 · Confirm the tools are discovered
 
-After saving, the panel should list all **7 tools**. Fewer than 7 usually means the tunnel is not reachable or the key does not match — run `.\scripts\verify-public.ps1 -FullSmoke` to diagnose.
+After saving, the panel should list **8 tools** by default (safe mode, no `shell_exec`); if you start with `allow_shell_exec = true` or `--enable-shell-exec` it should list **9 tools**. A different count usually means the tunnel is not reachable, the key does not match, or the mode differs — run `.\scripts\verify-public.ps1 -FullSmoke` to diagnose.
 
 #### Step 5 · Start chatting
 
-In chat, mention `@<Your App Name>` and ask Gemini to inspect your project with `workspace_snapshot` or `code_outline`. Mutating tools (`safe_patch`, `scoped_exec`, `rollback_last`) will show Gemini's **Allow / Deny** confirmation card before execution.
+In chat, mention `@<Your App Name>` and ask Gemini to inspect your project with `workspace_snapshot` or `code_outline`. Mutating tools (`safe_patch`, `scoped_exec`, `shell_exec`, `rollback_last`) will show Gemini's **Allow / Deny** confirmation card before execution.
 
 ---
 
@@ -213,7 +217,53 @@ Presets in the shipped [`allowlist.toml`](allowlist.toml) — none of them can m
 
 Two **writable** presets are available but not shipped: [`examples/allowlist.writable.toml`](examples/allowlist.writable.toml) defines `cargo_any` (`build`/`check`/`clippy`/`fmt`/`run`/`test`) and `git_any` (read-only git commands plus `add`, `commit`, `switch`, `checkout`, `restore`, `stash`, `merge`, `rebase`, `tag`). Copy them into your own `allowlist.toml` if you want them. They cannot be used as a verifier, they are never snapshotted or rolled back, and they only run when a model explicitly calls `scoped_exec` with that preset and you approve the Allow card.
 
-Shell executables (`cmd`, `powershell`, `pwsh`, `sh`, `bash`, `.bat`, `.ps1`, etc.) and shell metacharacters are unconditionally rejected at startup and runtime.
+Shell executables (`cmd`, `powershell`, `pwsh`, `sh`, `bash`, `.bat`, `.ps1`, etc.) and shell metacharacters remain rejected in **`scoped_exec` allowlist presets only**, at startup and runtime. This does not restrict the separate `shell_exec` tool.
+
+The top-level `allow_shell_exec` switch (default `false`) controls whether `shell_exec` is exposed: the shipped [`allowlist.toml`](allowlist.toml) keeps `allow_shell_exec = false`, so only 8 tools appear by default; set it to `true` or start with `--enable-shell-exec` to expose the 9th tool. The `scoped_exec` allowlist and `shell_exec` are independent: enabling `shell_exec` never widens the allowlist, and the allowlist cannot constrain `shell_exec`.
+
+---
+
+## Output Configuration & New Tool Examples
+
+Top-level settings in the TOML selected by `--allowlist`:
+
+```toml
+max_timeout_ms = 18000       # scoped_exec only; existing 18s hard cap unchanged
+max_response_bytes = 98304  # optional; read-only default 96 KiB, adjustable up/down
+allow_shell_exec = false    # default off; set true or use --enable-shell-exec to expose the 9th tool shell_exec
+```
+
+The byte setting applies to final `workspace_snapshot`, `code_outline`, `code_search` and `batch_read` responses; independent entry/hit/8 MiB file limits still apply. `batch_read` preserves complete lines and ends truncated output with `[BATCH_READ_TRUNCATION]` and JSON:
+
+```json
+{"truncated":true,"max_bytes":98304,"resume":[{"path":"src/main.rs","last_output_line":420,"remaining_start_line":421,"remaining_end_line":900,"total_lines":900},{"path":"README.md","last_output_line":null,"remaining_start_line":1,"remaining_end_line":100,"total_lines":100}]}
+```
+
+Resume with each remaining range as `start_line`/`end_line`. Not-started files use `last_output_line=null`. A single oversized line is not partially returned: increase the configured limit. A budget too small for complete metadata returns an explicit error, never broken continuation JSON.
+
+### `shell_exec`
+
+```json
+{"command":"cargo test --workspace","subpath":"backend","shell":"powershell","timeout_ms":120000}
+```
+
+`command` is required; `subpath` defaults to `.` and must be a workspace-relative directory without traversal or symlink escape. `shell` is `powershell` (default) or `cmd`. `timeout_ms` defaults to `60000`, is capped at `300000`, and rejects zero. Windows uses system PowerShell/CMD with UTF-8; elsewhere PowerShell requires `pwsh` and CMD is unsupported. Ordinary tools keep the 20s request guard; shell calls use their own timeout plus 5s cleanup grace.
+
+Returns JSON `exit_code` (possibly null on termination), `stdout`, `stderr`, `duration_ms`, `timed_out`, `cancelled`, and per-stream truncation/total/omitted byte counts. Each stream retains the first 8 KiB and last 56 KiB (64 KiB raw bytes plus a small omission marker), preserving diagnostic tails and valid UTF-8 boundaries. Windows Job Objects / Unix process groups terminate the whole tree on timeout, cancellation or dropped calls; pipe draining shares the same deadline. Windows preserves a console for CMD encoding; the OS may create a console window if no parent console exists.
+
+The last 10 command records are stored in `.mcp-trash/state.json` under `recent_commands`, including command/directory/shell/duration/exit/timeout/cancellation, and invalidate earlier verification status. **Do not put secrets in command strings.** This unrestricted tool can access files outside the workspace, change configuration or use the network. It has neither snapshots nor an OS sandbox; keeping the allowlist outside the workspace does not restrict it.
+
+### `git_diff`
+
+```json
+{"paths":["src/main.rs"],"staged":false,"base_ref":"HEAD","context_lines":3,"max_bytes":98304}
+```
+
+Omitted/empty `paths` means the entire current workspace. Paths are literal, workspace-relative and may name deleted tracked files. `staged=true` compares the index; `base_ref` is safely resolved to a commit first. `context_lines` defaults to 3 (maximum 1000). `max_bytes` inherits `max_response_bytes` (96 KiB), with a per-call range of `1024..16777216`. External diff/textconv, color and rename detection are disabled; internal/generated directories are excluded. `[GIT_DIFF_TRUNCATION]` JSON records the file, last diff line/hunk and remaining bytes: retry that path with a larger budget. Untracked files are not in Git diffs; the output points to `workspace_snapshot` and `batch_read`.
+
+### TypeScript Outline
+
+`.ts/.tsx` use a pure Rust lexical scanner with no tree-sitter/C build dependency. It skips comments, strings, template literals, regular expressions and JSX while retaining the compact `file: Lline signature | ...` format. It is a structural outline, not a TypeScript type checker: namespaces, interface members, destructured bindings and arbitrary HOC aliases are not expanded. Regex/division and JSX/generic ambiguity uses heuristics; exotic syntax may be omitted, and template/JSX nesting is capped at 64. Lines point to declaration keywords (method names for class methods). Existing Rust AST/fallback behavior is unchanged.
 
 ---
 
@@ -235,10 +285,18 @@ Shell executables (`cmd`, `powershell`, `pwsh`, `sh`, `bash`, `.bat`, `.ps1`, et
 
 ## Testing & Verification
 
-Run the Rust unit & integration test suite (`cargo test` includes AST outline, ripgrep search, CRLF byte-exact rollback, concurrent patch serialization, 20s hard timeout, and real child-process kill tests):
+Run all acceptance checks (96 KiB/configured budgets and continuation ranges; filtered/staged/base-ref Git diffs and path safety; TS/TSX symbol lines; shell UTF-8, head/tail capture, process-tree timeout/cancellation; existing patch/rollback/guard regressions):
 
-```bash
-cargo test --locked
+```powershell
+cargo fmt --all -- --check
+```
+
+```powershell
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+```powershell
+cargo test --workspace
 ```
 
 > The tests that exercise real child processes compile `tests/support/process_fixture.rs` with `rustc` at runtime, so `rustc` must be on `PATH` (it is, in a normal `rustup` install).

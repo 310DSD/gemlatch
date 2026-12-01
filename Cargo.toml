@@ -1,9 +1,9 @@
 [package]
 name = "gemlatch"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.96"
-description = "A single-binary Rust MCP gateway that latches Gemini Web natively onto your local workspace — 7 agent-grade compound tools, AST outline, atomic patch + cargo check, and instant rollback."
+description = "A single-binary Rust MCP gateway for Gemini Web — 8 safe-by-default tools (opt-in supervised shell_exec), Rust/TypeScript outlines, bounded reads, Git diffs, atomic patches and rollback."
 license = "MIT"
 readme = "README.md"
 keywords = ["mcp", "gemini", "rust", "sandbox", "streamable-http"]
@@ -37,3 +37,9 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 toml = "1.2.3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading"] }

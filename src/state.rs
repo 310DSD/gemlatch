@@ -63,6 +63,19 @@ pub struct RollbackRecord {
     pub timestamp: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CommandRecord {
+    pub command: String,
+    pub subpath: String,
+    pub shell: String,
+    pub timestamp: String,
+    pub duration_ms: u64,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LedgerData {
@@ -71,6 +84,7 @@ pub struct LedgerData {
     pub last_check: Option<CheckRecord>,
     pub last_verification: Option<VerificationRecord>,
     pub last_rollback: Option<RollbackRecord>,
+    pub recent_commands: Vec<CommandRecord>,
 }
 
 /// One instance per workspace, serialized by AgentTools' operation lock.
@@ -93,6 +107,12 @@ impl WorkspaceLedger {
                 ledger.data = serde_json::from_slice(&bytes)?;
                 let excess = ledger.data.recent_edits.len().saturating_sub(RECENT_LIMIT);
                 ledger.data.recent_edits.drain(..excess);
+                let excess = ledger
+                    .data
+                    .recent_commands
+                    .len()
+                    .saturating_sub(RECENT_LIMIT);
+                ledger.data.recent_commands.drain(..excess);
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
@@ -217,6 +237,22 @@ impl WorkspaceLedger {
         self.commit(next)
     }
 
+    pub fn record_command(&mut self, mut command: CommandRecord) -> Result<(), LedgerError> {
+        let mut next = self.data.clone();
+        command.timestamp = now();
+        next.recent_commands.push(command);
+        let excess = next.recent_commands.len().saturating_sub(RECENT_LIMIT);
+        next.recent_commands.drain(..excess);
+        // An unrestricted shell may mutate the workspace even when it fails.
+        if let Some(check) = &mut next.last_check {
+            check.stale = true;
+        }
+        if let Some(verification) = &mut next.last_verification {
+            verification.result.stale = true;
+        }
+        self.commit(next)
+    }
+
     pub fn render_summary(&self) -> String {
         let mut text = String::from("[WORKSPACE LEDGER]\n");
         match &self.data.last_check {
@@ -267,6 +303,15 @@ impl WorkspaceLedger {
             text.push_str(&format!(
                 "last_rollback: {} @ {}\n",
                 rollback.snapshot_id, rollback.timestamp
+            ));
+        }
+        if let Some(command) = self.data.recent_commands.last() {
+            text.push_str(&format!(
+                "last_shell: {} | {} ms | exit={:?} | timed_out={}\n",
+                truncate_utf8(&command.command.replace(['\n', '\r'], " "), 100, "…"),
+                command.duration_ms,
+                command.exit_code,
+                command.timed_out
             ));
         }
         text.push_str("recent_edits (newest first):\n");

@@ -65,7 +65,7 @@ if ($initResult -is [int] -and $initResult -ne 200) { throw 'Public initialize f
 
 $headers = @{ 'MCP-Protocol-Version' = '2025-11-25'; Accept = 'application/json, text/event-stream' }
 $toolsBody = '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
-Show 'POST tools/list (expect 200, 7 tools)' {
+Show 'POST tools/list (expect 200, 8 or 9 tools)' {
     $response = Invoke-WebRequest -Uri $endpoint -Method Post -ContentType 'application/json' -Headers $headers -Body $toolsBody -TimeoutSec 25 -UseBasicParsing
     $json = $response.Content | ConvertFrom-Json
     $names = @($json.result.tools | Select-Object -ExpandProperty name)

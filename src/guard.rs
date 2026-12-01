@@ -91,9 +91,23 @@ impl ExecutionGuard {
     where
         F: Future,
     {
+        self.run_with_limit(call_id, timeout_ms.min(HARD_TIMEOUT_MS), future)
+            .await
+    }
+
+    /// Explicit per-tool timeout, used only for the longer-lived shell runner.
+    pub async fn run_with_limit<F>(
+        &self,
+        call_id: impl Into<String>,
+        timeout_ms: u64,
+        future: F,
+    ) -> Result<F::Output, GuardError>
+    where
+        F: Future,
+    {
         let call_id = call_id.into();
         let token = self.register(call_id.clone())?;
-        let effective_timeout_ms = timeout_ms.min(HARD_TIMEOUT_MS);
+        let effective_timeout_ms = timeout_ms;
         let timeout = Duration::from_millis(effective_timeout_ms);
 
         let result = tokio::select! {

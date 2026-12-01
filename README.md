@@ -8,15 +8,17 @@
 
 简体中文 | [English](README.en.md)
 
-单二进制 Rust MCP 网关，把 Gemini 网页端原生“扣接”到你的本地工作区——7 个 Agent 级复合工具、AST 大纲、原子补丁 + `cargo check` 验证、一键即时回滚。
+单二进制 Rust MCP 网关，把 Gemini 网页端原生“扣接”到你的本地工作区——9 个 Agent 级复合工具、AST 大纲、原子补丁 + `cargo check` 验证、一键即时回滚。
 
-GemLatch（`gemlatch`）通过 **Streamable HTTP** 协议将本机受沙箱隔离的代码工作区直接接入 **Gemini 网页端官方 Custom Apps / Developer Mode**（`gemini.google.com`）——**无需浏览器扩展、不劫持网页 DOM、不消耗其他 IDE/CLI Agent 额度**。主要面向 Rust 项目（AST 大纲与 `cargo check` 验证是 Rust 专属），其余工具对任意文本文件同样适用。
+GemLatch（`gemlatch`）通过 **Streamable HTTP** 协议将本机受沙箱隔离的代码工作区直接接入 **Gemini 网页端官方 Custom Apps / Developer Mode**（`gemini.google.com`）——**无需浏览器扩展、不劫持网页 DOM、不消耗其他 IDE/CLI Agent 额度**。支持 Rust 与 TypeScript/TSX 代码大纲（`cargo check` 验证仅用于 Rust），其余文本工具对任意文本文件适用。自由 Shell 是独立的高权限工具，不是 OS 沙箱。
 
 三个核心：
 
 - **架构核心——用官方协议替代网页抓取**：Streamable HTTP MCP + 256-bit 私密路径，把你已经拥有的 Gemini 网页额度直接转化为原生 Function Call 与多步 Tool Chaining。
-- **交互核心——7 个复合工具覆盖一整条编辑闭环**：目录树 + 任务账本 → AST 大纲 → 搜索 → 批量读 → 原子补丁 + `cargo check` → 回滚。一个任务通常只需几轮对话，而不是几十轮。
-- **安全核心——沙箱下沉到进程内部**：路径 `canonicalize`、彻底禁用 Shell、唯一匹配才落盘的原子写入、`.mcp-trash/` 快照兜底——模型就算跑偏也出不了工作区，改错了也能用 `rollback_last` 复原。
+- **交互核心——9 个复合工具覆盖一整条编辑闭环**：目录树 + 任务账本 → AST 大纲 → 搜索 → 批量读 → 原子补丁 + `cargo check` → 回滚。一个任务通常只需几轮对话，而不是几十轮。
+- **安全核心——分清权限边界**：文件工具校验规范路径与符号链接；`scoped_exec` 保持无 Shell 白名单；原子补丁有 `.mcp-trash/` 快照。新增 `shell_exec` 可执行任意 OS 命令，可能访问工作区外文件且不支持回滚，必须只向受信任的客户端开放并逐次审批。
+
+> **🔒 Safe-by-Default 双模式（默认更安全）**：开箱即用的默认配置只暴露 **8 个工具**，`shell_exec` **被隐藏，直接调用会被拒绝（JSON-RPC `-32601`）且绝不执行**。只有显式设置 `allow_shell_exec = true`（`allowlist.toml`）或在启动时加 `--enable-shell-exec`，才会开放第 9 个工具 `shell_exec`（`/health` 的 `tools` 与 `shell_exec` 字段会同步反映当前模式）。**一旦开启，它是没有 OS 沙箱的任意命令执行，且不受 `rollback_last` 保护**——请仅对受信任客户端开启并逐次审批。
 
 ---
 
@@ -40,7 +42,7 @@ GemLatch 依赖 Google 官方的 **Connected Apps Platform（Custom MCP Apps）*
 这三个核心分别是怎么实现的：
 
 - **100% 官方标准协议**：基于官方 Rust SDK [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk) 实现无状态 Streamable HTTP（兼容 `2025-11-25` 与 `2025-03-26`），原生支持结构化 Function Call、多步 Tool Chaining，以及写/执行工具的官方 **Allow / Deny** 人工确认卡片。
-- **7 个 Agent 级复合工具**：将原本 40+ 个零散文件工具合并为 7 个高信息密度工具，显著压缩单任务对话轮次，统一执行 `32 KiB` UTF-8 边界安全截断。
+- **9 个 Agent 级复合工具**：将原本 40+ 个零散文件工具合并为 9 个高信息密度工具，显著压缩单任务对话轮次，只读输出默认 `96 KiB`（可配置），批量读按完整行截断并附带结构化续读区间。
 - **硬沙箱与路径隔离**：启动强制非空 `--root`、`fs::canonicalize` 路径规范化校验、拦截 `..` 越权与符号链接逃逸，并硬排除 `.git/`、`.mcp-trash/`、`target/`、`node_modules/`。
 - **两阶段原子补丁 + 写后编译验证 + 一键回滚**：`safe_patch` 先在内存全量校验 `old_str` 出现次数是否严格等于 `expect`（不符零落盘拒绝）→ 自动备份快照到 `.mcp-trash/` → 临时文件原子替换（失败自动补偿）→ 可选同轮执行 `verify="cargo_check"` → 随时可用 `rollback_last` 字节级复原或删除误建文件。
 - **无 Shell 命令白名单**：`scoped_exec` 通过 `Command::new` 直接传参（彻底禁用 `cmd /c`、`powershell`、`sh` 等解释器与元字符），硬超时 18 秒（`kill_on_drop`），输出仅保留首 `4 KiB` + 尾 `12 KiB`。
@@ -54,23 +56,25 @@ GemLatch 依赖 Google 官方的 **Connected Apps Platform（Custom MCP Apps）*
 flowchart TD
     A["<b>第 3 层 · Gemini 网页端</b><br/>gemini.google.com · 英文界面 / Developer Mode<br/>官方原生 Custom MCP App<br/>结构化 Function Call 与多步 Tool Chaining<br/>基于 readOnlyHint / destructiveHint 自动弹出 Allow / Deny 确认卡片"]
     B["<b>第 2 层 · Cloudflare 加密隧道（cloudflared）</b><br/>将公网 HTTPS 请求转发至本机回环 127.0.0.1:3006<br/>携带代理头访问 /health 或 /abort 一律返回 403"]
-    C["<b>第 1 层 · gemlatch（Rust 单二进制）</b><br/>rmcp + axum + tokio + syn + ignore<br/>恒定时间 256-bit 路径鉴权 + Origin 校验<br/>20s 请求硬超时熔断 + POST /abort 急停取消令牌<br/>SandboxPath 硬沙箱 + .mcp-trash/ 快照 + WorkspaceLedger 本地任务账本"]
+    C["<b>第 1 层 · gemlatch（Rust 单二进制）</b><br/>rmcp + axum + tokio + syn + ignore<br/>恒定时间 256-bit 路径鉴权 + Origin 校验<br/>普通请求 20s 熔断；Shell 最长 300s + 清理余量<br/>POST /abort 取消 + 进程树终止<br/>SandboxPath 硬沙箱 + .mcp-trash/ 快照 + WorkspaceLedger 本地任务账本"]
     A -->|"HTTPS · Streamable HTTP (POST)<br/>https://&lt;subdomain&gt;.trycloudflare.com/mcp/&lt;256-bit-key&gt;"| B
     B -->|"127.0.0.1:3006（仅限本机回环）"| C
 ```
 
 ---
 
-## 7 个内置复合工具
+## 内置复合工具（默认 8 个，完整模式 9 个）
 
-网关在 `initialize` 握手中会通过 `instructions` 自动向模型注入最佳实践规范，日常新开对话无需再手动粘贴提示词。
+网关在 `initialize` 握手中会通过 `instructions` 自动向模型注入最佳实践规范，日常新开对话无需再手动粘贴提示词。默认安全模式注册下表前 8 个工具；下表 `shell_exec` 为第 9 个工具，仅在 `allow_shell_exec = true` 或 `--enable-shell-exec` 时才会出现。
 
 | 工具名 | 安全注解 | 核心能力与硬护栏 |
 |---|---|---|
 | `workspace_snapshot` | `readOnlyHint: true` | 基于 `ignore` 生成遵守 `.gitignore` 的目录树（默认 `depth=3`、上限 500 条），自动拼接限定在工作区内的 `git status --short`、`git diff --stat` 与 `WorkspaceLedger` 最近编辑/验证账本摘要。 |
-| `code_outline` | `readOnlyHint: true` | 使用 `syn` 解析 `.rs` AST（语法残缺文件自动正则降级），一次性提取 `mod/struct/enum/trait/impl/fn` 签名与行号，不含函数体，极省上下文。 |
+| `code_outline` | `readOnlyHint: true` | `.rs` 用 `syn` AST（损坏语法降级）；`.ts/.tsx` 用纯 Rust 词法扫描提取顶层 `interface/type/enum/class/function`、导出函数/组件与类方法，附 1-based 行号，无函数体；跳过 `.d.ts`、`dist/`、`node_modules/`。 |
 | `code_search` | `readOnlyHint: true` | 内嵌 ripgrep 同源引擎（`grep-searcher` + `ignore`），跳过二进制文件与 `target/`，支持正则、可选 `glob`/`subpath` 与上下文行数（`context` 默认 2 行，`max_hits` 默认上限 60 条）。 |
-| `batch_read` | `readOnlyHint: true` | 单次批量读取最多 8 个文件的 1-based 指定行区间（附 `L{n}:` 行号与总行数），输出在 32 KiB UTF-8 字符边界安全截断。 |
+| `batch_read` | `readOnlyHint: true` | 单次批量读取最多 8 个文件的 1-based 指定行区间（附 `L{n}:` 行号与总行数），默认 96 KiB，完整行截断，尾部 JSON 列出所有未完成文件的精确续读区间。 |
+| `git_diff` | `readOnlyHint: true` | 按 `paths` 获取完整统一 diff，支持 `staged`、`base_ref`、`context_lines`、`max_bytes`（默认 96 KiB）；字面量路径校验、禁用外部 diff/textconv、超长时附文件与 hunk 位置。未跟踪文件不在 diff 中，会附查看提示。 |
+| `shell_exec` | `destructiveHint: true` | **仅完整模式（需显式开启）**。任意 PowerShell（默认）/CMD 命令；支持相对 `subpath`、60 秒默认/300 秒最大超时、UTF-8、整棵进程树终止、每流头尾保留与 JSON 结果；命令、耗时及退出码写入本地账本。不提供 OS 沙箱或回滚。 |
 | `safe_patch` | `destructiveHint: true` | 两阶段原子多文件修改：全量预检 `old_str` 唯一性（或指定 `expect` 次数）→ 写前快照备份 → 原子 rename → 返回 `similar` unified diff；传入 `verify="cargo_check"`（或 `"git_readonly"`）可在同一次调用内完成验证。 |
 | `scoped_exec` | `destructiveHint: true` | 查表匹配 `allowlist.toml` 白名单预设，直接传参无 Shell；18 秒硬超时。默认附带 `cargo_check` / `cargo_test` / `git_readonly`；可写预设需自行启用，详见[命令白名单](#命令白名单allowlisttoml)。 |
 | `rollback_last` | `destructiveHint: true` | 从 `.mcp-trash/` 恢复最新或指定 `snapshot_id` 的文件快照（包含删除该次补丁新建的文件）。 |
@@ -194,11 +198,11 @@ https://<subdomain>.trycloudflare.com/mcp/<43-char-key>
 
 #### 第 4 步 · 确认工具已识别
 
-保存后，面板应列出全部 **7 个工具**。若少于 7 个，通常是隧道未连通或密钥不匹配，可执行 `.\scripts\verify-public.ps1 -FullSmoke` 排查。
+保存后，面板默认应列出 **8 个工具**（安全模式，无 `shell_exec`）；若以 `allow_shell_exec = true` 或 `--enable-shell-exec` 启动，则应列出 **9 个工具**。若数量不符，通常是隧道未连通、密钥不匹配或当前模式不同，可执行 `.\scripts\verify-public.ps1 -FullSmoke` 排查。
 
 #### 第 5 步 · 开始对话
 
-对话中 `@<你的应用名称>` 即可让 Gemini 调用 `workspace_snapshot` / `code_outline` 分析代码；涉及 `safe_patch`、`scoped_exec`、`rollback_last` 时会自动弹出 **Allow / Deny** 卡片等待你确认。
+对话中 `@<你的应用名称>` 即可让 Gemini 调用 `workspace_snapshot` / `code_outline` 分析代码；涉及 `safe_patch`、`scoped_exec`、`shell_exec`、`rollback_last` 时会自动弹出 **Allow / Deny** 卡片等待你确认。
 
 ---
 
@@ -213,7 +217,54 @@ https://<subdomain>.trycloudflare.com/mcp/<43-char-key>
 
 两个**可写**预设不随仓库启用，而放在 [`examples/allowlist.writable.toml`](examples/allowlist.writable.toml)：`cargo_any`（`build` / `check` / `clippy` / `fmt` / `run` / `test`）与 `git_any`（只读 git 命令外加 `add`、`commit`、`switch`、`checkout`、`restore`、`stash`、`merge`、`rebase`、`tag`）。需要时把它们复制进你自己的 `allowlist.toml`。它们不能作为验证器，不产生快照、不支持回滚，只有在模型显式以该预设调用 `scoped_exec` 且你点击 Allow 卡片后才会执行。
 
-所有 Shell 解释器（`cmd`、`powershell`、`pwsh`、`sh`、`bash`、`.bat`、`.ps1` 等）与管道/重定向元字符在启动期和运行期都会被严格拒绝。
+**仅在 `scoped_exec` 的白名单预设中**，Shell 解释器（`cmd`、`powershell`、`pwsh`、`sh`、`bash`、`.bat`、`.ps1` 等）与管道/重定向元字符在启动期和运行期均被拒绝；这不限制独立的 `shell_exec`。
+
+顶层开关 `allow_shell_exec`（默认 `false`）控制是否暴露 `shell_exec`：仓库自带的 [`allowlist.toml`](allowlist.toml) 保持 `allow_shell_exec = false`，因此默认只有 8 个工具；将其改为 `true` 或用 `--enable-shell-exec` 启动即可开启第 9 个工具。`scoped_exec` 的白名单与 `shell_exec` 相互独立：开启 `shell_exec` 不会放宽白名单，白名单也不能限制 `shell_exec`。
+
+---
+
+## 输出配置与新工具示例
+
+`--allowlist` 指定的 TOML 顶层支持：
+
+```toml
+max_timeout_ms = 18000       # 仅 scoped_exec，原有 18 秒硬上限不变
+max_response_bytes = 98304  # 可省略；只读工具默认 96 KiB，可调低或调高
+allow_shell_exec = false    # 默认关闭；改为 true 或加 --enable-shell-exec 才暴露第 9 个工具 shell_exec
+```
+
+- `max_response_bytes` 实际用于 `workspace_snapshot`、`code_outline`、`code_search`、`batch_read` 的最终响应；目录条目、搜索命中数、8 MiB 单文件等独立护栏仍然有效。元数据本身无法放入极小预算时，批量读会返回明确错误，而不是残缺 JSON。
+- `batch_read` 只保留完整源代码行。截断末尾为 `[BATCH_READ_TRUNCATION]` + JSON，例如：
+
+```json
+{"truncated":true,"max_bytes":98304,"resume":[{"path":"src/main.rs","last_output_line":420,"remaining_start_line":421,"remaining_end_line":900,"total_lines":900},{"path":"README.md","last_output_line":null,"remaining_start_line":1,"remaining_end_line":100,"total_lines":100}]}
+```
+
+  下一轮将 `remaining_start_line` / `remaining_end_line` 作为 `start_line` / `end_line` 续读。尚未开始的文件 `last_output_line=null`；单行本身超过预算时不输出半行，需增大配置上限。
+
+### `shell_exec`
+
+```json
+{"command":"cargo test --workspace","subpath":"backend","shell":"powershell","timeout_ms":120000}
+```
+
+`command` 必填；`subpath` 默认 `.`，须是工作区内的相对目录（拒绝 `..` 与符号链接逃逸）；`shell` 为 `powershell`（默认）或 `cmd`；`timeout_ms` 默认 `60000`，大于 `300000` 时封顶，`0` 拒绝。Windows 使用系统 PowerShell/CMD 并设置 UTF-8；非 Windows 的 `powershell` 需要安装 `pwsh`，`cmd` 不受支持。普通工具保留 20 秒请求熔断，Shell 使用自身超时加 5 秒清理余量。
+
+返回 JSON：`exit_code`（被终止时可为 `null`）、`stdout`、`stderr`、`duration_ms`、`timed_out`、`cancelled` 与各流的截断/总字节/省略字节信息。每个输出流保留原始前 8 KiB + 后 56 KiB（64 KiB 原始字节，另加少量省略标记），避免丢失编译失败尾部；UTF-8 边界处不会留下破损字符。Windows Job Object / Unix 进程组在超时、取消或调用被丢弃时清理整个进程树；管道读取也受同一超时约束。Windows 为保证 CMD 编码保留控制台，因此无父控制台时系统可能创建窗口。
+
+执行结果写入 `.mcp-trash/state.json` 的 `recent_commands`（最近 10 条），包括命令、目录、Shell、耗时、退出码及超时/取消状态，并将旧验证标记为过期。**不要在命令字符串里放密钥**；该工具的自由命令可以访问工作区外、改配置或联网，没有快照和 OS 沙箱，白名单文件放在工作区外也不能限制它。
+
+### `git_diff`
+
+```json
+{"paths":["src/main.rs"],"staged":false,"base_ref":"HEAD","context_lines":3,"max_bytes":98304}
+```
+
+`paths` 可省略或 `[]`，表示当前工作区内全部 diff；路径按字面量解释，支持已删除的跟踪文件。`staged=true` 对比暂存区；`base_ref` 先安全解析为 commit；`context_lines` 默认 `3`（最大 `1000`）；`max_bytes` 默认继承 `max_response_bytes`（96 KiB），单次允许 `1024..16777216`。输出禁用外部 diff/textconv、颜色、重命名检测，并排除内部/生成目录。截断尾部 `[GIT_DIFF_TRUNCATION]` JSON 包含文件路径、最后 diff 行、最后 hunk 和剩余字节；可按提示指定该文件并提高上限重试。未跟踪文件附提示，内容用 `batch_read` 查看。
+
+### TypeScript 大纲
+
+`.ts/.tsx` 使用纯 Rust 词法扫描器，无 tree-sitter/C 编译依赖；跳过注释、字符串、模板字面量、正则及 JSX，保留现有 `文件: L行号 签名 | ...` 格式。它是结构大纲而非 TypeScript 类型检查器；不展开 namespace、interface 成员、解构绑定或任意 HOC 别名，正则/除法与 JSX/泛型歧义使用启发式，异常语法可能漏项，模板/JSX 嵌套上限 64。行号指向声明关键字（类方法指向方法名），Rust 的 AST 与语法残缺降级逻辑保持不变。
 
 ---
 
@@ -229,10 +280,18 @@ https://<subdomain>.trycloudflare.com/mcp/<43-char-key>
 
 ## 测试与验收
 
-运行完整的 Rust 单元测试与集成测试（覆盖 AST 提取、ripgrep 搜索、CRLF 字节级回滚、并发补丁串行化、20 秒硬超时熔断与真实子进程终止）：
+运行完整验收（覆盖 96 KiB/配置覆盖与批量续读、Git 单文件/暂存区/指定 commit/安全路径、TS/TSX 精确行号、Shell 中文编码/头尾截断/进程树超时取消清理，以及既有补丁回滚与熔断）：
 
-```bash
-cargo test --locked
+```powershell
+cargo fmt --all -- --check
+```
+
+```powershell
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+```powershell
+cargo test --workspace
 ```
 
 > 涉及真实子进程终止的测试会在运行时用 `rustc` 编译 `tests/support/process_fixture.rs`，因此 `rustc` 需在 `PATH` 中（常规 `rustup` 安装已满足）。

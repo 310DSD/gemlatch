@@ -12,8 +12,133 @@ import http.client
 import json
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
+import tempfile
+import time
+
+
+def _free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _repo_allowlist(exe):
+    current = Path(exe).resolve().parent
+    for _ in range(6):
+        candidate = current / "allowlist.toml"
+        if (current / "Cargo.toml").is_file() and candidate.is_file():
+            return candidate
+        current = current.parent
+    raise RuntimeError("repository allowlist.toml not found")
+
+
+def _spawn_server(exe, root, allowlist, port, key_path, enable):
+    arguments = [
+        str(exe), "--root", str(root), "--host", "127.0.0.1", "--port", str(port),
+        "--key-file", str(key_path), "--allowlist", str(allowlist),
+    ]
+    if enable:
+        arguments.append("--enable-shell-exec")
+    process = subprocess.Popen(
+        arguments, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    deadline = time.time() + 12
+    while time.time() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError(f"spawned server exited early rc={process.returncode}")
+        try:
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+            try:
+                connection.request("GET", "/health")
+                response = connection.getresponse()
+                body = response.read()
+                if response.status == 200:
+                    return process, json.loads(body)
+            finally:
+                connection.close()
+        except Exception:
+            pass
+        time.sleep(0.1)
+    process.kill()
+    process.wait()
+    raise RuntimeError("spawned server did not become healthy")
+
+
+def _rpc_port(port, key, method, params=None):
+    payload = {"jsonrpc": "2.0", "id": 1, "method": method}
+    if params is not None:
+        payload["params"] = params
+    headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+    if method != "initialize":
+        headers["MCP-Protocol-Version"] = "2025-11-25"
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=25)
+    try:
+        connection.request("POST", "/mcp/" + key, body=json.dumps(payload).encode(), headers=headers)
+        response = connection.getresponse()
+        return json.loads(response.read())
+    finally:
+        connection.close()
+
+
+def _verify_dual_mode(exe, log):
+    allowlist = _repo_allowlist(exe)
+    base = Path(tempfile.mkdtemp(prefix="b3-dualmode-"))
+
+    safe_root = base / "safe"
+    safe_root.mkdir()
+    safe_port = _free_port()
+    safe_key = base / "safe.key"
+    process, health = _spawn_server(exe, safe_root, allowlist, safe_port, safe_key, False)
+    try:
+        key = safe_key.read_text(encoding="ascii").strip()
+        assert health["tools"] == 8, health
+        assert health.get("shell_exec") is False, health
+        reply = _rpc_port(safe_port, key, "tools/list")
+        names = [tool["name"] for tool in reply["result"]["tools"]]
+        assert len(names) == 8 and "shell_exec" not in names, names
+        reply = _rpc_port(
+            safe_port, key, "tools/call",
+            {"name": "shell_exec", "arguments": {"command": "echo should-not-run"}},
+        )
+        assert "error" in reply, reply
+        log(
+            "safe-mode spawn (no flag): tools=8 shell_exec=false; "
+            f"direct shell_exec rejected code={reply['error'].get('code')}"
+        )
+    finally:
+        process.kill()
+        process.wait()
+
+    enabled_root = base / "enabled"
+    enabled_root.mkdir()
+    enabled_port = _free_port()
+    enabled_key = base / "enabled.key"
+    process, health = _spawn_server(
+        exe, enabled_root, allowlist, enabled_port, enabled_key, True
+    )
+    try:
+        key = enabled_key.read_text(encoding="ascii").strip()
+        assert health["tools"] == 9, health
+        assert health.get("shell_exec") is True, health
+        reply = _rpc_port(enabled_port, key, "tools/list")
+        names = [tool["name"] for tool in reply["result"]["tools"]]
+        assert len(names) == 9 and "shell_exec" in names, names
+        if sys.platform == "win32":
+            reply = _rpc_port(
+                enabled_port, key, "tools/call",
+                {"name": "shell_exec", "arguments": {
+                    "command": "[Console]::WriteLine('ok')", "timeout_ms": 15000}},
+            )
+            assert "error" not in reply, reply
+            text = "".join(item.get("text", "") for item in reply["result"]["content"])
+            assert "ok" in text, text
+        log("full-mode spawn (--enable-shell-exec): tools=9 shell_exec=true; shell_exec executes")
+    finally:
+        process.kill()
+        process.wait()
 
 
 def main():
@@ -70,7 +195,8 @@ def main():
         log("Private URL and key: REDACTED; all requests go directly to 127.0.0.1")
         body, _ = request("GET", "/health")
         health = json.loads(body)
-        assert health["tools"] == 7
+        assert health["tools"] == 9
+        assert health.get("shell_exec") is True, health
         log("GET /health -> 200 " + body.decode())
         for header in ["X-Forwarded-For", "CF-Connecting-IP", "X-Real-IP"]:
             for method, path in [("GET", "/health"), ("POST", "/abort")]:
@@ -96,7 +222,7 @@ def main():
             }, version)
             assert result["protocolVersion"] == version, result
             instructions = result.get("instructions", "")
-            assert instructions.startswith("This MCP server provides sandboxed access")
+            assert instructions.startswith("This MCP server provides path-checked tools")
             assert "verify='cargo_check'" in instructions and "rollback_last" in instructions
             log(f"initialize requested={version} -> 200 negotiated={result['protocolVersion']}; instructions present ({len(instructions)} chars)")
         log("initialize.instructions = " + instructions)
@@ -104,19 +230,19 @@ def main():
                 {"MCP-Protocol-Version": "2025-11-25"}, expected=202)
         log("notifications/initialized -> 202")
         tools = rpc("tools/list")["tools"]
-        names = ["workspace_snapshot", "code_outline", "code_search", "batch_read", "safe_patch", "scoped_exec", "rollback_last"]
+        names = ["workspace_snapshot", "code_outline", "code_search", "batch_read", "git_diff", "safe_patch", "scoped_exec", "shell_exec", "rollback_last"]
         assert [tool["name"] for tool in tools] == names, tools
-        assert len(tools) == 7
-        log("tools/list -> 200; exactly 7 tools; no session required")
+        assert len(tools) == 9
+        log("tools/list -> 200; exactly 9 tools; no session required")
         for index, tool in enumerate(tools):
             annotations = tool["annotations"]
-            assert annotations["readOnlyHint"] is (index < 4), tool
-            assert annotations["destructiveHint"] is (index >= 4), tool
+            assert annotations["readOnlyHint"] is (index < 5), tool
+            assert annotations["destructiveHint"] is (index >= 5), tool
             assert tool["inputSchema"]["type"] == "object", tool
             log(f"  {tool['name']}: readOnlyHint={annotations['readOnlyHint']}, destructiveHint={annotations['destructiveHint']}")
         old_tools = rpc("tools/list", version="2025-03-26")["tools"]
         assert [t["name"] for t in old_tools] == names
-        log("tools/list MCP-Protocol-Version=2025-03-26 -> 200; 7 tools")
+        log("tools/list MCP-Protocol-Version=2025-03-26 -> 200; 9 tools")
         for name, arguments in [
             ("workspace_snapshot", {"depth": 2, "max_entries": 80}),
             ("code_outline", {"subpath": "src", "max_files": 3}),
@@ -132,7 +258,7 @@ def main():
             log(f"tools/call {name} -> 200 isError={result.get('isError')}; {len(text.encode('utf-8'))} UTF-8 bytes; actual workspace output validated")
         # Exercise tunnel-style headers only against our loopback server.
         forwarded = rpc("tools/list", extra_headers={"Host": "tunnel.example", "X-Forwarded-For": "1.2.3.4"})
-        assert len(forwarded["tools"]) == 7
+        assert len(forwarded["tools"]) == 9
         log("Authenticated MCP with public Host + forwarding header -> 200 (local simulation, not an actual tunnel)")
         request("POST", endpoint, {}, {"Origin": "https://untrusted.example"}, expected=403)
         log("Authenticated MCP with untrusted Origin -> 403")
@@ -156,9 +282,10 @@ def main():
             log(f"CLI rejects {label} -> exit(1)")
         help_result = subprocess.run([str(args.exe), "--help"], capture_output=True, text=True, timeout=10)
         assert help_result.returncode == 0
-        for flag in ["--root", "--host", "--port", "--allowlist", "--key-file", "--rotate-key"]:
+        for flag in ["--root", "--host", "--port", "--allowlist", "--key-file", "--enable-shell-exec", "--rotate-key"]:
             assert flag in help_result.stdout
-        log("CLI --help -> 0; all 6 flags present")
+        log("CLI --help -> 0; all 7 flags present")
+        _verify_dual_mode(args.exe, log)
         log("PASS: real release executable + real workspace, read-only tool calls only; no Gemini/browser/cloud connection claimed")
         return 0
     except Exception as error:

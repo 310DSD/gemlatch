@@ -170,9 +170,11 @@ Run-Case 2 'Local health endpoint' {
     $response = Invoke-Http -Uri "http://127.0.0.1:$Port/health"
     $json = $null
     if ($response.Content) { try { $json = $response.Content | ConvertFrom-Json } catch { } }
-    $ok = ($response.Status -eq 200 -and $null -ne $json -and $json.tools -eq 7)
-    $tools = if ($null -ne $json -and $null -ne $json.PSObject.Properties['tools']) { $json.tools } else { 'n/a' }
-    [pscustomobject]@{ Passed = $ok; Detail = "HTTP $($response.Status); tools=$tools" }
+    $tools = if ($null -ne $json -and $null -ne $json.PSObject.Properties['tools']) { [int]$json.tools } else { -1 }
+    $script:ExpectedTools = $tools
+    $modeOk = ($tools -in @(8, 9)) -and (($tools -eq 9) -eq [bool]$json.shell_exec)
+    $ok = ($response.Status -eq 200 -and $null -ne $json -and $modeOk)
+    [pscustomobject]@{ Passed = $ok; Detail = "HTTP $($response.Status); tools=$tools; shell_exec=$($json.shell_exec)" }
 }
 
 Run-Case 3 'Tunnel header isolation' {
@@ -201,21 +203,24 @@ Run-Case 5 'HTTPS initialize & instructions' {
     [pscustomobject]@{ Passed = $ok; Detail = "HTTPS initialize=$($reply.Status); instructions=$($instructions.Length) chars" }
 }
 
-Run-Case 6 '7 tools & safety annotations' {
+Run-Case 6 'tools & safety annotations (mode-aware)' {
     $reply = Invoke-Mcp @{ jsonrpc = '2.0'; id = 2; method = 'tools/list' }
     if ($reply.Status -ne 200 -or $null -eq $reply.Json.result) { throw "tools/list HTTP $($reply.Status)" }
     $tools = @($reply.Json.result.tools)
-    $readOnlyNames = @('workspace_snapshot', 'code_outline', 'code_search', 'batch_read')
-    $writeNames = @('safe_patch', 'scoped_exec', 'rollback_last')
-    $ok = ($tools.Count -eq 7)
+    $expected = if ($null -ne $script:ExpectedTools -and $script:ExpectedTools -in @(8, 9)) { $script:ExpectedTools } else { 9 }
+    $readOnlyNames = @('workspace_snapshot', 'code_outline', 'code_search', 'batch_read', 'git_diff')
+    $writeCount = 0
+    $ok = ($tools.Count -eq $expected)
     foreach ($tool in $tools) {
         if ($tool.name -in $readOnlyNames) { $ok = $ok -and ($tool.annotations.readOnlyHint -eq $true) }
-        elseif ($tool.name -in $writeNames) { $ok = $ok -and ($tool.annotations.destructiveHint -eq $true) }
-        else { $ok = $false }
+        else { $writeCount++; $ok = $ok -and ($tool.annotations.destructiveHint -eq $true) }
     }
-    $ok = $ok -and (@($tools | Where-Object { $_.name -in $readOnlyNames }).Count -eq 4) -and (@($tools | Where-Object { $_.name -in $writeNames }).Count -eq 3)
-    $ok = $ok -and (@($tools.name | Sort-Object -Unique).Count -eq 7)
-    [pscustomobject]@{ Passed = $ok; Detail = "HTTP 200; count=$($tools.Count); names=$(($tools | ForEach-Object { $_.name }) -join ',')" }
+    $ok = $ok -and (@($tools | Where-Object { $_.name -in $readOnlyNames }).Count -eq 5)
+    $ok = $ok -and ($writeCount -eq ($expected - 5))
+    $hasShell = (@($tools.name) -contains 'shell_exec')
+    $ok = $ok -and ($hasShell -eq ($expected -eq 9))
+    $ok = $ok -and (@($tools.name | Sort-Object -Unique).Count -eq $expected)
+    [pscustomobject]@{ Passed = $ok; Detail = "HTTP 200; expected=$expected; count=$($tools.Count); shell_exec=$hasShell; names=$(($tools | ForEach-Object { $_.name }) -join ',')" }
 }
 
 Run-Case 7 'Empty --root fails closed' {

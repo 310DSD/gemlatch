@@ -12,7 +12,8 @@
 # the allowlist from --allowlist (or next to the executable), never from --root.
 
 max_timeout_ms = 18000
-max_response_bytes = 32768
+# Read-only response budget; does not change scoped_exec's existing head/tail cap.
+max_response_bytes = 98304
 
 # Writable presets are operator-authorized, not OS-level sandboxes.
 # Cargo may execute build scripts/programs; neither preset snapshots its effects.

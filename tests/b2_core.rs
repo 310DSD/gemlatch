@@ -49,6 +49,50 @@ fn allowlist_path(temp: &Workspace) -> PathBuf {
     temp._temp.path().join("allowlist.toml")
 }
 
+#[test]
+fn tool_manifest_is_safe_by_default_eight_tools() {
+    let (_temp, tools) = workspace();
+    assert!(!tools.allow_shell_exec());
+    let definitions = tool_definitions(false);
+    assert_eq!(definitions.len(), 8);
+    assert!(definitions.iter().all(|tool| tool.name != "shell_exec"));
+    assert_eq!(tool_definitions(true).len(), 9);
+    assert!(
+        tool_definitions(true)
+            .iter()
+            .any(|tool| tool.name == "shell_exec")
+    );
+}
+
+#[tokio::test]
+async fn shell_exec_disabled_by_default_returns_error_without_executing() {
+    let (_temp, tools) = workspace();
+    let output = tools
+        .shell_exec(
+            ShellExecArgs {
+                command: "echo should-not-run".into(),
+                subpath: None,
+                shell: None,
+                timeout_ms: Some(1_000),
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(output.contains("disabled"), "{output}");
+}
+
+#[tokio::test]
+async fn shell_exec_opted_in_via_allowlist_config() {
+    let temp = Workspace::new();
+    let allowlist = temp._temp.path().join("allowlist.toml");
+    let source = include_str!("../allowlist.toml")
+        .replace("allow_shell_exec = false", "allow_shell_exec = true");
+    fs::write(&allowlist, source).unwrap();
+    let tools = AgentTools::new(temp.path(), allowlist).unwrap();
+    assert!(tools.allow_shell_exec());
+    assert_eq!(tool_definitions(tools.allow_shell_exec()).len(), 9);
+}
+
 fn patch(path: &str, old_str: &str, new_str: &str) -> PatchEdit {
     PatchEdit {
         path: path.into(),
@@ -299,7 +343,7 @@ fn search_limits_hits_and_truncates_each_line_to_200_unicode_characters() {
 }
 
 #[test]
-fn batch_read_slices_one_based_lines_and_caps_multibyte_output_at_32kib() {
+fn batch_read_slices_one_based_lines_and_caps_multibyte_output_at_96kib() {
     let (temp, tools) = workspace();
     fs::write(
         temp.path().join("资料.txt"),
@@ -327,7 +371,8 @@ fn batch_read_slices_one_based_lines_and_caps_multibyte_output_at_32kib() {
     });
     assert!(result.len() <= TOOL_RESPONSE_BYTES);
     assert!(result.is_char_boundary(result.len()));
-    assert!(result.contains("output truncated at 32KiB"));
+    assert!(result.contains("BATCH_READ_TRUNCATION"));
+    assert!(result.contains("\"remaining_start_line\":1"));
     let too_many = (0..9)
         .map(|_| ReadItem {
             path: "资料.txt".into(),

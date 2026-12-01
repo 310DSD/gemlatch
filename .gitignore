@@ -1,9 +1,12 @@
 /target/
 .runtime/
+*.key
 secret.key
 current-mcp-url.txt
 *.log
 .mcp-trash/
 .claude/
+HANDOFF.md
+.route-b-processes.json
 .DS_Store
 Thumbs.db

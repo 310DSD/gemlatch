@@ -37,8 +37,13 @@ struct Cli {
     /// Defaults to allowlist.toml alongside the executable, not in the workspace.
     #[arg(long)]
     allowlist: Option<PathBuf>,
-    #[arg(long, default_value = "secret.key")]
-    key_file: PathBuf,
+    /// Defaults to secret.key alongside the executable, not in the workspace.
+    /// Required to be passed explicitly by local launch scripts.
+    #[arg(long)]
+    key_file: Option<PathBuf>,
+    /// Opt into unrestricted shell_exec. Off by default (safe-by-default).
+    #[arg(long)]
+    enable_shell_exec: bool,
     #[arg(long)]
     rotate_key: bool,
 }
@@ -191,6 +196,8 @@ async fn local_only(request: Request, next: Next) -> Result<Response, StatusCode
 }
 
 fn app(server: McpServer, key: SecretKey, port: u16, shutdown: CancellationToken) -> Router {
+    let allow_shell_exec = server.allow_shell_exec();
+    let tool_count = tool_definitions(allow_shell_exec).len();
     // Public tunnel Host values are accepted ONLY on the authenticated route.
     // Origin validation remains enabled, independently of Host rewriting.
     let config = StreamableHttpServerConfig::default()
@@ -220,7 +227,13 @@ fn app(server: McpServer, key: SecretKey, port: u16, shutdown: CancellationToken
     let local = Router::new()
         .route(
             "/health",
-            get(|| async { Json(json!({"status": "ok", "tools": tool_definitions().len()})) }),
+            get(move || async move {
+                Json(json!({
+                    "status": "ok",
+                    "tools": tool_count,
+                    "shell_exec": allow_shell_exec,
+                }))
+            }),
         )
         .route(
             "/abort",
@@ -243,17 +256,25 @@ async fn run(cli: Cli) -> AppResult<()> {
     if !matches!(cli.host.as_str(), "127.0.0.1" | "localhost") {
         return Err(io::Error::other("--host must be exactly 127.0.0.1 or localhost").into());
     }
+    let exe_dir = std::env::current_exe()?
+        .parent()
+        .ok_or_else(|| io::Error::other("executable has no parent directory"))?
+        .to_path_buf();
     let allowlist = match cli.allowlist {
         Some(path) => path,
-        None => std::env::current_exe()?
-            .parent()
-            .ok_or_else(|| io::Error::other("executable has no parent directory"))?
-            .join("allowlist.toml"),
+        None => exe_dir.join("allowlist.toml"),
     };
+    let key_file = match cli.key_file {
+        Some(path) => path,
+        None => exe_dir.join("secret.key"),
+    };
+    // Safe-by-default: shell_exec is on only when the allowlist or CLI opts in.
     let tools = AgentTools::new(&cli.root, allowlist)?;
+    let allow_shell_exec = tools.allow_shell_exec() || cli.enable_shell_exec;
+    let tools = tools.with_shell_exec(allow_shell_exec);
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, cli.port)).await?;
     let address = listener.local_addr()?;
-    let key = load_key(&cli.key_file, cli.rotate_key)?;
+    let key = load_key(&key_file, cli.rotate_key)?;
     let shutdown = CancellationToken::new();
     let guard = ExecutionGuard::new();
     let router = app(
@@ -263,7 +284,13 @@ async fn run(cli: Cli) -> AppResult<()> {
         shutdown.clone(),
     );
     eprintln!(
-        "gemlatch listening on {address}; tools=7; stateless Streamable HTTP; private path redacted"
+        "gemlatch listening on {address}; tools={}; shell_exec={}; stateless Streamable HTTP; private path redacted",
+        tool_definitions(allow_shell_exec).len(),
+        if allow_shell_exec {
+            "enabled"
+        } else {
+            "disabled"
+        },
     );
     axum::serve(
         listener,

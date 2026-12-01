@@ -12,7 +12,10 @@ param(
     [string]$TunnelProtocol = 'auto',
     # Keep precheck verification enabled by default; set this only if one
     # region fails precheck while another edge connection is registered.
-    [switch]$AllowPartialPrecheck
+    [switch]$AllowPartialPrecheck,
+    # Opt into the unrestricted shell_exec tool (9 tools). Off by default:
+    # the gateway then runs in safe mode with 8 tools and rejects shell_exec.
+    [switch]$EnableShellExec
 )
 
 Set-StrictMode -Version Latest
@@ -123,6 +126,7 @@ try {
         '--allowlist', ('"{0}"' -f $allowlistArg),
         '--key-file', ('"{0}"' -f $keyFile)
     )
+    if ($EnableShellExec) { $arguments += '--enable-shell-exec' }
     if ($RotateKey) { $arguments += '--rotate-key' }
 
     # Both programs log to stderr. Keep stdout separate because Start-Process cannot merge them.
@@ -137,7 +141,8 @@ try {
         if ($gatewayProcess.HasExited) { throw "Gateway exited early. See $gatewayLog" }
         try {
             $health = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 1 -Proxy $null
-            if ($health.status -eq 'ok' -and $health.tools -eq 7) { $ready = $true; break }
+            # Accept either mode, but require tools and shell_exec to agree.
+            if ($health.status -eq 'ok' -and $health.tools -in @(8, 9) -and (($health.tools -eq 9) -eq [bool]$health.shell_exec)) { $ready = $true; break }
         } catch { }
         Start-Sleep -Milliseconds 100
     }

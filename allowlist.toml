@@ -1,5 +1,10 @@
 max_timeout_ms = 18000
-max_response_bytes = 32768
+# Read-only tool response budget (bytes); shell_exec has a separate 64 KiB per-stream cap.
+max_response_bytes = 98304
+# Safe-by-default: the restricted shell_exec tool is hidden and rejected unless an
+# operator opts in here or starts the gateway with --enable-shell-exec. Enabling it
+# is NOT an OS sandbox and is not covered by rollback_last.
+allow_shell_exec = false
 
 # The shipped allowlist cannot change tracked files: cargo_check and git_readonly
 # are read_only = true (also the only valid safe_patch `verify` targets), and
