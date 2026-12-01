@@ -22,7 +22,12 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $runtimeDir = Join-Path $repoRoot '.runtime'
-$gatewayExe = Join-Path $repoRoot 'target\release\gemlatch.exe'
+# Resolve the gateway from either a source build (target\release) or a portable
+# unzipped release where gemlatch.exe sits in the extraction root. The actual
+# path is chosen below, after argument validation.
+$sourceBuildExe = Join-Path $repoRoot 'target\release\gemlatch.exe'
+$portableExe = Join-Path $repoRoot 'gemlatch.exe'
+$gatewayExe = $null
 $repoAllowlist = Join-Path $repoRoot 'allowlist.toml'
 $keyFile = Join-Path $runtimeDir 'secret.key'
 $urlFile = Join-Path $runtimeDir 'current-mcp-url.txt'
@@ -83,8 +88,18 @@ try {
         throw "Workspace directory does not exist: $Workspace"
     }
     $resolvedWorkspace = (Resolve-Path -LiteralPath $Workspace -ErrorAction Stop).ProviderPath
-    if (-not (Test-Path -LiteralPath $gatewayExe -PathType Leaf)) {
-        throw "Missing release executable: $gatewayExe. Build it first with: cargo build --release"
+    # Prefer the source build output, then fall back to the portable layout
+    # (gemlatch.exe next to this script's parent folder).
+    if (Test-Path -LiteralPath $sourceBuildExe -PathType Leaf) {
+        $gatewayExe = $sourceBuildExe
+    } elseif (Test-Path -LiteralPath $portableExe -PathType Leaf) {
+        $gatewayExe = $portableExe
+    } else {
+        throw ("Could not find the gemlatch executable. Looked for:`n" +
+            "  - $sourceBuildExe (source build)`n" +
+            "  - $portableExe (portable / unzipped release)`n" +
+            "Build it with: cargo build --release`n" +
+            "Or download a prebuilt release from https://github.com/DicSeek/gemlatch/releases/latest and unzip it here.")
     }
     if (-not (Test-Path -LiteralPath $repoAllowlist -PathType Leaf)) {
         throw "Missing allowlist.toml in repository root: $repoAllowlist"
@@ -93,7 +108,9 @@ try {
     $cloudflared = Get-Command cloudflared -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     $cloudflaredExe = if ($null -ne $cloudflared) { $cloudflared.Source } else { Join-Path $repoRoot 'cloudflared.exe' }
     if (-not (Test-Path -LiteralPath $cloudflaredExe -PathType Leaf)) {
-        throw 'cloudflared was not found in PATH or repository root.'
+        throw ("cloudflared was not found in PATH or the GemLatch root folder ($repoRoot).`n" +
+            "On Windows, install it with: winget install Cloudflare.cloudflared`n" +
+            "Or place cloudflared.exe in the GemLatch root folder and retry.")
     }
     if ((Test-Path "$env:USERPROFILE\.cloudflared\config.yml") -or
         (Test-Path "$env:USERPROFILE\.cloudflared\config.yaml")) {

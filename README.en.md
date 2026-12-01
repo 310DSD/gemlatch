@@ -74,10 +74,10 @@ On `initialize`, the server automatically injects `SERVER_INSTRUCTIONS` into the
 | `code_search` | `readOnlyHint: true` | Embedded ripgrep engine (`grep-searcher` + `ignore`), skips binaries & `target/`, supports regex, optional `glob`, `subpath`, and line `context` (`context` defaults to 2 lines, `max_hits` to 60). |
 | `batch_read` | `readOnlyHint: true` | Reads up to 8 file fragments with 1-based inclusive `[start_line, end_line]` ranges (`L{n}:` prefixes and total line count), default cap `96 KiB`; truncates at complete lines with JSON continuation ranges for every unfinished file. |
 | `git_diff` | `readOnlyHint: true` | Unified diffs for literal workspace `paths`, optional `staged`, `base_ref`, `context_lines`, `max_bytes` (default 96 KiB). Disables external diff/textconv; reports truncated file/hunk location and an untracked-file notice. |
-| `shell_exec` | `destructiveHint: true` | **Full mode only (explicit opt-in).** Unrestricted PowerShell (default)/CMD with relative `subpath`, 60s default/300s maximum timeout, UTF-8, process-tree termination, head/tail capture per stream and JSON results. Command, duration and exit code are logged locally; no OS sandbox or rollback. |
 | `safe_patch` | `destructiveHint: true` | Two-phase atomic multi-file patch: verifies every `old_str` occurrence count strictly matches `expect` (default `1`) before writing anything → creates `.mcp-trash/` snapshot → atomic rename → returns `similar` unified diff. Optional `verify: "cargo_check"` (or `"git_readonly"`) runs verification in the same turn. |
 | `scoped_exec` | `destructiveHint: true` | Executes a preset from `allowlist.toml` directly without a shell; rejects disallowed subcommands/metacharacters; 18s timeout. Ships with `cargo_check`, `cargo_test`, `git_readonly`; writable presets are opt-in — see [Configuration](#configuration-allowlisttoml). |
 | `rollback_last` | `destructiveHint: true` | Atomically restores the latest or specified `snapshot_id` from `.mcp-trash/`, including deleting files newly created in that snapshot. |
+| `shell_exec` | `destructiveHint: true` | **Full mode only (explicit opt-in).** Unrestricted PowerShell (default)/CMD with relative `subpath`, 60s default/300s maximum timeout, UTF-8, process-tree termination, head/tail capture per stream and JSON results. Command, duration and exit code are logged locally; no OS sandbox or rollback. |
 
 ---
 
@@ -91,9 +91,25 @@ On `initialize`, the server automatically injects `SERVER_INSTRUCTIONS` into the
 
 ## Quick Start
 
-> **Prebuilt binaries** for Windows, Linux and macOS are available on the [Releases page](https://github.com/DicSeek/gemlatch/releases/latest) — no Rust toolchain required.
+### 1. Download a prebuilt release (unzip and run)
 
-### 1. Build the Rust Gateway
+No Rust toolchain required. Open the [Releases page](https://github.com/DicSeek/gemlatch/releases/latest), download the archive for your platform, and run it after extracting (each archive keeps a single same-named top-level directory so files don't scatter onto your desktop):
+
+| Platform | Archive | How to start |
+|---|---|---|
+| Windows (x86_64) | `gemlatch-<version>-windows-x86_64.zip` | After extracting, **double-click `start.bat`** (or run `.\scripts\start.ps1 -Workspace "D:\path\to\your\project"`) |
+| Linux (x86_64) | `gemlatch-<version>-linux-x86_64.tar.gz` | Extract, then `./gemlatch --root <project> --allowlist ./allowlist.toml --key-file ./secret.key` |
+| macOS (Apple Silicon) | `gemlatch-<version>-macos-aarch64.tar.gz` | Extract, then `./gemlatch ...` |
+
+Verify integrity with the `SHA256SUMS.txt` published on the same Release. The Windows archive also ships a `start.bat` launcher for newcomers: it offers to reuse the last workspace or paste/drag a new project path, then invokes `scripts\start.ps1` with `-ExecutionPolicy Bypass` so unsigned `.ps1` files run despite Windows' default policy.
+
+> **Portable note:** Running relies on a system `cloudflared`. On Windows run `winget install Cloudflare.cloudflared`, or drop `cloudflared.exe` into the extraction root.
+
+---
+
+### 2. Build from source (optional)
+
+Prefer to build it yourself, or need another platform / architecture:
 
 ```powershell
 git clone https://github.com/DicSeek/gemlatch.git
@@ -105,7 +121,7 @@ This produces `target/release/gemlatch.exe` (or `target/release/gemlatch` on Lin
 
 ---
 
-### 2A. Windows (One-Command PowerShell Scripts)
+### 3A. Windows (One-Command PowerShell Scripts)
 
 All Windows helper scripts live under `scripts/` and store runtime state (`.runtime/secret.key`, `.runtime/current-mcp-url.txt`, logs, and PIDs) inside `.runtime/` (gitignored).
 
@@ -143,7 +159,7 @@ When startup succeeds:
 
 ---
 
-### 2B. Linux / macOS / Manual CLI
+### 3B. Linux / macOS / Manual CLI
 
 The Rust server is cross-platform. You can run it directly on any OS:
 
@@ -173,7 +189,7 @@ https://<subdomain>.trycloudflare.com/mcp/<43-char-key>
 
 ---
 
-### 3. Connect in Gemini Web
+### 4. Connect in Gemini Web
 
 > Prerequisite: confirm the four hard requirements in [Requirements](#prerequisites) above first. The steps below are how you actually make the **Developer Mode** entry appear.
 

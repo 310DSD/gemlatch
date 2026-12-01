@@ -74,10 +74,10 @@ flowchart TD
 | `code_search` | `readOnlyHint: true` | 内嵌 ripgrep 同源引擎（`grep-searcher` + `ignore`），跳过二进制文件与 `target/`，支持正则、可选 `glob`/`subpath` 与上下文行数（`context` 默认 2 行，`max_hits` 默认上限 60 条）。 |
 | `batch_read` | `readOnlyHint: true` | 单次批量读取最多 8 个文件的 1-based 指定行区间（附 `L{n}:` 行号与总行数），默认 96 KiB，完整行截断，尾部 JSON 列出所有未完成文件的精确续读区间。 |
 | `git_diff` | `readOnlyHint: true` | 按 `paths` 获取完整统一 diff，支持 `staged`、`base_ref`、`context_lines`、`max_bytes`（默认 96 KiB）；字面量路径校验、禁用外部 diff/textconv、超长时附文件与 hunk 位置。未跟踪文件不在 diff 中，会附查看提示。 |
-| `shell_exec` | `destructiveHint: true` | **仅完整模式（需显式开启）**。任意 PowerShell（默认）/CMD 命令；支持相对 `subpath`、60 秒默认/300 秒最大超时、UTF-8、整棵进程树终止、每流头尾保留与 JSON 结果；命令、耗时及退出码写入本地账本。不提供 OS 沙箱或回滚。 |
 | `safe_patch` | `destructiveHint: true` | 两阶段原子多文件修改：全量预检 `old_str` 唯一性（或指定 `expect` 次数）→ 写前快照备份 → 原子 rename → 返回 `similar` unified diff；传入 `verify="cargo_check"`（或 `"git_readonly"`）可在同一次调用内完成验证。 |
 | `scoped_exec` | `destructiveHint: true` | 查表匹配 `allowlist.toml` 白名单预设，直接传参无 Shell；18 秒硬超时。默认附带 `cargo_check` / `cargo_test` / `git_readonly`；可写预设需自行启用，详见[命令白名单](#命令白名单allowlisttoml)。 |
 | `rollback_last` | `destructiveHint: true` | 从 `.mcp-trash/` 恢复最新或指定 `snapshot_id` 的文件快照（包含删除该次补丁新建的文件）。 |
+| `shell_exec` | `destructiveHint: true` | **仅完整模式（需显式开启）**。任意 PowerShell（默认）/CMD 命令；支持相对 `subpath`、60 秒默认/300 秒最大超时、UTF-8、整棵进程树终止、每流头尾保留与 JSON 结果；命令、耗时及退出码写入本地账本。不提供 OS 沙箱或回滚。 |
 
 ---
 
@@ -91,9 +91,25 @@ flowchart TD
 
 ## 快速上手
 
-> **也可直接前往 [Releases 页面](https://github.com/DicSeek/gemlatch/releases/latest) 下载预编译二进制**（Windows / Linux / macOS，免装 Rust 工具链）。
+### 1. 下载预编译版（解压即用）
 
-### 1. 编译发布版二进制
+无需安装 Rust 工具链，直接前往 [Releases 页面](https://github.com/DicSeek/gemlatch/releases/latest) 下载对应平台的压缩包，解压即用（每个压缩包内含一层同名顶层目录，避免解压后文件散落一桌面）：
+
+| 平台 | 压缩包 | 启动方式 |
+|---|---|---|
+| Windows (x86_64) | `gemlatch-<版本>-windows-x86_64.zip` | 解压后**双击 `start.bat`**（或运行 `.\scripts\start.ps1 -Workspace "D:\path\to\your\project"`） |
+| Linux (x86_64) | `gemlatch-<版本>-linux-x86_64.tar.gz` | 解压后运行 `./gemlatch --root <项目> --allowlist ./allowlist.toml --key-file ./secret.key` |
+| macOS (Apple Silicon) | `gemlatch-<版本>-macos-aarch64.tar.gz` | 解压后运行 `./gemlatch ...` |
+
+下载后可用同一 Release 中的 `SHA256SUMS.txt` 校验压缩包完整性。Windows 包额外附带 `start.bat` 新手双击启动脚本：它会提示复用上次工作区或粘贴/拖入新的项目目录，并自动以 `-ExecutionPolicy Bypass` 调用 `scripts\start.ps1`，绕过 Windows 默认禁止运行未签名 `.ps1` 的限制。
+
+> **便携包提示**：运行依赖系统中的 `cloudflared`。Windows 可执行 `winget install Cloudflare.cloudflared`，或直接把 `cloudflared.exe` 放到解压根目录。
+
+---
+
+### 2. 从源码编译（可选）
+
+若你更希望自行构建，或需要其他平台 / 架构：
 
 ```powershell
 git clone https://github.com/DicSeek/gemlatch.git
@@ -105,7 +121,7 @@ cargo build --release --locked
 
 ---
 
-### 2A. Windows 一键脚本启动
+### 3A. Windows 一键脚本启动
 
 `scripts/` 下的脚本会在 `.runtime/` 目录中管理运行期产物（`secret.key`、`current-mcp-url.txt`、进程状态与日志，已默认 `.gitignore`）。
 
@@ -143,7 +159,7 @@ cargo build --release --locked
 
 ---
 
-### 2B. Linux / macOS / 手动命令行启动
+### 3B. Linux / macOS / 手动命令行启动
 
 Rust 网关本身跨平台，可在任意系统直接运行：
 
@@ -173,7 +189,7 @@ https://<subdomain>.trycloudflare.com/mcp/<43-char-key>
 
 ---
 
-### 3. 在 Gemini 网页端绑定连接
+### 4. 在 Gemini 网页端绑定连接
 
 > 前置条件：请先确认已满足上方[使用前提](#prerequisites)的 4 项硬性要求。下面是把 **Developer Mode** 入口真正调出来的图文步骤。
 
