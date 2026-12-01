@@ -31,7 +31,12 @@ GemLatch depends on Google's official **Connected Apps Platform (Custom MCP Apps
 3. **Personal Google accounts only.** Google Workspace business and education accounts are not supported yet.
 4. **Gemini Apps Activity / History must be enabled.**
 
-In addition, Google **only accepts a public HTTPS Streamable HTTP endpoint** (MCP protocol versions `2025-03-26` through `2025-11-25`). **Direct localhost connections are not supported, and neither is the legacy SSE transport** — which is exactly why this project must be paired with a Cloudflare tunnel.
+In addition, Google **only accepts a public HTTPS Streamable HTTP endpoint** (MCP protocol versions `2025-03-26` through `2025-11-25`). **Direct localhost connections are not supported, and neither is the legacy SSE transport** — which is exactly why this project must be paired with a public HTTPS tunnel (such as ngrok or Cloudflare Tunnel).
+
+> 💡 **Additional Notes**
+>
+> 1. **ngrok is recommended for tunneling**: Cloudflare tunnels enforce request rate limits that can be triggered during frequent tool calls. **ngrok includes a free static domain upon registration**, offering more stable connectivity without needing to update the endpoint URL on every restart.
+> 2. **Mention `@` your MCP first in a new Gemini Web chat**: When starting a **new conversation** on Gemini Web, type `@<your-MCP-name>` once to activate it before its tools can be used. **You only need to `@`-mention it once per session** — follow-up turns in the same chat do not need `@` again.
 
 ---
 

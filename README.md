@@ -31,7 +31,12 @@ GemLatch 依赖 Google 官方的 **Connected Apps Platform（Custom MCP Apps）*
 3. **仅支持个人 Google 账号** —— Google Workspace 企业 / 教育账号暂不支持。
 4. **必须开启 Gemini Apps Activity / History**（历史记录）。
 
-此外，Google 官方**仅支持公网 HTTPS 的 Streamable HTTP 端点**（MCP 协议版本 `2025-03-26` 至 `2025-11-25`），**不支持 localhost 直连，也不支持旧版 SSE 传输**——这正是本项目必须搭配 Cloudflare 隧道使用的原因。
+此外，Google 官方**仅支持公网 HTTPS 的 Streamable HTTP 端点**（MCP 协议版本 `2025-03-26` 至 `2025-11-25`），**不支持 localhost 直连，也不支持旧版 SSE 传输**——这正是本项目必须搭配内网穿透隧道（如 ngrok 或 Cloudflare Tunnel）使用的原因。
+
+> 💡 **补充说明**
+>
+> 1. **内网穿透推荐使用 ngrok**：Cloudflare 隧道存在请求频率限制，工具调用较频繁时容易触发限流；而 **ngrok 注册即可免费获赠固定域名**，连接更稳定，也能避免每次重启隧道后重新修改端点地址。
+> 2. **Gemini 网页端需先 `@` 唤醒 MCP**：每次在 Gemini 网页端开启**新对话**时，需要先输入 `@你的MCP名称` 显式调用一次，之后才能正常使用该 MCP 下的工具。**同一会话中只需 `@` 一次**，后续对话无需重复 `@`。
 
 ---
 
