@@ -3,10 +3,10 @@ name = "gemlatch"
 version = "0.3.0"
 edition = "2024"
 rust-version = "1.96"
-description = "A single-binary Rust MCP gateway for Gemini Web — 8 safe-by-default tools (opt-in supervised shell_exec), Rust/TypeScript outlines, bounded reads, Git diffs, atomic patches and rollback."
+description = "Turn Gemini Web into your local Coding Agent and a native Antigravity Subagent — single-binary Rust Streamable HTTP MCP gateway with closed-loop delegation, workspace hot-switch, atomic patches, and rollback."
 license = "MIT"
 readme = "README.md"
-keywords = ["mcp", "gemini", "rust", "sandbox", "streamable-http"]
+keywords = ["mcp", "gemini", "antigravity", "subagent", "coding-agent"]
 categories = ["command-line-utilities", "development-tools"]
 
 [profile.release]

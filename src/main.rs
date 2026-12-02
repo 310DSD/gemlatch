@@ -36,7 +36,7 @@ const KEY_LENGTH: usize = 43;
 
 #[derive(Parser)]
 #[command(
-    about = "Loopback-only local workspace MCP server (Streamable HTTP) & delegate CLI",
+    about = "Turn Gemini Web into a local Coding Agent & Antigravity Subagent — loopback-only Streamable HTTP MCP gateway & delegate CLI",
     version,
     subcommand_negates_reqs = true
 )]

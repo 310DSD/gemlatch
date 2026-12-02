@@ -8,21 +8,76 @@
 
 简体中文 | [English](README.en.md)
 
-单二进制 Rust MCP 网关，把 Gemini 网页端原生“扣接”到你的本地工作区——默认 8 个受控工具（按需扩展至 11 个）、AST 大纲、原子补丁 + `cargo check` 验证、一键即时回滚、**零重启热切工作区 / 可选自由文件系统模式**，以及 **v0.3 单命令闭环委派（`gemlatch delegate`）**。
+> **把 Gemini 网页端变成你的本地 Coding Agent，亦可变成 Antigravity 的原生子代理（Subagent）** —— 零插件、100% 官方原生 MCP 协议。既可直接在 `gemini.google.com` 对话窗口里将 Gemini 网页端作为本地 Coding Agent 读码、改码、编译验证与一键回滚；也可开启闭环委派，把它接入 Antigravity（亦兼容 Claude Code / Cursor）充当执行子代理，把高 Token 的代码探索、跨文件施工与修错循环交给已有 Gemini 网页额度完成。
 
-GemLatch（`gemlatch`）通过 **Streamable HTTP** 协议将本机代码工作区直接接入 **Gemini 网页端官方 Custom Apps / Developer Mode**（`gemini.google.com`）——**无需浏览器扩展、不劫持网页 DOM、把你已有的 Gemini 网页额度转化为高密度本地研发算力**。支持 Rust 与 TypeScript/TSX 代码大纲（`cargo check` 验证仅用于 Rust），其余文本工具对任意文本文件适用。自由 Shell 与自由文件系统模式均为显式开启的高权限选项。
+GemLatch（`gemlatch`）是一个单二进制 Rust MCP 网关，通过 **100% 官方原生 Streamable HTTP MCP 协议**将本机代码工作区直接“扣接”到 **Gemini 网页端官方 Custom Apps / Developer Mode**（`gemini.google.com`）——**无需浏览器扩展、不劫持网页 DOM 抓取工具调用，把你已有的 Gemini 网页额度转化为高密度本地研发算力**。默认开箱即可把 Gemini 网页端当成你的本地 **Coding Agent**；开启 `--enable-delegate` 后更进一步提供**本地任务总线 + 纯 Rust 回环 Chrome CDP 闭环委派（`gemlatch delegate`）**，让 Antigravity 一条命令派单给 Gemini 网页端干活（等待期间主代理 `0` Token）并收回 `<= 16 KiB` 精简 JSON 报告。内置默认 8 个受控工具（按需扩展至 11 个）、Rust 与 TypeScript/TSX 代码大纲（`cargo check` 验证仅用于 Rust，其余文本工具对任意文本文件适用）、原子补丁 + 一键即时回滚、**零重启热切工作区**与**可选自由文件系统模式**。
 
 四个核心：
 
-- **架构核心——用官方协议替代网页抓取**：Streamable HTTP MCP + 256-bit 私密路径，把你已经拥有的 Gemini 网页额度直接转化为原生 Function Call 与多步 Tool Chaining。
-- **交互核心——默认 8 个（完整最多 11 个）复合工具覆盖一整条编辑与委派闭环**：目录树 + 任务账本 → AST 大纲 → 搜索 → 批量读 → 原子补丁 + `cargo check` → 回滚；开启 `--enable-delegate` 后更可从 Antigravity / Claude Code / Cursor 单命令闭环委派任务给 Gemini 网页端并收回精简 JSON 报告。
-- **工作区体验——零重启热切 + 可选自由模式**：默认严格单 `--root` 沙箱，支持通过仅限本机回环的 `gemlatch workspace set <dir>` / `delegate --workspace <dir>` 毫秒级切换项目而无需重启网关和隧道；也可显式开启 `--unrestricted-fs` 自由跨目录访问。
-- **安全核心——Safe-by-Default 清晰权限边界**：文件工具校验规范路径与符号链接；`scoped_exec` 保持无 Shell 白名单；原子补丁有 `.mcp-trash/` 快照；高权限扩展全部默认关闭，且 `allowlist.toml` 与 `secret.key` 始终受硬保护禁止读写。
+- **双核心形态——既是本地 Coding Agent，也是 Antigravity 子代理**：无需插件，默认模式即可在 Gemini 网页端直接 `@` 唤醒进行本地读码、原子补丁、`cargo check` 验证与一键回滚；开启 `--enable-delegate` 后，Antigravity（亦兼容 Claude Code / Cursor）只需一条 `gemlatch delegate` 命令即可把大范围只读侦察或跨文件批量施工派给 Gemini 网页端执行——等待期间主代理 **0 Token 消耗**，内置 `--ui-mode` / `--web-model` Fail-Closed 硬性门禁与自动回写会话 URL，完工秒级收回 `<= 16 KiB` 紧凑 JSON 报告。
+- **架构核心——100% 官方协议把网页额度变成原生算力**：Streamable HTTP MCP（`2025-11-25` / `2025-03-26`）+ 256-bit 私密路径，用官方协议彻底替代脆弱的网页插件抓取，直接把已有的 Gemini 网页额度转化为原生 Function Call、多步 Tool Chaining 与官方 Allow / Deny 确认卡片。
+- **交互与热切体验——默认 8 个（最多 11 个）复合工具 + 零重启切项目**：目录树 + 任务账本 → AST 大纲 → 搜索 → 批量读 → 原子补丁 + `cargo check` → 一键回滚；默认严格单 `--root` 沙箱，支持通过仅限本机回环的 `gemlatch workspace set <dir>` / `delegate --workspace <dir>` 毫秒级热切项目而无需重启网关与隧道，也可显式开启 `--unrestricted-fs` 跨目录自由读写。
+- **安全核心——Safe-by-Default 清晰权限边界**：文件工具校验规范路径与符号链接；`scoped_exec` 保持无 Shell 白名单；原子补丁自动留存 `.mcp-trash/` 快照；高权限扩展全部默认关闭，`allowlist.toml` 与 `secret.key` 始终硬保护禁止读写，且绝不绕过 Google 登录、人机校验或 Allow / Deny 确认卡片。
 
 > **🔒 Safe-by-Default 多模式开关（默认最安全）**：开箱即用的默认配置只暴露 **8 个工具** 并锁定在单个 `--root` 沙箱内，`shell_exec` 与委派工具均隐藏且直接调用会被拒绝（JSON-RPC `-32601`）。所有高权限扩展均需显式启用（`/health` 的 `tools`、`shell_exec`、`delegate`、`fs_mode`、`unrestricted_fs` 字段会同步反映当前模式）：
 > - `--enable-shell-exec`（或 `allow_shell_exec = true`）：开放第 9 个工具 `shell_exec`（无 OS 沙箱、不可回滚，请逐次审批）。
-> - `--enable-delegate`（或 `enable_delegate = true`）：开放本地任务总线与 2 个委派工具（`get_pending_task`、`report_task_done`），配合 `gemlatch delegate` 实现闭环派单。
+> - `--enable-delegate`（或 `enable_delegate = true`）：开放本地任务总线与 2 个委派工具（`get_pending_task`、`report_task_done`），配合 `gemlatch delegate` 将 Gemini 网页端接入 Antigravity / Claude Code / Cursor 作为闭环子代理。
 > - `--unrestricted-fs`（或 `allow_unrestricted_fs = true`）：开启自由文件系统模式，允许 8 个原生工具与 `shell_exec` 跨目录/绝对路径访问（含跨目录快照与回滚），同时仍硬性禁止读写或搜索 `allowlist.toml` 与 `secret.key`。
+
+---
+
+## 🚀 双核心玩法：本地 Coding Agent & Antigravity 原生子代理
+
+GemLatch 同时覆盖两种高频研发场景，**一套网关、随时切换**：
+
+| 核心玩法 | 使用方式 | 解决的核心痛点 |
+|---|---|---|
+| **① 把 Gemini 网页端变成你的本地 Coding Agent** | 默认模式（8 工具）启动网关 + 隧道，在 `gemini.google.com` 中 `@<应用名>` 直接对话编程；支持 `workspace set` 毫秒热切项目或 `--unrestricted-fs` 跨目录读写 | 无需安装任何浏览器插件、无需切换 IDE 或额外付费 API，直接把你已有的 Gemini 网页额度变成具备 AST 大纲、原子补丁、自动 `cargo check` 与一键回滚的本地 Coding Agent |
+| **② 把 Gemini 网页端变成 Antigravity 的原生子代理** | 开启 `--enable-delegate`，配合规则模板与 `gemlatch delegate` 由 **Antigravity**（亦兼容 Claude Code / Cursor）单命令自动调度 Gemini 网页端施工 | **Antigravity 主代理**专注架构规划、拆解任务、定向 `git diff` 验收与硬骨头兜底（等待期 **`0` Token**，仅收回 `<= 16 KiB` 精简 JSON）；**Gemini 网页端子代理**扛起 0 弹窗只读侦察、跨文件批量实现、测试文档与编译修错循环，极大节省高配额度并保护主上下文 |
+
+### 全景双模式架构（网页直连 Coding Agent + Antigravity 子代理闭环）
+
+```mermaid
+flowchart TD
+    USR["<b>模式 ① · 开发者直接对话</b><br/>在 gemini.google.com 中 @应用名<br/>直接把 Gemini 网页端当作本地 Coding Agent"]
+    AG["<b>模式 ② · 上层主代理（Antigravity）</b><br/>（亦兼容 Claude Code / Cursor）<br/>规划任务书 · 单命令派单 · 等待期 0 Token · 轻量验收"]
+    BUS["<b>本地委派与控制面 · gemlatch delegate</b><br/>纯 Rust 无 TLS 回环 Chrome CDP (127.0.0.1:9222)<br/>Fail-Closed --ui-mode / --web-model 门禁 · 本地任务总线<br/>自动热切工作区 (--workspace) · 回写 /app/&lt;id&gt; 会话 URL"]
+    WEB["<b>Gemini 网页端（Coding Agent / 执行子代理）</b><br/>gemini.google.com · 英文界面 / Developer Mode<br/>官方原生 Custom MCP App · 多步原生 Tool Chaining<br/>基于 readOnlyHint / destructiveHint 自动弹出 Allow / Deny 卡片"]
+    TUN["<b>加密公网隧道 · ngrok / Cloudflare Tunnel</b><br/>将公网 HTTPS 转发至本机回环 127.0.0.1:3006<br/>经隧道访问 /health、/abort、/local/* 一律返回 403"]
+    GW["<b>本地 MCP 网关 · gemlatch（Rust 单二进制）</b><br/>rmcp + axum + tokio + syn + ignore<br/>恒定时间 256-bit 路径鉴权 + Origin 校验<br/>SandboxPath 硬沙箱 + .mcp-trash/ 快照回滚 + WorkspaceLedger 账本"]
+
+    USR -->|"直接 @ 对话交互<br/>读码 / 改码 / 编译 / 回滚"| WEB
+    AG -->|"1. 单命令闭环派单<br/>gemlatch delegate --task-file ..."| BUS
+    BUS -->|"2. 回环 CDP 注入任务<br/>并校验 UI 模式与模型"| WEB
+    WEB -->|"HTTPS · Streamable HTTP (POST)<br/>https://&lt;domain&gt;/mcp/&lt;256-bit-key&gt;"| TUN
+    TUN -->|"127.0.0.1:3006（仅限本机回环）"| GW
+    GW -->|"3. report_task_done 唤醒任务总线<br/>返回 &lt;= 16 KiB 紧凑 JSON + 退出码 0–5"| AG
+```
+
+### 双模式关键能力一览
+
+1. **两阶段省额漏斗（0 弹窗侦察 → 精准一次施工）**：
+   - **阶段一（只读侦察）**：Antigravity 下发纯只读任务，Gemini 网页端通过 `get_pending_task` 拉取任务，连续调用 `workspace_snapshot` / `code_outline` / `code_search` / `batch_read`（全部 `readOnlyHint: true`，**0 确认弹窗全自动**）摸清代码结构，并通过 `report_task_done` 回传浓缩简报。
+   - **阶段二（精准施工与闭环返工）**：Antigravity 基于简报定好方案一次性派发施工单，Gemini 网页端合并尽量少的原子 `safe_patch`（可带 `verify="cargo_check"`）完成修改并回报；如需返工，Antigravity 用 `--continue` 直接复用同一 Gemini 会话（自动跳过 `@` 唤醒且免重读代码）。
+2. **`--ui-mode` / `--web-model` Fail-Closed 硬性门禁 & 自动回写会话 URL**：
+   - 支持 CLI 参数及 `GEMLATCH_UI_MODE` / `GEMLATCH_WEB_MODEL` 环境变量；发前复核当前网页端模式与模型未达标时直接取消任务并以退出码 `1` 拒发，杜绝误在非目标模式/模型上空耗额度；支持 `selectors.toml`（含 `mode_button` / `model_picker` / `model_option`）免编译覆写，并在 `probe-cdp` 与最终报告中输出 `ui_mode` / `web_model`。
+   - Watchdog 检测到新对话跳转到真实 `/app/<id>` 时自动去重回写 `delegate-session.json`，保证 `--continue` 续聊稳定；返回 `0`（完工）/`1`（本地前置失败）/`2`（失败）/`3`（需澄清）/`4`（需人工处理登录/人机验证/Allow 卡片）/`5`（超时/取消）标准退出码。
+3. **本机零重启热切工作区（默认安全模式即享） & 可选自由文件系统模式（`--unrestricted-fs`）**：
+   - 常驻运行网关与 ngrok / Cloudflare 隧道时，无需为切换项目而重启进程或重连隧道——通过仅限 `127.0.0.1` 的本机控制面（经公网隧道访问一律 `403`，存在活跃任务或飞行中工具调用时返回 `409 Conflict`）毫秒级切换沙箱根目录：
+     ```powershell
+     # 查看当前工作区与文件系统模式
+     gemlatch workspace get
+
+     # 零重启切换到新项目目录
+     gemlatch workspace set "D:\path\to\another-project"
+
+     # 委派时自动热切到指定项目目录后再派单
+     gemlatch delegate --workspace "D:\path\to\another-project" --new-chat --mention gemlatch --task-file task.md
+     ```
+   - 如需在 Gemini 网页端**手动聊天**时直接跨多个目录/盘符读改代码，可显式开启 `--unrestricted-fs`（或 `allow_unrestricted_fs = true`），照常保留跨目录 `.mcp-trash/` 快照与 `rollback_last`，且始终硬禁止读写或搜索 `allowlist.toml` 与 `secret.key`。
+4. **开箱即用的 Antigravity 省额规则与单回合派单模板**：
+   - 将仓库内置的 [`examples/delegation-rule.md`](examples/delegation-rule.md)（[English](examples/delegation-rule.en.md)）复制到 Antigravity 规则目录（`~/.gemini/config/rules/`；亦支持 Claude Code `CLAUDE.md` / Cursor `.cursor/rules/`），搭配 [`examples/dispatch-delegate.ps1`](examples/dispatch-delegate.ps1)（Windows）或 [`examples/dispatch-delegate.sh`](examples/dispatch-delegate.sh)（Linux/macOS，支持 `-AutoSwitchWorkspace` / `--auto-switch-workspace`），Antigravity 即可自动按「省额 5 法则」判断何时自做、何时外包给 Gemini 网页端。
+   - 完整配置、退出码说明与排障详见 [docs/delegate-guide.md](docs/delegate-guide.md) 与 [docs/cdp-findings.md](docs/cdp-findings.md)。
 
 ---
 
@@ -40,35 +95,21 @@ GemLatch 依赖 Google 官方的 **Connected Apps Platform（Custom MCP Apps）*
 > 💡 **补充说明**
 >
 > 1. **内网穿透推荐使用 ngrok**：Cloudflare 隧道存在请求频率限制，工具调用较频繁时容易触发限流；而 **ngrok 注册即可免费获赠固定域名**，连接更稳定，也能避免每次重启隧道后重新修改端点地址。
-> 2. **Gemini 网页端需先 `@` 唤醒 MCP**：每次在 Gemini 网页端开启**新对话**时，需要先输入 `@你的MCP名称` 显式调用一次，之后才能正常使用该 MCP 下的工具。**同一会话中只需 `@` 一次**，后续对话无需重复 `@`。
+> 2. **Gemini 网页端需先 `@` 唤醒 MCP**：每次在 Gemini 网页端开启**新对话**时，需要先输入 `@你的MCP名称` 显式调用一次，之后才能正常使用该 MCP 下的工具。**同一会话中只需 `@` 一次**，后续对话无需重复 `@`（使用 `gemlatch delegate --new-chat --mention <名称>` 时会自动完成首次 `@` 唤醒，后续 `--continue` 自动跳过）。
 
 ---
 
 ## 为什么做 GemLatch？
 
-此前通过“浏览器扩展劫持 DOM + 正则解析 JSONL + 本地 Node 代理”的方式存在几类固有问题：网页改版即失效、静默解析失败、每次工具调用多消耗对话轮次、无法真正中止卡死任务，且部分第三方 MCP 存在软权限绕过风险。
+以往想要复用 Gemini 网页端能力，要么只能在 Antigravity 与网页之间手动复制粘贴代码、反复消耗高配主代理上下文；要么依靠“浏览器扩展劫持 DOM + 正则解析 JSONL + 本地 Node 代理”，存在网页改版即失效、静默解析失败、每步工具调用多耗轮次、无法真正中止卡死任务以及软权限绕过等固有问题。
 
-这三个核心分别是怎么实现的：
+这四个核心分别是怎么实现的：
 
+- **Antigravity 子代理闭环委派**：基于本地任务总线（`get_pending_task` / `report_task_done`）与纯 Rust 回环 Chrome CDP 客户端，将 Gemini 网页端封装为可被单命令调度的异步执行子代理——主代理阻塞等待期间 `0` Token，完工只收回 `<= 16 KiB` 紧凑 JSON 报告与标准退出码，并支持 `--ui-mode` / `--web-model` 发前硬性门禁与 `--workspace` 零重启热切。
 - **100% 官方标准协议**：基于官方 Rust SDK [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk) 实现无状态 Streamable HTTP（兼容 `2025-11-25` 与 `2025-03-26`），原生支持结构化 Function Call、多步 Tool Chaining，以及写/执行工具的官方 **Allow / Deny** 人工确认卡片。
-- **9 个 Agent 级复合工具**：将原本 40+ 个零散文件工具合并为 9 个高信息密度工具，显著压缩单任务对话轮次，只读输出默认 `96 KiB`（可配置），批量读按完整行截断并附带结构化续读区间。
-- **硬沙箱与路径隔离**：启动强制非空 `--root`、`fs::canonicalize` 路径规范化校验、拦截 `..` 越权与符号链接逃逸，并硬排除 `.git/`、`.mcp-trash/`、`target/`、`node_modules/`。
-- **两阶段原子补丁 + 写后编译验证 + 一键回滚**：`safe_patch` 先在内存全量校验 `old_str` 出现次数是否严格等于 `expect`（不符零落盘拒绝）→ 自动备份快照到 `.mcp-trash/` → 临时文件原子替换（失败自动补偿）→ 可选同轮执行 `verify="cargo_check"` → 随时可用 `rollback_last` 字节级复原或删除误建文件。
-- **无 Shell 命令白名单**：`scoped_exec` 通过 `Command::new` 直接传参（彻底禁用 `cmd /c`、`powershell`、`sh` 等解释器与元字符），硬超时 18 秒（`kill_on_drop`），输出仅保留首 `4 KiB` + 尾 `12 KiB`。
-- **256-bit 私密路径密钥 + 隧道隔离**：基于 `subtle` 对 43 位 URL-safe Base64 密钥做恒定时间比对（错误路径一律空体 `404`）；`/health` 与 `/abort` 检查回环连接与转发头，经隧道访问一律返回 `403`。
-
----
-
-## 三层精简架构
-
-```mermaid
-flowchart TD
-    A["<b>第 3 层 · Gemini 网页端</b><br/>gemini.google.com · 英文界面 / Developer Mode<br/>官方原生 Custom MCP App<br/>结构化 Function Call 与多步 Tool Chaining<br/>基于 readOnlyHint / destructiveHint 自动弹出 Allow / Deny 确认卡片"]
-    B["<b>第 2 层 · Cloudflare 加密隧道（cloudflared）</b><br/>将公网 HTTPS 请求转发至本机回环 127.0.0.1:3006<br/>携带代理头访问 /health 或 /abort 一律返回 403"]
-    C["<b>第 1 层 · gemlatch（Rust 单二进制）</b><br/>rmcp + axum + tokio + syn + ignore<br/>恒定时间 256-bit 路径鉴权 + Origin 校验<br/>普通请求 20s 熔断；Shell 最长 300s + 清理余量<br/>POST /abort 取消 + 进程树终止<br/>SandboxPath 硬沙箱 + .mcp-trash/ 快照 + WorkspaceLedger 本地任务账本"]
-    A -->|"HTTPS · Streamable HTTP (POST)<br/>https://&lt;subdomain&gt;.trycloudflare.com/mcp/&lt;256-bit-key&gt;"| B
-    B -->|"127.0.0.1:3006（仅限本机回环）"| C
-```
+- **8–11 个 Agent 级复合工具**：将原本 40+ 个零散文件工具合并为默认 8 个（按需扩展至 11 个）高信息密度工具，显著压缩单任务对话轮次，只读输出默认 `96 KiB`（可配置），批量读按完整行截断并附带结构化续读区间。
+- **硬沙箱、原子补丁与回滚**：默认强制单 `--root`、`fs::canonicalize` 路径规范化校验、拦截 `..` 越权与符号链接逃逸，硬排除 `.git/`、`.mcp-trash/`、`target/`、`node_modules/`；`safe_patch` 在内存全量校验 `old_str` 出现次数后自动快照到 `.mcp-trash/` 并原子替换，可选同轮执行 `verify="cargo_check"`，随时可用 `rollback_last` 字节级复原或删除误建文件。
+- **无 Shell 命令白名单与私密隧道隔离**：`scoped_exec` 通过 `Command::new` 直接传参（禁用解释器与元字符、18 秒硬超时）；基于 `subtle` 对 43 位 URL-safe Base64 256-bit 密钥做恒定时间比对（错误路径一律空体 `404`）；`/health`、`/abort` 与 `/local/*` 检查回环连接与转发头，经隧道访问一律返回 `403`。
 
 ---
 
@@ -87,16 +128,17 @@ flowchart TD
 | `scoped_exec` | `destructiveHint: true` | 查表匹配 `allowlist.toml` 白名单预设，直接传参无 Shell；18 秒硬超时。默认附带 `cargo_check` / `cargo_test` / `git_readonly`；可写预设需自行启用，详见[命令白名单](#命令白名单allowlisttoml)。 |
 | `rollback_last` | `destructiveHint: true` | 从 `.mcp-trash/` 恢复最新或指定 `snapshot_id` 的文件快照（包含删除该次补丁新建的文件；自由模式下支持跨目录快照还原并校验模式与保护路径）。 |
 | `shell_exec` | `destructiveHint: true` | **需显式开启（`--enable-shell-exec`）**。任意 PowerShell（默认）/CMD 命令；支持相对 `subpath`（自由模式支持跨目录路径）、60 秒默认/300 秒最大超时、UTF-8、整棵进程树终止、每流头尾保留与 JSON 结果；命令、耗时及退出码写入本地账本。不提供 OS 沙箱或回滚。 |
-| `get_pending_task` | `readOnlyHint: true` | **需显式开启（`--enable-delegate`）**。拉取本地任务总线中当前待办委派任务详情与约束（纯只读、零弹窗）。 |
-| `report_task_done` | `idempotentHint: true` | **需显式开启（`--enable-delegate`）**。结构化回报任务完工摘要、修改文件清单、验证结果或阻塞问题，秒级唤醒阻塞中的 `gemlatch delegate` 进程。 |
+| `get_pending_task` | `readOnlyHint: true` | **需显式开启（`--enable-delegate`）**。供 Gemini 网页端拉取本地任务总线中当前待办委派任务详情与约束（纯只读、零弹窗）。 |
+| `report_task_done` | `idempotentHint: true` | **需显式开启（`--enable-delegate`）**。结构化回报任务完工摘要、修改文件清单、验证结果或阻塞问题，秒级唤醒阻塞中的 `gemlatch delegate` 进程并返回给 Antigravity。 |
 
 ---
 
 ## 环境准备
 
-- **Rust 工具链**：Rust `1.96+`（Edition `2024`；`Cargo.lock` 中锁定的依赖要求此版本）。
-- **Cloudflare 隧道工具**：安装 [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) 并加入 `PATH`（Windows 也可直接放到仓库根目录）。
+- **Rust 工具链**：Rust `1.96+`（Edition `2024`；`Cargo.lock` 中锁定的依赖要求此版本；若直接下载预编译 Release 则无需安装）。
+- **公网 HTTPS 隧道工具**：推荐 [ngrok](https://ngrok.com/)（免费固定域名，更稳定）或 [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) 并加入 `PATH`（Windows 也可直接放到仓库根目录）。
 - **Gemini 网页端条件**（依据 [Google 官方 Custom Connected Apps 说明](https://support.google.com/gemini/answer/17209137)）：完整清单见上文[使用前提](#prerequisites)，核心是 **English 界面 + 美国地区 + 个人账号 + 开启 Gemini Apps Activity**，且账号能进入 Connected Apps / Developer Mode（`gemini.google.com/devmode`）。
+- **Antigravity 子代理模式（可选）**：日常 Chrome 开启本机回环调试端口 `--remote-debugging-port=9222`（仅监听 `127.0.0.1`），并保持已登录的 Gemini 网页端标签页。
 
 ---
 
@@ -114,7 +156,7 @@ flowchart TD
 
 下载后可用同一 Release 中的 `SHA256SUMS.txt` 校验压缩包完整性。Windows 包额外附带 `start.bat` 新手双击启动脚本：它会提示复用上次工作区或粘贴/拖入新的项目目录，并自动以 `-ExecutionPolicy Bypass` 调用 `scripts\start.ps1`，绕过 Windows 默认禁止运行未签名 `.ps1` 的限制。
 
-> **便携包提示**：运行依赖系统中的 `cloudflared`。Windows 可执行 `winget install Cloudflare.cloudflared`，或直接把 `cloudflared.exe` 放到解压根目录。
+> **便携包提示**：`scripts/start.ps1` 默认使用系统中的 `cloudflared`。Windows 可执行 `winget install Cloudflare.cloudflared`，或直接把 `cloudflared.exe` 放到解压根目录；若改用 ngrok，可直接手动启动 `gemlatch` 并用 `ngrok http 3006` 暴露固定 HTTPS 域名。
 
 ---
 
@@ -139,7 +181,11 @@ cargo build --release --locked
 **启动网关与 Cloudflare Quick Tunnel：**
 
 ```powershell
+# 默认安全模式（8 工具）
 .\scripts\start.ps1 -Workspace "D:\path\to\your\rust-project"
+
+# 开启 Antigravity 子代理闭环委派模式（10 工具；若同时需要 shell_exec 可加 -EnableShellExec）
+.\scripts\start.ps1 -Workspace "D:\path\to\your\rust-project" -EnableDelegate
 ```
 
 > **网络 / 代理提示**：若本地网络拦截了 UDP `7844`（QUIC）或使用了 Clash/Mihomo TUN fake-IP，可切换为 HTTP/2 并确保 `argotunnel.com` 走直连：
@@ -175,27 +221,32 @@ cargo build --release --locked
 Rust 网关本身跨平台，可在任意系统直接运行：
 
 ```bash
-# 1. 启动本地 MCP 网关（仅绑定回环）
+# 1. 启动本地 MCP 网关（仅绑定回环；如需作为 Antigravity 子代理，附加 --enable-delegate）
 ./target/release/gemlatch \
   --root /path/to/your/rust-project \
   --allowlist ./allowlist.toml \
   --key-file ./secret.key \
   --host 127.0.0.1 \
-  --port 3006
+  --port 3006 \
+  --enable-delegate
 ```
 
 > `--allowlist` 必须位于 `--root` 之外：若白名单解析后落在被暴露的工作区内，网关会拒绝启动。上面的示例已满足这一点。
 
-另开终端通过 `cloudflared` 暴露 HTTPS 入口：
+另开终端通过 `ngrok`（推荐固定域名）或 `cloudflared` 暴露 HTTPS 入口：
 
 ```bash
+# 方式一：ngrok（推荐，免费固定域名，避免频繁限流）
+ngrok http 127.0.0.1:3006
+
+# 方式二：Cloudflare Quick Tunnel
 cloudflared tunnel --url http://127.0.0.1:3006 --no-autoupdate
 ```
 
-将分配到的 `https://<subdomain>.trycloudflare.com` 与 `./secret.key` 中的 43 位密钥拼接即可：
+将分配到的 `https://<your-domain>` 与 `./secret.key` 中的 43 位密钥拼接即可：
 
 ```text
-https://<subdomain>.trycloudflare.com/mcp/<43-char-key>
+https://<your-domain>/mcp/<43-char-key>
 ```
 
 ---
@@ -227,9 +278,38 @@ https://<subdomain>.trycloudflare.com/mcp/<43-char-key>
 
 保存后，面板默认应列出 **8 个工具**（安全模式）；开启 `--enable-shell-exec` 为 **9 个**，开启 `--enable-delegate` 为 **10 个**，两者同开为 **11 个**。若数量不符，通常是隧道未连通、密钥不匹配或当前模式不同，可执行 `.\scripts\verify-public.ps1 -FullSmoke` 排查。
 
-#### 第 5 步 · 开始对话
+#### 第 5 步 · 开始对话（或继续第 5 节接入 Antigravity）
 
-对话中 `@<你的应用名称>` 即可让 Gemini 调用 `workspace_snapshot` / `code_outline` 分析代码；涉及 `safe_patch`、`scoped_exec`、`shell_exec`、`rollback_last` 时会自动弹出 **Allow / Deny** 卡片等待你确认。
+在网页端直接 `@<你的应用名称>` 即可让 Gemini 调用 `workspace_snapshot` / `code_outline` 分析代码；涉及 `safe_patch`、`scoped_exec`、`shell_exec`、`rollback_last` 时会自动弹出 **Allow / Deny** 卡片等待你确认。
+
+---
+
+### 5. 接入 Antigravity 作为子代理（闭环委派）
+
+完成上方绑定并以 `--enable-delegate`（或 `enable_delegate = true`）启动网关后，只需 3 步即可让 Antigravity 自动调度 Gemini 网页端干活：
+
+1. **以回环调试端口启动已登录 Gemini 的 Chrome**，并体检连接：
+   ```powershell
+   chrome.exe --remote-debugging-port=9222
+   gemlatch task probe-cdp --cdp-port 9222
+   ```
+2. **安装 Antigravity 省额委派规则**：将 [`examples/delegation-rule.md`](examples/delegation-rule.md)（[English](examples/delegation-rule.en.md)）复制到 `~/.gemini/config/rules/`（Claude Code 放入 `CLAUDE.md`，Cursor 放入 `.cursor/rules/`），并配置好 [`examples/dispatch-delegate.ps1`](examples/dispatch-delegate.ps1)（或 Linux/macOS 的 [`examples/dispatch-delegate.sh`](examples/dispatch-delegate.sh)）路径、`-Mention` 名称及可选的 `--ui-mode` / `--web-model` 门禁。
+3. **测试一次单命令闭环派单**（日常使用时由 Antigravity 按规则自动调用）：
+   ```powershell
+   # 新对话派单（可选 --workspace 零重启热切目标项目、--ui-mode / --web-model 发前硬校验）
+   gemlatch delegate --task-file .gemlatch/task.md --mention gemlatch --new-chat --format json
+
+   # 验收需要修改时复用同一会话返工（跳过 @ 唤醒，免重读代码）
+   gemlatch delegate --task-file .gemlatch/review.md --continue --format json
+   ```
+
+如需跨多个目录手动交互，也可显式开启自由文件系统模式：
+
+```powershell
+gemlatch --unrestricted-fs --root "D:\projects" --allowlist ".\allowlist.toml"
+```
+
+更多细节（退出码 `0–5`、`selectors.toml` 选择器覆写、Watchdog URL 自动回写及常见排障）请查阅 [docs/delegate-guide.md](docs/delegate-guide.md) 与 [docs/cdp-findings.md](docs/cdp-findings.md)。
 
 ---
 
@@ -300,10 +380,11 @@ allow_unrestricted_fs = false # 默认关闭；改为 true 或加 --unrestricted
 ## 安全边界与日常注意事项
 
 1. **`cargo check` / `cargo test` 的信任前提**：`allowlist.toml` 中的 `read_only = true` 属于配置授权语义而非 OS 级容器；`cargo check` 仍会执行目标项目自身的 `build.rs`。**请只将受信任的本地代码仓库设为 `--root`。** 若你自行启用了 `examples/` 中的可写预设，请注意 `cargo run` 会执行你的程序、`git_any` 可改写提交历史，且两者都不会生成快照。
-2. **本地运维接口隔离**：`/health` 与 `POST /abort` 强制校验 loopback 来源与本地 `Host`，一旦请求包含 `CF-Connecting-IP`、`X-Forwarded-For`、`X-Real-IP`、`Forwarded` 或 `Origin` 即返回 `403`。若自建反向代理且剥离了转发头，请确保代理仅转发 `/mcp/*`。
-3. **Quick Tunnel 限额与固定域名**：免费 Quick Tunnel 每次重启都会分配新的子域名，且短时间频繁启停可能触发 Cloudflare `HTTP 429` 创建限流。如果你拥有托管在 Cloudflare 的域名，可将隧道命令替换为 **Cloudflare Named Tunnel** 以获得永久固定 URL。此外，若本机存在 `~/.cloudflared/config.yml` 或 `config.yaml`，Quick Tunnel 会与其冲突，脚本会直接报错提示而不改动你的现有配置。
-4. **白名单位置强制校验**：若 `--allowlist` 解析后位于 `--root` 内部，网关会拒绝启动，避免 `safe_patch` 改写白名单为自己扩权。当工作区就是仓库本身时，`scripts/start.ps1` 会自动把白名单复制到 `.runtime/`。
-5. **目标仓库 `.gitignore`**：建议在目标项目仓库中加入 `.mcp-trash/`，避免将快照与 `state.json` 误纳入版本控制。
+2. **本地运维与控制面隔离**：`/health`、`POST /abort` 及 `/local/*`（任务总线与工作区热切接口）强制校验 loopback 来源与本地 `Host`，一旦请求包含 `CF-Connecting-IP`、`X-Forwarded-For`、`X-Real-IP`、`Forwarded` 或 `Origin` 即返回 `403`。若自建反向代理且剥离了转发头，请确保代理仅转发 `/mcp/*`。
+3. **回环 CDP 与人工确认红线**：`gemlatch delegate` 的 CDP 客户端严格拒绝非 `127.0.0.1` / `localhost` 地址；遇到登录过期、人机验证或写操作的 Allow / Deny 确认卡片时绝不绕过或自动代点，而是以退出码 `4`（`needs_human`）交由用户在浏览器亲自确认。
+4. **Quick Tunnel 限额与固定域名**：免费 Quick Tunnel 每次重启都会分配新的子域名，且短时间频繁启停可能触发 Cloudflare `HTTP 429` 创建限流。推荐优先使用 **ngrok 免费固定域名**，或使用托管在 Cloudflare 域名上的 **Cloudflare Named Tunnel** 以获得永久固定 URL。此外，若本机存在 `~/.cloudflared/config.yml` 或 `config.yaml`，Quick Tunnel 会与其冲突，脚本会直接报错提示而不改动你的现有配置。
+5. **白名单与密钥硬保护**：若 `--allowlist` 解析后位于 `--root` 内部，网关会拒绝启动，避免 `safe_patch` 改写白名单为自己扩权（当工作区就是仓库本身时，`scripts/start.ps1` 会自动把白名单复制到 `.runtime/`）；即便开启 `--unrestricted-fs`，`allowlist.toml` 与 `secret.key` 仍始终禁止任何工具读写或搜索。
+6. **目标仓库 `.gitignore`**：建议在目标项目仓库中加入 `.mcp-trash/`，避免将快照与 `state.json` 误纳入版本控制。
 
 ---
 
@@ -334,45 +415,6 @@ cargo test --workspace
 此外仓库还附带本地 HTTP 只读冒烟脚本 [`tests/b3_smoke.py`](tests/b3_smoke.py)。
 
 ---
-
-## v0.3 闭环委派、零重启热切工作区与自由模式
-
-### 1. 本机零重启热切工作区（默认安全模式即享）
-
-常驻运行网关与 ngrok / Cloudflare 隧道时，无需再为切换项目而重启进程或重连隧道——通过仅限 `127.0.0.1` 的本机控制面（经公网隧道访问一律返回 `403`）毫秒级切换沙箱根目录（存在活跃任务或飞行中工具调用时自动返回 `409 Conflict` 防冲突）：
-
-```powershell
-# 查看当前工作区与文件系统模式
-gemlatch workspace get
-
-# 零重启切换到新项目目录
-gemlatch workspace set "D:\path\to\another-project"
-
-# 委派时自动热切到指定项目目录后再派单
-gemlatch delegate --workspace "D:\path\to\another-project" --new-chat --mention gemlatch --task-file task.md
-```
-
-### 2. 可选自由文件系统模式（`--unrestricted-fs`）
-
-如果你希望在 Gemini 网页端**手动聊天**时直接跨多个目录/盘符看代码、对比和改代码，可在启动时显式开启自由模式（或在 `allowlist.toml` 中设置 `allow_unrestricted_fs = true`）：
-
-```powershell
-gemlatch --unrestricted-fs --root "D:\projects" --allowlist ".\allowlist.toml"
-```
-
-- **默认关闭（Safe-by-Default）**：不开启时仍严格锁定在 `--root` 沙箱内；
-- **硬保护控制文件**：即使开启自由模式，`SandboxPath` 仍始终禁止任何工具读取、搜索或修改 `allowlist.toml` 与 `secret.key`（含通过 `..` 或符号链接绕过）；
-- **跨目录快照与回滚**：`safe_patch` 对工作区外文件照常创建 `.mcp-trash/` 快照并支持 `rollback_last` 还原。
-
-### 3. `gemlatch delegate` 闭环委派与硬性门禁
-
-通过 `--enable-delegate`（或 `enable_delegate = true`）开启本地任务总线与 2 个委派工具（`get_pending_task` 纯只读、`report_task_done` 幂等完工回报），配合纯 Rust 无 TLS 的本地 Chrome CDP 客户端，即可让 Antigravity / Claude Code / Cursor 单命令将高消耗任务委派给 Gemini 网页端并收回 `<= 16 KiB` 紧凑 JSON 报告与 `0/1/2/3/4/5` 标准退出码：
-
-- **`--ui-mode` / `--web-model` Fail-Closed 硬性门禁**：支持 CLI 参数与 `GEMLATCH_UI_MODE` / `GEMLATCH_WEB_MODEL` 环境变量，发前复核未达标即取消远端任务并以退出码 `1` 拒发；支持 `selectors.toml`（含 `mode_button` / `model_picker` / `model_option`）覆写，并在 `probe-cdp` 与最终报告中输出 `ui_mode` / `web_model`。
-- **自动回写最终会话 URL**：Watchdog 检测到新对话跳转到真实 `/app/<id>` 时自动去重回写 `delegate-session.json`，确保 `--continue` 续聊更稳。
-- **开箱即用开源模板**：[`examples/delegation-rule.md`](examples/delegation-rule.md)（[English](examples/delegation-rule.en.md)）内置「省额 5 法则」规则模板，可直接复制到 Antigravity / Claude Code / Cursor 规则目录，搭配 [`examples/dispatch-delegate.ps1`](examples/dispatch-delegate.ps1)（Windows）或 [`examples/dispatch-delegate.sh`](examples/dispatch-delegate.sh)（Linux/macOS，支持 `-AutoSwitchWorkspace` / `--auto-switch-workspace`）单回合派单。
-
-完整用法与排障详见 [docs/delegate-guide.md](docs/delegate-guide.md) 与 [docs/cdp-findings.md](docs/cdp-findings.md)。
 
 ## 开源协议
 
