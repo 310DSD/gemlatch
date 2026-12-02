@@ -1,11 +1,16 @@
+pub mod cdp;
+pub mod delegate;
 pub mod exec;
+pub mod gemini_dom;
 pub mod git_diff;
 pub mod guard;
+pub mod local_http;
 pub mod process;
 mod read_output;
 pub mod sandbox;
 pub mod shell;
 pub mod snapshot;
 pub mod state;
+pub mod task_bus;
 pub mod tools;
 mod typescript;

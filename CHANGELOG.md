@@ -1,5 +1,17 @@
 # Changelog / 更新说明
 
+## 0.3.0 (2026-12-02)
+
+### ✨ 核心新增：`delegate` 闭环 + 本地任务总线 + 纯 Rust CDP
+
+- **本地任务总线与控制面（`src/task_bus.rs`）**：支持 10 状态任务生命周期、`.mcp-trash/tasks.json` 原子持久化与 symlink/损坏 fail-closed、`tokio::sync::watch` 秒级唤醒及 `McpHeartbeat` 实时工具追踪；受 `local_only` 中间件与 `--enable-delegate` 双重门禁保护的 `/local/tasks*`（含 `/wait`、`/cancel`、`/finalize`）及扩展 `/health`。
+- **2 个显式开启的委派 MCP 工具**：仅在 `--enable-delegate` 或 `allowlist.toml` 中 `enable_delegate = true` 时暴露 `get_pending_task`（纯只读）与 `report_task_done`（`readOnlyHint=false, destructiveHint=false, idempotentHint=true`），默认模式严格保持 8/9 工具零回归。
+- **纯 Rust 无 TLS 回环 CDP 客户端与 DOM 适配层（`src/local_http.rs`、`src/cdp.rs`、`src/gemini_dom.rs`）**：严格 URI authority 校验拒绝非回环与 userinfo 绕过；中英文双语选择器与 Allow/Deny 识别、防对话正文误报 Captcha/限流、支持外部 `--selectors <toml>` 覆盖与 `GEMLATCH_DONE:` 哨兵兜底。
+- **`gemlatch delegate` 与 `gemlatch task` 子命令（`src/delegate.rs`）**：单命令阻塞式委派、独立新标签页（`--new-chat`）与会话精准续接（`--continue`）、防空转双信号 Watchdog、所有退出路径终态闭环回写（零幽灵任务）、合法 `<= 16 KiB` JSON/Markdown 报告与 `0/1/2/3/4/5` 标准退出码。
+- **`--ui-mode` / `--web-model` 硬性门禁与模型/模式观测**：支持 CLI 参数与 `GEMLATCH_UI_MODE` / `GEMLATCH_WEB_MODEL` 环境变量；按 `ensure_ui_mode` → `ensure_web_model` → 发前 `probe_page` 复核执行 fail-closed 校验（未达标即取消任务并退出码 `1`）；`selectors.toml` 新增 `mode_button`、`model_picker`、`model_option` 覆写字段；`probe-cdp` 与委派报告同步输出 `ui_mode` / `web_model`。
+- **`--version` / `-V` 与最终会话 URL 自动回写**：`gemlatch --version` / `-V` 输出当前版本号；Watchdog 检测到新对话由 `/app` 跳转到 `/app/<id>`（或 `/u/<n>/app/<id>`）时自动去重回写 `delegate-session.json` 并同步到最终报告（绝不退化覆盖）。
+- **开箱即用 `examples/` 模板与 Release 发行包补全**：`examples/` 新增省额 5 法则中英文 Delegation Rule 模板与 Windows/macOS/Linux 单回合派单脚本；三平台 Release 压缩包统一打包完整 `docs/` 与全部 `examples/` 文件。
+
 ## 0.2.0 (2026-12-01)
 
 ### ✨ 核心新增与增强

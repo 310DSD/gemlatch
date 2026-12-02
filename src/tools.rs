@@ -26,6 +26,7 @@ use crate::sandbox::SandboxPath;
 use crate::shell::Shell;
 use crate::snapshot::SnapshotManager;
 use crate::state::{CommandRecord, WorkspaceLedger};
+use crate::task_bus::{ReportStatus, TaskBus};
 
 pub const TOOL_RESPONSE_BYTES: usize = 96 * 1024;
 const MUTATION_RESPONSE_BYTES: usize = 32 * 1024;
@@ -38,7 +39,22 @@ type ToolResult<T> = Result<T, ToolError>;
 
 pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for a local Rust/TypeScript workspace. Start with workspace_snapshot or code_outline, then code_search and batch_read. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation; read-only output defaults to 96 KiB (configurable). Use git_diff for full per-file working-tree/staged/base-ref patches. Combine edits into safe_patch with verify='cargo_check' for Rust; rollback_last only undoes snapshotted patches, NOT commands. scoped_exec remains a no-shell allowlist. shell_exec is unrestricted OS shell access (PowerShell default, cmd optional), not a sandbox: obtain approval, avoid secrets in commands (logged locally), and inspect exit_code/timed_out/cancelled and the retained output tail.";
 
+pub const DELEGATE_INSTRUCTIONS: &str = " Delegation mode is enabled: call get_pending_task to read the active delegated specification, explore with read-only tools first, batch edits into minimal safe_patch calls with verification, and call report_task_done when finished (or include a final line `GEMLATCH_DONE: {\"status\":\"completed\",\"summary\":\"...\"}` if report_task_done is unavailable).";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ToolOptions {
+    pub allow_shell_exec: bool,
+    pub enable_delegate: bool,
+}
+
 pub fn tool_definitions(allow_shell_exec: bool) -> Vec<Tool> {
+    tool_definitions_with_options(ToolOptions {
+        allow_shell_exec,
+        enable_delegate: false,
+    })
+}
+
+pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
     fn definition<A: JsonSchema>(
         name: &'static str,
         description: &'static str,
@@ -109,9 +125,30 @@ pub fn tool_definitions(allow_shell_exec: bool) -> Vec<Tool> {
         ]
     });
     let mut tools = DEFINITIONS.clone();
-    if !allow_shell_exec {
+    if !options.allow_shell_exec {
         // Safe-by-default: omit shell_exec entirely unless explicitly enabled.
         tools.retain(|tool| tool.name != "shell_exec");
+    }
+    if options.enable_delegate {
+        static DELEGATE_DEFINITIONS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
+            let get_schema = schemars::schema_for!(GetPendingTaskArgs).to_value();
+            let get_tool = Tool::new(
+                "get_pending_task",
+                "Read the currently pending delegated task specification, constraints, acceptance criteria and context files. Pure read-only.",
+                get_schema.as_object().expect("argument schema is an object").clone(),
+            )
+            .with_annotations(ToolAnnotations::new().read_only(true).destructive(false));
+
+            let report_schema = schemars::schema_for!(ReportTaskDoneArgs).to_value();
+            let report_tool = Tool::new(
+                "report_task_done",
+                "Report completion, failure, or clarifying questions for a delegated task so the local delegate CLI wakes immediately.",
+                report_schema.as_object().expect("argument schema is an object").clone(),
+            )
+            .with_annotations(ToolAnnotations::new().read_only(false).destructive(false).idempotent(true));
+            vec![get_tool, report_tool]
+        });
+        tools.extend(DELEGATE_DEFINITIONS.iter().cloned());
     }
     tools
 }
@@ -123,6 +160,46 @@ pub struct McpServer {
     guard: ExecutionGuard,
     next_call: Arc<AtomicU64>,
     allow_shell_exec: bool,
+    enable_delegate: bool,
+}
+
+struct HeartbeatGuard {
+    bus: Arc<TaskBus>,
+    tool_name: String,
+    started: std::time::Instant,
+    finished: bool,
+}
+
+impl HeartbeatGuard {
+    fn start(bus: Arc<TaskBus>, tool_name: String) -> Self {
+        bus.on_tool_start(&tool_name);
+        Self {
+            bus,
+            tool_name,
+            started: std::time::Instant::now(),
+            finished: false,
+        }
+    }
+    fn finish(mut self, ok: bool) {
+        self.finished = true;
+        self.bus.on_tool_finish(
+            &self.tool_name,
+            ok,
+            self.started.elapsed().as_millis() as u64,
+        );
+    }
+}
+
+impl Drop for HeartbeatGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.bus.on_tool_finish(
+                &self.tool_name,
+                false,
+                self.started.elapsed().as_millis() as u64,
+            );
+        }
+    }
 }
 
 struct ActiveCall {
@@ -143,11 +220,13 @@ impl Drop for ActiveCall {
 impl McpServer {
     pub fn new(core: AgentTools, guard: ExecutionGuard) -> Self {
         let allow_shell_exec = core.allow_shell_exec();
+        let enable_delegate = core.enable_delegate();
         Self {
             core: Arc::new(core),
             guard,
             next_call: Arc::new(AtomicU64::new(1)),
             allow_shell_exec,
+            enable_delegate,
         }
     }
 
@@ -158,6 +237,30 @@ impl McpServer {
     /// Whether this server advertises and permits the `shell_exec` tool.
     pub fn allow_shell_exec(&self) -> bool {
         self.allow_shell_exec
+    }
+
+    /// Whether this server advertises and permits delegation task bus tools.
+    pub fn enable_delegate(&self) -> bool {
+        self.enable_delegate
+    }
+
+    pub fn tool_options(&self) -> ToolOptions {
+        ToolOptions {
+            allow_shell_exec: self.allow_shell_exec,
+            enable_delegate: self.enable_delegate,
+        }
+    }
+
+    pub fn task_bus(&self) -> Option<Arc<TaskBus>> {
+        self.core.task_bus()
+    }
+
+    pub fn ledger_summary(&self) -> String {
+        self.core.ledger_summary()
+    }
+
+    pub fn root(&self) -> &Path {
+        self.core.root()
     }
 
     async fn guarded_call(
@@ -172,7 +275,18 @@ impl McpServer {
                 None,
             ));
         }
-        if !tool_definitions(self.allow_shell_exec)
+        if matches!(
+            request.name.as_ref(),
+            "get_pending_task" | "report_task_done"
+        ) && !self.enable_delegate
+        {
+            return Err(McpError::new(
+                ErrorCode::METHOD_NOT_FOUND,
+                "delegate tools are disabled; restart with --enable-delegate or set enable_delegate = true",
+                None,
+            ));
+        }
+        if !tool_definitions_with_options(self.tool_options())
             .iter()
             .any(|tool| tool.name == request.name)
         {
@@ -182,6 +296,10 @@ impl McpServer {
                 None,
             ));
         }
+        let heartbeat = self
+            .core
+            .task_bus()
+            .map(|bus| HeartbeatGuard::start(bus, request.name.to_string()));
         // JSON-RPC request IDs can be reused by different stateless clients.
         let id = format!("tool-{}", self.next_call.fetch_add(1, Ordering::Relaxed));
         let cancel = client_cancel.child_token();
@@ -238,8 +356,12 @@ impl McpServer {
                 format!("[ERROR] {error}; inspect workspace_snapshot before retrying a mutation")
             }
         };
+        let is_err = text.starts_with("[ERROR]");
+        if let Some(hb) = heartbeat {
+            hb.finish(!is_err);
+        }
         let content = vec![ContentBlock::text(text.clone())];
-        let result = if text.starts_with("[ERROR]") {
+        let result = if is_err {
             CallToolResult::error(content)
         } else {
             CallToolResult::success(content)
@@ -272,6 +394,8 @@ async fn dispatch_tool(
         "safe_patch" => core.safe_patch(arguments(args)?, cancel).await,
         "scoped_exec" => core.scoped_exec(arguments(args)?, cancel).await,
         "rollback_last" => core.rollback_last(arguments(args)?).await,
+        "get_pending_task" => core.get_pending_task(arguments(args)?),
+        "report_task_done" => core.report_task_done(arguments(args)?),
         _ => {
             return Err(McpError::new(
                 ErrorCode::METHOD_NOT_FOUND,
@@ -284,11 +408,14 @@ async fn dispatch_tool(
 
 impl ServerHandler for McpServer {
     fn get_info(&self) -> ServerConfig {
-        let instructions = if self.allow_shell_exec {
+        let mut instructions = if self.allow_shell_exec {
             format!("{SERVER_INSTRUCTIONS} [full mode: shell_exec enabled]")
         } else {
             format!("{SERVER_INSTRUCTIONS} [safe mode: shell_exec disabled]")
         };
+        if self.enable_delegate {
+            instructions.push_str(DELEGATE_INSTRUCTIONS);
+        }
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_protocol_version(ProtocolVersion::V_2025_11_25)
             .with_server_info(Implementation::new("gemlatch", env!("CARGO_PKG_VERSION")))
@@ -307,13 +434,13 @@ impl ServerHandler for McpServer {
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items(tool_definitions(
-            self.allow_shell_exec,
-        )))
+        Ok(ListToolsResult::with_all_items(
+            tool_definitions_with_options(self.tool_options()),
+        ))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        tool_definitions(self.allow_shell_exec)
+        tool_definitions_with_options(self.tool_options())
             .into_iter()
             .find(|tool| tool.name == name)
     }
@@ -409,6 +536,31 @@ pub struct RollbackLastArgs {
     pub snapshot_id: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetPendingTaskArgs {
+    /// Optional task_id; omit to retrieve the active pending task.
+    pub task_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReportTaskDoneArgs {
+    pub task_id: String,
+    /// "completed" | "failed" | "needs_input"
+    pub status: ReportStatus,
+    /// Concise summary of results (truncated safely at 8 KiB).
+    pub summary: String,
+    #[serde(default)]
+    pub changed_files: Vec<String>,
+    /// Verification commands/results performed (e.g. cargo check / cargo test).
+    pub verification: Option<String>,
+    #[serde(default)]
+    pub blockers: Vec<String>,
+    #[serde(default)]
+    pub questions: Vec<String>,
+}
+
 /// Transport-independent B-2 core. B-3 can share one instance for all MCP calls.
 /// The mutation lock spans patch -> verify -> ledger and also serializes exec /
 /// rollback. Each file is replaced atomically; a failed batch compensates all
@@ -421,6 +573,8 @@ pub struct AgentTools {
     ledger: Mutex<WorkspaceLedger>,
     mutation: tokio::sync::Mutex<()>,
     allow_shell_exec: bool,
+    enable_delegate: bool,
+    task_bus: Option<Arc<TaskBus>>,
 }
 
 impl AgentTools {
@@ -429,6 +583,7 @@ impl AgentTools {
         // Fail closed before the caller can expose any tool endpoint.
         let executor = AllowlistExecutor::load(root, allowlist)?;
         let allow_shell_exec = executor.allow_shell_exec();
+        let enable_delegate = executor.enable_delegate();
         Ok(Self {
             sandbox: SandboxPath::new(root)?,
             snapshots: SnapshotManager::new(root)?,
@@ -437,18 +592,113 @@ impl AgentTools {
             ledger: Mutex::new(WorkspaceLedger::load(root)?),
             mutation: tokio::sync::Mutex::new(()),
             allow_shell_exec,
+            enable_delegate,
+            task_bus: if enable_delegate {
+                Some(Arc::new(TaskBus::load(root)?))
+            } else {
+                None
+            },
         })
     }
 
-    /// Whether the operator enabled unrestricted shell execution.
     pub fn allow_shell_exec(&self) -> bool {
         self.allow_shell_exec
     }
 
-    /// Override the allowlist-derived shell setting (e.g. the CLI flag).
     pub fn with_shell_exec(mut self, enabled: bool) -> Self {
         self.allow_shell_exec = enabled;
         self
+    }
+
+    pub fn enable_delegate(&self) -> bool {
+        self.enable_delegate
+    }
+
+    pub fn with_delegate(mut self, enabled: bool) -> ToolResult<Self> {
+        self.enable_delegate = enabled;
+        if enabled && self.task_bus.is_none() {
+            self.task_bus = Some(Arc::new(TaskBus::load(self.sandbox.root())?));
+        } else if !enabled {
+            self.task_bus = None;
+        }
+        Ok(self)
+    }
+
+    pub fn task_bus(&self) -> Option<Arc<TaskBus>> {
+        self.task_bus.clone()
+    }
+
+    pub fn ledger_summary(&self) -> String {
+        self.ledger
+            .lock()
+            .map(|ledger| ledger.render_summary())
+            .unwrap_or_else(|_| "[WORKSPACE LEDGER]\n(unavailable)\n".to_owned())
+    }
+
+    pub fn root(&self) -> &Path {
+        self.sandbox.root()
+    }
+
+    pub fn get_pending_task(&self, args: GetPendingTaskArgs) -> String {
+        if !self.enable_delegate {
+            return "[ERROR] delegate tools are disabled; restart with --enable-delegate or set enable_delegate = true".to_owned();
+        }
+        self.bounded_read(self.get_pending_task_inner(args))
+    }
+
+    fn get_pending_task_inner(&self, args: GetPendingTaskArgs) -> ToolResult<String> {
+        let bus = self
+            .task_bus
+            .as_ref()
+            .ok_or_else(|| problem("delegate task bus is not enabled"))?;
+        let Some(task) = bus.claim_pending_task(args.task_id.as_deref())? else {
+            return Ok(serde_json::json!({
+                "has_task": false,
+                "message": "No pending delegated task."
+            })
+            .to_string());
+        };
+        Ok(serde_json::json!({
+            "has_task": true,
+            "task_id": task.task_id,
+            "mode": task.mode,
+            "prompt": task.prompt,
+            "constraints": task.constraints,
+            "acceptance_criteria": task.acceptance_criteria,
+            "context_files": task.context_files,
+            "review_feedback": task.review_feedback,
+            "base_head": task.base_head,
+            "protocol_reminder": "Explore with read-only tools first, batch edits into minimal safe_patch calls with verify, and call report_task_done when finished."
+        }).to_string())
+    }
+
+    pub fn report_task_done(&self, args: ReportTaskDoneArgs) -> String {
+        if !self.enable_delegate {
+            return "[ERROR] delegate tools are disabled; restart with --enable-delegate or set enable_delegate = true".to_owned();
+        }
+        bounded(self.report_task_done_inner(args))
+    }
+
+    fn report_task_done_inner(&self, args: ReportTaskDoneArgs) -> ToolResult<String> {
+        let bus = self
+            .task_bus
+            .as_ref()
+            .ok_or_else(|| problem("delegate task bus is not enabled"))?;
+        let record = bus.report_task_done(
+            &args.task_id,
+            args.status,
+            args.summary,
+            args.changed_files,
+            args.verification,
+            args.blockers,
+            args.questions,
+        )?;
+        Ok(serde_json::json!({
+            "recorded": true,
+            "task_id": record.task_id,
+            "status": record.status,
+        })
+        .to_string())
     }
 
     pub async fn workspace_snapshot(&self, args: WorkspaceSnapshotArgs) -> String {

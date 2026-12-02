@@ -5,6 +5,9 @@ max_response_bytes = 98304
 # operator opts in here or starts the gateway with --enable-shell-exec. Enabling it
 # is NOT an OS sandbox and is not covered by rollback_last.
 allow_shell_exec = false
+# Opt-in delegation task bus tools (get_pending_task, report_task_done).
+# Off by default so safe mode exposes 8 tools (or 9 with shell_exec).
+enable_delegate = false
 
 # The shipped allowlist cannot change tracked files: cargo_check and git_readonly
 # are read_only = true (also the only valid safe_patch `verify` targets), and

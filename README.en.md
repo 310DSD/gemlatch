@@ -332,6 +332,12 @@ There is also a standalone Python local HTTP smoke script in [`tests/b3_smoke.py
 
 ---
 
+## v0.3 `delegate` Closed-Loop Delegation (Opt-In)
+
+Pass `--enable-delegate` (or set `enable_delegate = true` in `allowlist.toml`) to enable the local task bus and two delegation MCP tools (`get_pending_task` read-only, `report_task_done` idempotent non-destructive), paired with a pure-Rust, no-TLS loopback Chrome CDP client (`gemlatch delegate` and `gemlatch task probe-cdp|status|cancel|submit`). Default mode stays at 8 tools (9 with `--enable-shell-exec`); enabling delegate exposes 10 (or 11) tools. Supports `--ui-mode` (`GEMLATCH_UI_MODE`) and `--web-model` (`GEMLATCH_WEB_MODEL`) fail-closed gating, `selectors.toml` overrides (`mode_button`, `model_picker`, `model_option`), `ui_mode` / `web_model` fields in `probe-cdp` and delegate reports, and automatic final `/app/<id>` URL writeback to `delegate-session.json`. See [docs/delegate-guide.md](docs/delegate-guide.md), [docs/cdp-findings.md](docs/cdp-findings.md), and the ready-to-use rule templates and dispatch scripts under [`examples/`](examples/).
+
+---
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

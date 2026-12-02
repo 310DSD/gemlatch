@@ -15,7 +15,9 @@ param(
     [switch]$AllowPartialPrecheck,
     # Opt into the unrestricted shell_exec tool (9 tools). Off by default:
     # the gateway then runs in safe mode with 8 tools and rejects shell_exec.
-    [switch]$EnableShellExec
+    [switch]$EnableShellExec,
+    # Opt into delegation task bus tools (get_pending_task, report_task_done).
+    [switch]$EnableDelegate
 )
 
 Set-StrictMode -Version Latest
@@ -129,8 +131,8 @@ try {
     $workspacePrefix = $resolvedWorkspace.TrimEnd('\') + '\'
     $allowlistArg = $repoAllowlist
     if ($resolvedRepoRoot -ieq $resolvedWorkspace.TrimEnd('\') -or $repoAllowlist.StartsWith($workspacePrefix, [StringComparison]::OrdinalIgnoreCase)) {
-        # target\release is inside the repo, so copy to .runtime\ (always outside --root).
-        $runtimeAllowlist = Join-Path $runtimeDir 'allowlist.toml'
+        # Copy allowlist.toml to $env:TEMP so it stays strictly outside --root.
+        $runtimeAllowlist = Join-Path $env:TEMP 'gemlatch-allowlist.toml'
         Copy-Item -LiteralPath $repoAllowlist -Destination $runtimeAllowlist -Force
         $allowlistArg = $runtimeAllowlist
     }
@@ -144,6 +146,7 @@ try {
         '--key-file', ('"{0}"' -f $keyFile)
     )
     if ($EnableShellExec) { $arguments += '--enable-shell-exec' }
+    if ($EnableDelegate) { $arguments += '--enable-delegate' }
     if ($RotateKey) { $arguments += '--rotate-key' }
 
     # Both programs log to stderr. Keep stdout separate because Start-Process cannot merge them.
@@ -159,7 +162,7 @@ try {
         try {
             $health = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 1 -Proxy $null
             # Accept either mode, but require tools and shell_exec to agree.
-            if ($health.status -eq 'ok' -and $health.tools -in @(8, 9) -and (($health.tools -eq 9) -eq [bool]$health.shell_exec)) { $ready = $true; break }
+            $expectedTools = 8 + $(if ([bool]$health.shell_exec) { 1 } else { 0 }) + $(if ([bool]$health.delegate) { 2 } else { 0 }); if ($health.status -eq 'ok' -and $health.tools -eq $expectedTools) { $ready = $true; break }
         } catch { }
         Start-Sleep -Milliseconds 100
     }

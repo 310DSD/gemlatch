@@ -47,6 +47,9 @@ struct AllowlistConfig {
     /// operator explicitly opts in here or via the CLI `--enable-shell-exec`.
     #[serde(default)]
     allow_shell_exec: bool,
+    /// Opt-in delegation task bus tools (`get_pending_task`, `report_task_done`).
+    #[serde(default)]
+    enable_delegate: bool,
     presets: BTreeMap<String, PresetConfig>,
 }
 
@@ -81,6 +84,7 @@ pub struct AllowlistExecutor {
     max_timeout_ms: u64,
     max_response_bytes: usize,
     allow_shell_exec: bool,
+    enable_delegate: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,6 +189,7 @@ impl AllowlistExecutor {
             max_timeout_ms: config.max_timeout_ms.min(MAX_EXEC_TIMEOUT_MS),
             max_response_bytes: config.max_response_bytes,
             allow_shell_exec: config.allow_shell_exec,
+            enable_delegate: config.enable_delegate,
         })
     }
 
@@ -196,6 +201,11 @@ impl AllowlistExecutor {
     /// operator's allowlist configuration. Defaults to false.
     pub fn allow_shell_exec(&self) -> bool {
         self.allow_shell_exec
+    }
+
+    /// Whether delegation task bus tools were explicitly allowed in allowlist.toml.
+    pub fn enable_delegate(&self) -> bool {
+        self.enable_delegate
     }
 
     pub fn validate(&self, preset: &str, args: &[String]) -> Result<(), ExecError> {

@@ -1,0 +1,126 @@
+# GemLatch v0.3 `delegate` 使用指南
+
+GemLatch v0.3 新增 **本地任务总线 + 纯 Rust CDP 闭环委派**，让 Antigravity（或任何本地 CLI/IDE Agent）仅负责规划、验收与交付，把高 Token 的读码、改码与编译验证交给已登录的 Gemini Web Custom MCP App 执行。
+
+## 1. 启动前提
+
+### 1.1 以远程调试端口启动日常 Chrome（仅回环 `127.0.0.1`）
+
+```powershell
+chrome.exe --remote-debugging-port=9222
+```
+
+> **安全提示**：`--remote-debugging-port=9222` 默认仅绑定本机回环 `127.0.0.1`。GemLatch 的 CDP 客户端严格拒绝任何非 `127.0.0.1`/`localhost` 地址，绝不外发公网请求，也不会绕过 Google 登录、人机校验或 Allow/Deny 确认卡片。
+
+### 1.2 开启 `--enable-delegate` 启动网关
+
+```powershell
+# PowerShell 一键脚本
+.\scripts\start.ps1 -Workspace "D:\path\to\your\project" -EnableDelegate
+
+# 或手动启动
+gemlatch --root D:\path\to\your\project --allowlist .\allowlist.toml --key-file .\secret.key --enable-delegate
+```
+
+默认不加 `--enable-delegate` 时仍保持 **8 工具（安全模式）/ 9 工具（`--enable-shell-exec`）**；开启后增加 `get_pending_task`（纯只读）与 `report_task_done`（变为 10 / 11 工具）。也可在 `allowlist.toml` 中设置 `enable_delegate = true`。
+
+## 2. 诊断与常用命令
+
+```powershell
+# 1. 体检 Chrome CDP 连接、Gemini 标签页、登录态与 DOM 选择器
+gemlatch task probe-cdp --cdp-port 9222
+
+# 2. 发起新对话委派（阻塞直到完工，等待期间上层 Agent 0 Token）
+gemlatch delegate --task-file .gemlatch/task.md --mention gemlatch --new-chat --format json
+
+# 3. 验收不通过时复用同一会话打回返工（跳过 @ 唤醒）
+gemlatch delegate --task-file .gemlatch/review.md --continue --format json
+
+# 4. 查看当前任务状态与 MCP 心跳 / 取消卡死任务
+gemlatch task status --port 3006
+gemlatch task cancel --port 3006 <task_id> --abort-inflight
+```
+
+### 2.1 `--ui-mode` 与 `--web-model` 硬性门禁（Fail-Closed）
+
+`gemlatch delegate` 支持强制校验 Gemini Web 的 UI 模式与模型名称，未达标时**直接取消远端任务并以退出码 `1` 拒发**，避免误在普通对话或非目标模型上空耗额度：
+
+- **参数优先级**：CLI 参数（`--ui-mode` / `--web-model`） > 环境变量（`GEMLATCH_UI_MODE` / `GEMLATCH_WEB_MODEL`） > 默认不强制（`None`，仅做空白裁剪）。
+- **匹配语义**：
+  - `--ui-mode`：忽略大小写的精确匹配（如 `task` / `chat`）。
+  - `--web-model`：按非字母数字分词，要求期望的所有 token 均出现在当前模型选择器文本中（如 `Hydrogen`、`Pro`、`Thinking`）。
+- **执行链路**：`ensure_ui_mode`（`--continue` 续接时若 DOM 切换栏不可见，可回退校验 `delegate-session.json` 中已保存的 `ui_mode`） → `ensure_web_model` → 发送前 `probe_page` 二次复核。
+
+```powershell
+# 同时要求处于 task 模式且使用指定模型
+gemlatch delegate --task-file .gemlatch/task.md --mention gemlatch --ui-mode task --web-model Hydrogen --format json
+```
+
+### 2.2 `probe-cdp` 与委派报告新增字段
+
+`gemlatch task probe-cdp` 的 `probe` 对象、`delegate` 最终 JSON/Markdown 报告以及 `.mcp-trash/delegate-session.json` 均包含当前观测到的 `ui_mode` 与 `web_model`（不存在时在报告中自动省略）：
+
+```json
+// gemlatch task probe-cdp --cdp-port 9222（节选）
+{
+  "ok": true,
+  "gemini_tab_found": true,
+  "probe": {
+    "url": "https://gemini.google.com/app/9f3eb000901ad530",
+    "logged_in": true,
+    "input_ready": true,
+    "ui_mode": "task",
+    "web_model": "Hydrogen"
+  }
+}
+```
+
+```json
+// gemlatch delegate --format json（节选）
+{
+  "task_id": "task_20261202_095051_377ec4",
+  "status": "completed",
+  "chat_url": "https://gemini.google.com/app/9f3eb000901ad530",
+  "ui_mode": "task",
+  "web_model": "Hydrogen",
+  "summary": "..."
+}
+```
+
+## 3. 退出码规范
+
+| 退出码 | 状态 | 含义 |
+| :---: | :--- | :--- |
+| `0` | `completed` / `completed_unreported` | 任务完成，可检查 `git_diff_stat` 与报告验收 |
+| `1` | 本地前置失败 | 网关未启动、未开 `--enable-delegate`、Chrome CDP 不可达或参数错误 |
+| `2` | `failed` | Gemini Web 明确回报任务失败 |
+| `3` | `needs_input` | Gemini Web 提出澄清问题（见 `questions` / `web_reply_excerpt`） |
+| `4` | `needs_human` | 登录过期、人机校验或 Allow/Deny 确认卡片超时，需切去 Chrome 人工处理 |
+| `5` | `timed_out` / `cancelled` | 超过 `--timeout-sec` 或被 `Ctrl+C` 取消 |
+
+## 4. 自定义 DOM 选择器覆盖
+
+若 Gemini Web 前端更新导致默认选择器失效，无需重新编译，传入 `--selectors path\to\selectors.toml` 即可覆盖：
+
+```toml
+input = ['div.ql-editor[contenteditable="true"]', 'rich-textarea [contenteditable="true"]', 'div[role="textbox"][contenteditable="true"]']
+send_button = ['button[aria-label*="Send"]', 'button[aria-label*="发送"]', 'button[aria-label*="提交"]', 'button[data-test-id="send-button"]', 'button.send-button']
+stop_button = ['button[aria-label*="Stop"]', 'button[aria-label*="停止"]', 'button[data-test-id="stop-button"]', 'button.stop-button']
+assistant_message = ['model-response', 'message-content', '[data-test-id*="model-response"]', '.model-response-text']
+mention_option = ['[role="option"]', '[role="menuitem"]', 'mat-option', '.mention-item']
+approval_button = ['button[aria-label*="Allow"]', 'button[aria-label*="允许"]', 'button[data-test-id*="allow"]']
+mode_button = ['gem-segmented-button button', 'button[aria-pressed]']
+model_picker = ['button[data-test-id="bard-mode-menu-button"]', 'button[aria-label*="mode picker"]']
+model_option = ['[role="menuitemradio"]', 'gem-menu-item', '[data-test-id^="bard-mode-option-"]', '[role="menuitem"]']
+```
+
+## 5. 开箱即用模板（省额委派规则与单回合派单脚本）
+
+仓库 `examples/` 目录内置了可直接复用的委派规则与跨平台单回合派单脚本：
+
+- **委派规则模板**：[`examples/delegation-rule.md`](../examples/delegation-rule.md)（中文）与 [`examples/delegation-rule.en.md`](../examples/delegation-rule.en.md)（English），可直接复制到 Antigravity（`~/.gemini/config/rules/`）、Claude Code（`CLAUDE.md`）或 Cursor（`.cursor/rules/`），并按需调整项目路径、Mention 名称与 `--ui-mode` / `--web-model` 门禁。
+- **单回合派单脚本**：
+  - Windows PowerShell：[`examples/dispatch-delegate.ps1`](../examples/dispatch-delegate.ps1)
+  - Linux / macOS Bash：[`examples/dispatch-delegate.sh`](../examples/dispatch-delegate.sh)
+
+脚本会自动绕过代理检查 `/health`、校验目标目录是否位于 `gateway_root` 内（越界默认 fail-closed）、透传 `--ui-mode` / `--web-model`，并在新对话冷启动超时时自动重试 1 次。

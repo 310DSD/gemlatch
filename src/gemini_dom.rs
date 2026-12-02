@@ -1,0 +1,672 @@
+//! Gemini Web DOM adapter layer, decoupled from raw CDP transport.
+//! Supports external TOML selector overrides so UI updates need no recompilation.
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::cdp::{CdpClient, CdpError};
+use crate::task_bus::ReportStatus;
+
+#[derive(Debug, Error)]
+pub enum DomError {
+    #[error("CDP error: {0}")]
+    Cdp(#[from] CdpError),
+    #[error("failed to load selectors TOML: {0}")]
+    Selectors(String),
+    #[error("Gemini Web input box not found or not ready")]
+    InputNotFound,
+    #[error("failed to submit prompt in Gemini Web")]
+    SendFailed,
+    #[error("failed to enforce Gemini Web UI mode '{expected}' (observed: {observed:?})")]
+    UiModeMismatch {
+        expected: String,
+        observed: Option<String>,
+    },
+    #[error("failed to enforce Gemini Web model '{expected}' (observed: {observed:?})")]
+    ModelMismatch {
+        expected: String,
+        observed: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DomSelectors {
+    pub input: Vec<String>,
+    pub send_button: Vec<String>,
+    pub stop_button: Vec<String>,
+    pub assistant_message: Vec<String>,
+    pub mention_option: Vec<String>,
+    pub approval_button: Vec<String>,
+    pub mode_button: Vec<String>,
+    pub model_picker: Vec<String>,
+    pub model_option: Vec<String>,
+}
+
+impl Default for DomSelectors {
+    fn default() -> Self {
+        Self {
+            input: vec![
+                "div.ql-editor[contenteditable=\"true\"]".into(),
+                "rich-textarea [contenteditable=\"true\"]".into(),
+                "div[role=\"textbox\"][contenteditable=\"true\"]".into(),
+            ],
+            send_button: vec![
+                "button[aria-label*=\"Send\"]".into(),
+                "button[aria-label*=\"发送\"]".into(),
+                "button[aria-label*=\"提交\"]".into(),
+                "button[data-test-id=\"send-button\"]".into(),
+                "button.send-button".into(),
+            ],
+            stop_button: vec![
+                "button[aria-label*=\"Stop\"]".into(),
+                "button[aria-label*=\"停止\"]".into(),
+                "button[data-test-id=\"stop-button\"]".into(),
+                "button.stop-button".into(),
+            ],
+            assistant_message: vec![
+                "model-response".into(),
+                "message-content".into(),
+                "[data-test-id*=\"model-response\"]".into(),
+                ".model-response-text".into(),
+            ],
+            mention_option: vec![
+                "[role=\"option\"]".into(),
+                "[role=\"menuitem\"]".into(),
+                "mat-option".into(),
+                ".mention-item".into(),
+            ],
+            approval_button: vec![
+                "button[aria-label*=\"Allow\"]".into(),
+                "button[aria-label*=\"允许\"]".into(),
+                "button[data-test-id*=\"allow\"]".into(),
+            ],
+            mode_button: vec![
+                "gem-segmented-button button".into(),
+                "button[aria-pressed]".into(),
+            ],
+            model_picker: vec![
+                "button[data-test-id=\"bard-mode-menu-button\"]".into(),
+                "button[aria-label*=\"mode picker\"]".into(),
+            ],
+            model_option: vec![
+                "[role=\"menuitemradio\"]".into(),
+                "gem-menu-item".into(),
+                "[data-test-id^=\"bard-mode-option-\"]".into(),
+                "[role=\"menuitem\"]".into(),
+            ],
+        }
+    }
+}
+
+impl DomSelectors {
+    pub fn load_optional(path: Option<&Path>) -> Result<Self, DomError> {
+        let Some(path) = path else {
+            return Ok(Self::default());
+        };
+        let raw = fs::read_to_string(path)
+            .map_err(|e| DomError::Selectors(format!("{}: {e}", path.display())))?;
+        toml::from_str(&raw).map_err(|e| DomError::Selectors(e.to_string()))
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PageProbe {
+    pub url: String,
+    #[serde(default)]
+    pub ready_state: String,
+    pub logged_in: bool,
+    pub login_redirect: bool,
+    pub captcha_or_rate_limit: bool,
+    pub input_ready: bool,
+    pub send_enabled: bool,
+    pub generating: bool,
+    pub approval_card_visible: bool,
+    pub reply_count: usize,
+    pub last_reply_len: usize,
+    pub last_reply_preview: String,
+    #[serde(default)]
+    pub ui_mode: Option<String>,
+    #[serde(default)]
+    pub web_model: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SentinelDone {
+    pub status: ReportStatus,
+    pub summary: String,
+    #[serde(default)]
+    pub changed_files: Vec<String>,
+    #[serde(default)]
+    pub verification: Option<String>,
+    #[serde(default)]
+    pub blockers: Vec<String>,
+    #[serde(default)]
+    pub questions: Vec<String>,
+}
+
+pub fn parse_sentinel(reply_text: &str) -> Option<SentinelDone> {
+    for line in reply_text.lines().rev() {
+        let trimmed = line.trim();
+        if let Some(json_part) = trimmed.strip_prefix("GEMLATCH_DONE:")
+            && let Ok(parsed) = serde_json::from_str::<SentinelDone>(json_part.trim())
+        {
+            return Some(parsed);
+        }
+    }
+    None
+}
+const VISIBILITY_HELPER: &str = r#"const isVis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const s = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+};"#;
+
+pub async fn probe_page(cdp: &CdpClient, selectors: &DomSelectors) -> Result<PageProbe, DomError> {
+    let sel_json = serde_json::to_string(selectors).unwrap_or_else(|_| "{}".into());
+    let script = format!(
+        r#"(() => {{
+            {VISIBILITY_HELPER}
+            const sel = {sel_json};
+            const firstVis = (list) => {{
+                for (const q of list || []) {{
+                    for (const n of document.querySelectorAll(q)) {{ if (isVis(n)) return n; }}
+                }}
+                return null;
+            }};
+            const allVis = (list) => {{
+                for (const q of list || []) {{
+                    const nodes = Array.from(document.querySelectorAll(q)).filter(isVis);
+                    if (nodes.length > 0) return nodes;
+                }}
+                return [];
+            }};
+            const url = location.href || '';
+            const lowerUrl = url.toLowerCase();
+            const loginRedirect = lowerUrl.includes('accounts.google.com') || lowerUrl.includes('servicelogin');
+            const hasCaptchaFrame = !!document.querySelector('iframe[src*="recaptcha"],iframe[src*="hcaptcha"],iframe[src*="challenges.cloudflare.com"]');
+            const isSorryUrl = lowerUrl.includes('/sorry/');
+            const alertNodes = Array.from(document.querySelectorAll('[role="alert"],[role="dialog"],snack-bar-container,.captcha-container'))
+                .filter(n => isVis(n) && !n.closest('model-response,message-content,user-query'));
+            const alertText = alertNodes.map(n => (n.innerText || '').toLowerCase()).join(' ');
+            const captcha = isSorryUrl || hasCaptchaFrame || alertText.includes('unusual traffic') || alertText.includes('verify you are human') || alertText.includes('too many requests') || alertText.includes('rate limit') || alertText.includes('请求过于频繁') || alertText.includes('人机验证');
+            const input = firstVis(sel.input);
+            const sendBtn = firstVis(sel.send_button);
+            const sendEnabled = !!(sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true');
+            const stopBtn = firstVis(sel.stop_button);
+            let approvalVisible = !!firstVis(sel.approval_button);
+            if (!approvalVisible) {{
+                const buttons = Array.from(document.querySelectorAll('button')).filter(isVis);
+                const hasAllow = buttons.some(b => /^(allow|allow once|always allow|允许|仅允许这一次|始终允许)$/i.test((b.innerText || '').trim()));
+                const hasDeny = buttons.some(b => /^(deny|decline|reject|拒绝|不允许)$/i.test((b.innerText || '').trim()));
+                approvalVisible = hasAllow && hasDeny;
+            }}
+            const replies = allVis(sel.assistant_message);
+            const lastText = replies.length > 0 ? (replies[replies.length - 1].innerText || '').trim() : '';
+            let uiMode = null;
+            for (const q of sel.mode_button || []) {{
+                for (const b of document.querySelectorAll(q)) {{
+                    if (!isVis(b) || b.closest('bard-sidenav,side-navigation-content')) continue;
+                    const t = (b.innerText || '').trim().toLowerCase();
+                    if (t !== 'chat' && t !== 'task') continue;
+                    const pressed = b.getAttribute('aria-pressed') === 'true'
+                        || !!(b.parentElement && (b.parentElement.className || '').toString().includes('selected'));
+                    if (pressed) {{ uiMode = t; break; }}
+                }}
+                if (uiMode) break;
+            }}
+            let webModel = null;
+            const picker = firstVis(sel.model_picker);
+            if (picker) {{
+                const txt = (picker.innerText || '').trim().replace(/\s+/g, ' ');
+                if (txt) {{
+                    webModel = txt;
+                }} else {{
+                    const aria = picker.getAttribute('aria-label') || '';
+                    const m = aria.match(/currently\s+(.+)$/i);
+                    if (m && m[1]) webModel = m[1].trim();
+                }}
+            }}
+            return {{
+                url,
+                ready_state: document.readyState || '',
+                logged_in: !loginRedirect && !!input,
+                login_redirect: loginRedirect,
+                captcha_or_rate_limit: captcha,
+                input_ready: !!input,
+                send_enabled: sendEnabled,
+                generating: !!stopBtn,
+                approval_card_visible: approvalVisible,
+                reply_count: replies.length,
+                last_reply_len: lastText.length,
+                last_reply_preview: lastText.slice(-240),
+                ui_mode: uiMode,
+                web_model: webModel,
+            }};
+        }})()"#
+    );
+    let val = cdp.eval_json(&script).await?;
+    Ok(serde_json::from_value(val).unwrap_or_default())
+}
+
+pub async fn read_last_reply(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+) -> Result<String, DomError> {
+    let sel_json =
+        serde_json::to_string(&selectors.assistant_message).unwrap_or_else(|_| "[]".into());
+    let script = format!(
+        r#"(() => {{
+            {VISIBILITY_HELPER}
+            for (const q of {sel_json}) {{
+                const nodes = Array.from(document.querySelectorAll(q)).filter(isVis);
+                if (nodes.length > 0) return (nodes[nodes.length - 1].innerText || '').trim();
+            }}
+            return '';
+        }})()"#
+    );
+    let val = cdp.eval_json(&script).await?;
+    Ok(val.as_str().unwrap_or("").to_owned())
+}
+
+pub async fn send_prompt(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    mention: Option<&str>,
+    text: &str,
+) -> Result<(), DomError> {
+    let _ = cdp.bring_to_front().await;
+    focus_input(cdp, selectors).await?;
+
+    if let Some(app_name) = mention.filter(|m| !m.trim().is_empty()) {
+        let app_name = app_name.trim().trim_start_matches('@');
+        cdp.insert_text("@").await?;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        cdp.insert_text(app_name).await?;
+
+        let mut clicked = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if click_mention_option(cdp, selectors, app_name).await? {
+                clicked = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        if !clicked {
+            // Never press Enter here: submitting an incomplete @mention sends a stray chat turn.
+            let _ = cdp.press_key("Escape", "Escape", 27).await;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        cdp.insert_text(" ").await?;
+    }
+
+    // Insert prompt text in UTF-8-safe chunks via CDP Input.insertText so Quill/Angular updates.
+    let mut start = 0;
+    while start < text.len() {
+        let mut end = (start + 2048).min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        cdp.insert_text(&text[start..end]).await?;
+        start = end;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    for attempt in 0..2 {
+        let clicked = click_send_button(cdp, selectors).await?;
+        if !clicked {
+            let _ = cdp.press_key("Enter", "Enter", 13).await;
+        }
+        // Poll up to 3s for either Quill clearing the input or Stop button appearing.
+        let confirm_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < confirm_deadline {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if input_is_empty(cdp, selectors).await.unwrap_or(false)
+                || probe_page(cdp, selectors).await.is_ok_and(|p| p.generating)
+            {
+                return Ok(());
+            }
+        }
+        if attempt == 0 {
+            let _ = focus_input(cdp, selectors).await;
+        }
+    }
+    Err(DomError::SendFailed)
+}
+
+async fn focus_input(cdp: &CdpClient, selectors: &DomSelectors) -> Result<(), DomError> {
+    let sel_json = serde_json::to_string(&selectors.input).unwrap_or_else(|_| "[]".into());
+    let script = format!(
+        r#"(() => {{
+            {VISIBILITY_HELPER}
+            for (const q of {sel_json}) {{
+                for (const el of document.querySelectorAll(q)) {{
+                    if (isVis(el)) {{ el.focus(); el.click(); return true; }}
+                }}
+            }}
+            return false;
+        }})()"#
+    );
+    let ok = cdp.eval_json(&script).await?.as_bool().unwrap_or(false);
+    if ok {
+        Ok(())
+    } else {
+        Err(DomError::InputNotFound)
+    }
+}
+
+async fn click_mention_option(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    app_name: &str,
+) -> Result<bool, DomError> {
+    let sel_json = serde_json::to_string(&selectors.mention_option).unwrap_or_else(|_| "[]".into());
+    let target_json =
+        serde_json::to_string(&app_name.to_ascii_lowercase()).unwrap_or_else(|_| "\"\"".into());
+    let script = format!(
+        r#"(() => {{
+            {VISIBILITY_HELPER}
+            const target = {target_json};
+            for (const q of {sel_json}) {{
+                const items = Array.from(document.querySelectorAll(q)).filter(isVis);
+                const match = items.find(el => (el.innerText || '').toLowerCase().includes(target));
+                if (match) {{ match.click(); return true; }}
+            }}
+            return false;
+        }})()"#
+    );
+    Ok(cdp.eval_json(&script).await?.as_bool().unwrap_or(false))
+}
+
+async fn click_send_button(cdp: &CdpClient, selectors: &DomSelectors) -> Result<bool, DomError> {
+    let sel_json = serde_json::to_string(&selectors.send_button).unwrap_or_else(|_| "[]".into());
+    let script = format!(
+        r#"(() => {{
+            {VISIBILITY_HELPER}
+            for (const q of {sel_json}) {{
+                for (const btn of document.querySelectorAll(q)) {{
+                    if (isVis(btn) && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {{
+                        btn.click();
+                        return true;
+                    }}
+                }}
+            }}
+            return false;
+        }})()"#
+    );
+    Ok(cdp.eval_json(&script).await?.as_bool().unwrap_or(false))
+}
+
+async fn input_is_empty(cdp: &CdpClient, selectors: &DomSelectors) -> Result<bool, DomError> {
+    let sel_json = serde_json::to_string(&selectors.input).unwrap_or_else(|_| "[]".into());
+    let script = format!(
+        r#"(() => {{
+            {VISIBILITY_HELPER}
+            for (const q of {sel_json}) {{
+                for (const el of document.querySelectorAll(q)) {{
+                    if (isVis(el)) return (el.innerText || '').trim().length === 0;
+                }}
+            }}
+            return false;
+        }})()"#
+    );
+    Ok(cdp.eval_json(&script).await?.as_bool().unwrap_or(false))
+}
+
+fn normalized_tokens(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| tok.to_ascii_lowercase())
+        .collect()
+}
+
+pub fn ui_mode_matches(observed: Option<&str>, expected: &str) -> bool {
+    let exp = expected.trim();
+    if exp.is_empty() {
+        return true;
+    }
+    observed.is_some_and(|obs| obs.trim().eq_ignore_ascii_case(exp))
+}
+
+pub fn web_model_matches(observed: Option<&str>, expected: &str) -> bool {
+    let exp_tokens = normalized_tokens(expected);
+    if exp_tokens.is_empty() {
+        return true;
+    }
+    let Some(obs) = observed else {
+        return false;
+    };
+    let obs_tokens = normalized_tokens(obs);
+    exp_tokens
+        .iter()
+        .all(|needle| obs_tokens.iter().any(|hay| hay == needle))
+}
+
+async fn locate_mode_button_point(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    expected_mode: &str,
+    dom_click: bool,
+) -> Result<Option<(f64, f64)>, DomError> {
+    let sel_json = serde_json::to_string(&selectors.mode_button).unwrap_or_else(|_| "[]".into());
+    let target_json = serde_json::to_string(&expected_mode.trim().to_ascii_lowercase())
+        .unwrap_or_else(|_| "\"\"".into());
+    let click_flag = if dom_click { "true" } else { "false" };
+    let script = format!(
+        r#"(() => {{
+            {VISIBILITY_HELPER}
+            const target = {target_json};
+            for (const q of {sel_json}) {{
+                for (const b of document.querySelectorAll(q)) {{
+                    if (!isVis(b) || b.closest('bard-sidenav,side-navigation-content')) continue;
+                    if ((b.innerText || '').trim().toLowerCase() === target) {{
+                        const r = b.getBoundingClientRect();
+                        if ({click_flag}) b.click();
+                        return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }};
+                    }}
+                }}
+            }}
+            return null;
+        }})()"#
+    );
+    let val = cdp.eval_json(&script).await?;
+    Ok(extract_point(&val))
+}
+
+async fn locate_model_picker_point(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    dom_click: bool,
+) -> Result<Option<(f64, f64)>, DomError> {
+    let sel_json = serde_json::to_string(&selectors.model_picker).unwrap_or_else(|_| "[]".into());
+    let click_flag = if dom_click { "true" } else { "false" };
+    let script = format!(
+        r#"(() => {{
+            {VISIBILITY_HELPER}
+            for (const q of {sel_json}) {{
+                for (const b of document.querySelectorAll(q)) {{
+                    if (!isVis(b)) continue;
+                    const r = b.getBoundingClientRect();
+                    if ({click_flag}) b.click();
+                    return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }};
+                }}
+            }}
+            return null;
+        }})()"#
+    );
+    let val = cdp.eval_json(&script).await?;
+    Ok(extract_point(&val))
+}
+
+async fn locate_model_option_point(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    expected_model: &str,
+    dom_click: bool,
+) -> Result<Option<(f64, f64)>, DomError> {
+    let sel_json = serde_json::to_string(&selectors.model_option).unwrap_or_else(|_| "[]".into());
+    let tokens_json =
+        serde_json::to_string(&normalized_tokens(expected_model)).unwrap_or_else(|_| "[]".into());
+    let click_flag = if dom_click { "true" } else { "false" };
+    let script = format!(
+        r#"(() => {{
+            {VISIBILITY_HELPER}
+            const needles = {tokens_json};
+            if (!needles.length) return null;
+            const tokenize = (s) => (s || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+            for (const q of {sel_json}) {{
+                for (const el of document.querySelectorAll(q)) {{
+                    if (!isVis(el)) continue;
+                    const toks = tokenize(el.innerText || el.getAttribute('aria-label') || '');
+                    if (needles.every(n => toks.includes(n))) {{
+                        const r = el.getBoundingClientRect();
+                        if ({click_flag}) el.click();
+                        return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }};
+                    }}
+                }}
+            }}
+            return null;
+        }})()"#
+    );
+    let val = cdp.eval_json(&script).await?;
+    Ok(extract_point(&val))
+}
+
+fn extract_point(val: &serde_json::Value) -> Option<(f64, f64)> {
+    let obj = val.as_object()?;
+    let x = obj.get("x")?.as_f64()?;
+    let y = obj.get("y")?.as_f64()?;
+    let w = obj.get("w").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let h = obj.get("h").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    if w > 0.0 && h > 0.0 {
+        Some((x, y))
+    } else {
+        None
+    }
+}
+
+pub async fn ensure_ui_mode(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    expected_mode: &str,
+) -> Result<String, DomError> {
+    let initial = probe_page(cdp, selectors).await?;
+    if ui_mode_matches(initial.ui_mode.as_deref(), expected_mode) {
+        return Ok(initial.ui_mode.unwrap_or_else(|| expected_mode.to_owned()));
+    }
+    let _ = cdp.bring_to_front().await;
+    for attempt in 0..2 {
+        let dom_click = attempt == 1;
+        if let Some((x, y)) =
+            locate_mode_button_point(cdp, selectors, expected_mode, dom_click).await?
+            && !dom_click
+        {
+            let _ = cdp.mouse_click(x, y).await;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1800);
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let probe = probe_page(cdp, selectors).await?;
+            if ui_mode_matches(probe.ui_mode.as_deref(), expected_mode) {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                return Ok(probe.ui_mode.unwrap_or_else(|| expected_mode.to_owned()));
+            }
+        }
+    }
+    let final_probe = probe_page(cdp, selectors).await?;
+    Err(DomError::UiModeMismatch {
+        expected: expected_mode.to_owned(),
+        observed: final_probe.ui_mode,
+    })
+}
+
+pub async fn ensure_web_model(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    expected_model: &str,
+) -> Result<String, DomError> {
+    let initial = probe_page(cdp, selectors).await?;
+    if web_model_matches(initial.web_model.as_deref(), expected_model) {
+        return Ok(initial
+            .web_model
+            .unwrap_or_else(|| expected_model.to_owned()));
+    }
+    let _ = cdp.bring_to_front().await;
+    for attempt in 0..2 {
+        let dom_click = attempt == 1;
+        if let Some((px, py)) = locate_model_picker_point(cdp, selectors, dom_click).await?
+            && !dom_click
+        {
+            let _ = cdp.mouse_click(px, py).await;
+        }
+        // Poll up to 2.5s for the model dropdown option to become visible.
+        let opt_deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+        let mut clicked_option = false;
+        while tokio::time::Instant::now() < opt_deadline {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            if let Some((ox, oy)) =
+                locate_model_option_point(cdp, selectors, expected_model, dom_click).await?
+            {
+                if !dom_click {
+                    let _ = cdp.mouse_click(ox, oy).await;
+                }
+                clicked_option = true;
+                break;
+            }
+        }
+        if clicked_option {
+            let verify_deadline = tokio::time::Instant::now() + Duration::from_millis(3000);
+            while tokio::time::Instant::now() < verify_deadline {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let probe = probe_page(cdp, selectors).await?;
+                if web_model_matches(probe.web_model.as_deref(), expected_model) {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    return Ok(probe.web_model.unwrap_or_else(|| expected_model.to_owned()));
+                }
+            }
+        }
+        let _ = cdp.press_key("Escape", "Escape", 27).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    let final_probe = probe_page(cdp, selectors).await?;
+    Err(DomError::ModelMismatch {
+        expected: expected_model.to_owned(),
+        observed: final_probe.web_model,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_sentinel_line_from_reply() {
+        let reply = "Summary of changes.\nGEMLATCH_DONE: {\"status\":\"completed\",\"summary\":\"Fixed bug\",\"changed_files\":[\"src/lib.rs\"]}";
+        let parsed = parse_sentinel(reply).unwrap();
+        assert_eq!(parsed.status, ReportStatus::Completed);
+        assert_eq!(parsed.summary, "Fixed bug");
+        assert_eq!(parsed.changed_files, vec!["src/lib.rs"]);
+    }
+
+    #[test]
+    fn matches_ui_mode_and_web_model_tokens_strictly() {
+        assert!(ui_mode_matches(Some("task"), "Task"));
+        assert!(!ui_mode_matches(Some("chat"), "Task"));
+        assert!(!ui_mode_matches(None, "task"));
+
+        assert!(web_model_matches(Some("Hydrogen"), "Hydrogen"));
+        assert!(web_model_matches(
+            Some("Everyday help 4 Hydrogen"),
+            "hydrogen"
+        ));
+        assert!(web_model_matches(Some("4 Hydrogen"), "4 hydrogen"));
+        assert!(!web_model_matches(Some("Neon"), "Hydrogen"));
+        assert!(!web_model_matches(Some("Neon Medium"), "Hydrogen"));
+        assert!(!web_model_matches(None, "Hydrogen"));
+    }
+}

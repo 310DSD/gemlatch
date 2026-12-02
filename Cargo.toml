@@ -1,6 +1,6 @@
 [package]
 name = "gemlatch"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.96"
 description = "A single-binary Rust MCP gateway for Gemini Web — 8 safe-by-default tools (opt-in supervised shell_exec), Rust/TypeScript outlines, bounded reads, Git diffs, atomic patches and rollback."
@@ -35,6 +35,8 @@ syn = { version = "3.0.10", features = ["full", "parsing"] }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["full"] }
+futures-util = "0.3"
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 toml = "1.2.3"
 

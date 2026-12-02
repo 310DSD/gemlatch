@@ -327,6 +327,10 @@ cargo test --workspace
 
 ---
 
+## v0.3 `delegate` 闭环委派（可选开启）
+
+通过 `--enable-delegate`（或 `allowlist.toml` 中 `enable_delegate = true`）可额外开启本地任务总线与 2 个委派工具（`get_pending_task` 纯只读、`report_task_done` 回报完工），配合纯 Rust 无 TLS 的本地 Chrome CDP 客户端，实现 `gemlatch delegate` 单命令阻塞式委派、双信号 Watchdog 监控（自动回写最终 `/app/<id>` 会话 URL 至 `delegate-session.json`）与标准退出码返回；支持 `--ui-mode`（`GEMLATCH_UI_MODE`）与 `--web-model`（`GEMLATCH_WEB_MODEL`）fail-closed 硬性门禁、`selectors.toml`（含 `mode_button` / `model_picker` / `model_option`）覆写，以及 `probe-cdp` 与最终报告中的 `ui_mode` / `web_model` 字段输出。详见 [docs/delegate-guide.md](docs/delegate-guide.md)、[docs/cdp-findings.md](docs/cdp-findings.md) 与 [`examples/`](examples/) 省额委派规则及跨平台单回合派单脚本。
+
 ## 开源协议
 
 本项目基于 [MIT License](LICENSE) 开源。
