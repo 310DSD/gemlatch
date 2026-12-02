@@ -39,7 +39,19 @@ gemlatch delegate --task-file .gemlatch/review.md --continue --format json
 # 4. 查看当前任务状态与 MCP 心跳 / 取消卡死任务
 gemlatch task status --port 3006
 gemlatch task cancel --port 3006 <task_id> --abort-inflight
+
+# 5. 查看或热切网关工作区（仅本机回环可用，且要求无活跃任务/飞行中写入）
+gemlatch workspace get --port 3006
+gemlatch workspace set D:\path\to\another\project --port 3006
+
+# 6. 派单时自动热切工作区（无需重启网关）
+gemlatch delegate --task-file .gemlatch/task.md --workspace D:\path\to\another\project --mention gemlatch --new-chat --format json
 ```
+
+### 2.3 本机热切工作区与显式 `--unrestricted-fs` 自由模式
+
+- **本机热切工作区（默认安全模式可用）**：通过 `POST /local/workspace`、`gemlatch workspace set <PATH>` 或 `gemlatch delegate --workspace <DIR>`（以及派单脚本 `-AutoSwitchWorkspace` / `--auto-switch-workspace`），可在**无活跃任务且无飞行中写入**时原子切换网关 `--root`（忙碌返回 `409 Conflict`，安全模式下目标目录包含 `allowlist.toml` / `secret.key` 返回 `400`；接口受 `local_only` 中间件保护，经公网隧道访问一律 `403`）。
+- **显式 `--unrestricted-fs` 自由模式（Safe-by-Default）**：默认关闭；仅当启动时显式传入 `--unrestricted-fs` 或在 `allowlist.toml` 中设置 `allow_unrestricted_fs = true` 时启用。开启后允许工具使用绝对路径与 `..` 跨目录/跨盘读写，并支持省略 `--root`（默认当前目录）；但 **`allowlist.toml`、`secret.key`、`.git`、`.mcp-trash` 与 NTFS ADS (`:`) 仍强制受保护并拒绝访问**。
 
 ### 2.1 `--ui-mode` 与 `--web-model` 硬性门禁（Fail-Closed）
 

@@ -8,17 +8,21 @@
 
 简体中文 | [English](README.en.md)
 
-单二进制 Rust MCP 网关，把 Gemini 网页端原生“扣接”到你的本地工作区——9 个 Agent 级复合工具、AST 大纲、原子补丁 + `cargo check` 验证、一键即时回滚。
+单二进制 Rust MCP 网关，把 Gemini 网页端原生“扣接”到你的本地工作区——默认 8 个受控工具（按需扩展至 11 个）、AST 大纲、原子补丁 + `cargo check` 验证、一键即时回滚、**零重启热切工作区 / 可选自由文件系统模式**，以及 **v0.3 单命令闭环委派（`gemlatch delegate`）**。
 
-GemLatch（`gemlatch`）通过 **Streamable HTTP** 协议将本机受沙箱隔离的代码工作区直接接入 **Gemini 网页端官方 Custom Apps / Developer Mode**（`gemini.google.com`）——**无需浏览器扩展、不劫持网页 DOM、不消耗其他 IDE/CLI Agent 额度**。支持 Rust 与 TypeScript/TSX 代码大纲（`cargo check` 验证仅用于 Rust），其余文本工具对任意文本文件适用。自由 Shell 是独立的高权限工具，不是 OS 沙箱。
+GemLatch（`gemlatch`）通过 **Streamable HTTP** 协议将本机代码工作区直接接入 **Gemini 网页端官方 Custom Apps / Developer Mode**（`gemini.google.com`）——**无需浏览器扩展、不劫持网页 DOM、把你已有的 Gemini 网页额度转化为高密度本地研发算力**。支持 Rust 与 TypeScript/TSX 代码大纲（`cargo check` 验证仅用于 Rust），其余文本工具对任意文本文件适用。自由 Shell 与自由文件系统模式均为显式开启的高权限选项。
 
-三个核心：
+四个核心：
 
 - **架构核心——用官方协议替代网页抓取**：Streamable HTTP MCP + 256-bit 私密路径，把你已经拥有的 Gemini 网页额度直接转化为原生 Function Call 与多步 Tool Chaining。
-- **交互核心——9 个复合工具覆盖一整条编辑闭环**：目录树 + 任务账本 → AST 大纲 → 搜索 → 批量读 → 原子补丁 + `cargo check` → 回滚。一个任务通常只需几轮对话，而不是几十轮。
-- **安全核心——分清权限边界**：文件工具校验规范路径与符号链接；`scoped_exec` 保持无 Shell 白名单；原子补丁有 `.mcp-trash/` 快照。新增 `shell_exec` 可执行任意 OS 命令，可能访问工作区外文件且不支持回滚，必须只向受信任的客户端开放并逐次审批。
+- **交互核心——默认 8 个（完整最多 11 个）复合工具覆盖一整条编辑与委派闭环**：目录树 + 任务账本 → AST 大纲 → 搜索 → 批量读 → 原子补丁 + `cargo check` → 回滚；开启 `--enable-delegate` 后更可从 Antigravity / Claude Code / Cursor 单命令闭环委派任务给 Gemini 网页端并收回精简 JSON 报告。
+- **工作区体验——零重启热切 + 可选自由模式**：默认严格单 `--root` 沙箱，支持通过仅限本机回环的 `gemlatch workspace set <dir>` / `delegate --workspace <dir>` 毫秒级切换项目而无需重启网关和隧道；也可显式开启 `--unrestricted-fs` 自由跨目录访问。
+- **安全核心——Safe-by-Default 清晰权限边界**：文件工具校验规范路径与符号链接；`scoped_exec` 保持无 Shell 白名单；原子补丁有 `.mcp-trash/` 快照；高权限扩展全部默认关闭，且 `allowlist.toml` 与 `secret.key` 始终受硬保护禁止读写。
 
-> **🔒 Safe-by-Default 双模式（默认更安全）**：开箱即用的默认配置只暴露 **8 个工具**，`shell_exec` **被隐藏，直接调用会被拒绝（JSON-RPC `-32601`）且绝不执行**。只有显式设置 `allow_shell_exec = true`（`allowlist.toml`）或在启动时加 `--enable-shell-exec`，才会开放第 9 个工具 `shell_exec`（`/health` 的 `tools` 与 `shell_exec` 字段会同步反映当前模式）。**一旦开启，它是没有 OS 沙箱的任意命令执行，且不受 `rollback_last` 保护**——请仅对受信任客户端开启并逐次审批。
+> **🔒 Safe-by-Default 多模式开关（默认最安全）**：开箱即用的默认配置只暴露 **8 个工具** 并锁定在单个 `--root` 沙箱内，`shell_exec` 与委派工具均隐藏且直接调用会被拒绝（JSON-RPC `-32601`）。所有高权限扩展均需显式启用（`/health` 的 `tools`、`shell_exec`、`delegate`、`fs_mode`、`unrestricted_fs` 字段会同步反映当前模式）：
+> - `--enable-shell-exec`（或 `allow_shell_exec = true`）：开放第 9 个工具 `shell_exec`（无 OS 沙箱、不可回滚，请逐次审批）。
+> - `--enable-delegate`（或 `enable_delegate = true`）：开放本地任务总线与 2 个委派工具（`get_pending_task`、`report_task_done`），配合 `gemlatch delegate` 实现闭环派单。
+> - `--unrestricted-fs`（或 `allow_unrestricted_fs = true`）：开启自由文件系统模式，允许 8 个原生工具与 `shell_exec` 跨目录/绝对路径访问（含跨目录快照与回滚），同时仍硬性禁止读写或搜索 `allowlist.toml` 与 `secret.key`。
 
 ---
 
@@ -68,9 +72,9 @@ flowchart TD
 
 ---
 
-## 内置复合工具（默认 8 个，完整模式 9 个）
+## 内置复合工具（默认 8 个，按需扩展至 11 个）
 
-网关在 `initialize` 握手中会通过 `instructions` 自动向模型注入最佳实践规范，日常新开对话无需再手动粘贴提示词。默认安全模式注册下表前 8 个工具；下表 `shell_exec` 为第 9 个工具，仅在 `allow_shell_exec = true` 或 `--enable-shell-exec` 时才会出现。
+网关在 `initialize` 握手中会通过 `instructions` 自动向模型注入最佳实践规范，日常新开对话无需再手动粘贴提示词。默认安全模式注册下表前 8 个工具；`shell_exec` 仅在 `allow_shell_exec = true` 或 `--enable-shell-exec` 时出现；`get_pending_task` 与 `report_task_done` 仅在 `enable_delegate = true` 或 `--enable-delegate` 时出现。
 
 | 工具名 | 安全注解 | 核心能力与硬护栏 |
 |---|---|---|
@@ -78,11 +82,13 @@ flowchart TD
 | `code_outline` | `readOnlyHint: true` | `.rs` 用 `syn` AST（损坏语法降级）；`.ts/.tsx` 用纯 Rust 词法扫描提取顶层 `interface/type/enum/class/function`、导出函数/组件与类方法，附 1-based 行号，无函数体；跳过 `.d.ts`、`dist/`、`node_modules/`。 |
 | `code_search` | `readOnlyHint: true` | 内嵌 ripgrep 同源引擎（`grep-searcher` + `ignore`），跳过二进制文件与 `target/`，支持正则、可选 `glob`/`subpath` 与上下文行数（`context` 默认 2 行，`max_hits` 默认上限 60 条）。 |
 | `batch_read` | `readOnlyHint: true` | 单次批量读取最多 8 个文件的 1-based 指定行区间（附 `L{n}:` 行号与总行数），默认 96 KiB，完整行截断，尾部 JSON 列出所有未完成文件的精确续读区间。 |
-| `git_diff` | `readOnlyHint: true` | 按 `paths` 获取完整统一 diff，支持 `staged`、`base_ref`、`context_lines`、`max_bytes`（默认 96 KiB）；字面量路径校验、禁用外部 diff/textconv、超长时附文件与 hunk 位置。未跟踪文件不在 diff 中，会附查看提示。 |
+| `git_diff` | `readOnlyHint: true` | 按 `paths` 获取完整统一 diff，支持 `staged`、`base_ref`、`context_lines`、`subpath`、`max_bytes`（默认 96 KiB）；字面量路径校验、禁用外部 diff/textconv、超长时附文件与 hunk 位置。未跟踪文件不在 diff 中，会附查看提示。 |
 | `safe_patch` | `destructiveHint: true` | 两阶段原子多文件修改：全量预检 `old_str` 唯一性（或指定 `expect` 次数）→ 写前快照备份 → 原子 rename → 返回 `similar` unified diff；传入 `verify="cargo_check"`（或 `"git_readonly"`）可在同一次调用内完成验证。 |
 | `scoped_exec` | `destructiveHint: true` | 查表匹配 `allowlist.toml` 白名单预设，直接传参无 Shell；18 秒硬超时。默认附带 `cargo_check` / `cargo_test` / `git_readonly`；可写预设需自行启用，详见[命令白名单](#命令白名单allowlisttoml)。 |
-| `rollback_last` | `destructiveHint: true` | 从 `.mcp-trash/` 恢复最新或指定 `snapshot_id` 的文件快照（包含删除该次补丁新建的文件）。 |
-| `shell_exec` | `destructiveHint: true` | **仅完整模式（需显式开启）**。任意 PowerShell（默认）/CMD 命令；支持相对 `subpath`、60 秒默认/300 秒最大超时、UTF-8、整棵进程树终止、每流头尾保留与 JSON 结果；命令、耗时及退出码写入本地账本。不提供 OS 沙箱或回滚。 |
+| `rollback_last` | `destructiveHint: true` | 从 `.mcp-trash/` 恢复最新或指定 `snapshot_id` 的文件快照（包含删除该次补丁新建的文件；自由模式下支持跨目录快照还原并校验模式与保护路径）。 |
+| `shell_exec` | `destructiveHint: true` | **需显式开启（`--enable-shell-exec`）**。任意 PowerShell（默认）/CMD 命令；支持相对 `subpath`（自由模式支持跨目录路径）、60 秒默认/300 秒最大超时、UTF-8、整棵进程树终止、每流头尾保留与 JSON 结果；命令、耗时及退出码写入本地账本。不提供 OS 沙箱或回滚。 |
+| `get_pending_task` | `readOnlyHint: true` | **需显式开启（`--enable-delegate`）**。拉取本地任务总线中当前待办委派任务详情与约束（纯只读、零弹窗）。 |
+| `report_task_done` | `idempotentHint: true` | **需显式开启（`--enable-delegate`）**。结构化回报任务完工摘要、修改文件清单、验证结果或阻塞问题，秒级唤醒阻塞中的 `gemlatch delegate` 进程。 |
 
 ---
 
@@ -219,7 +225,7 @@ https://<subdomain>.trycloudflare.com/mcp/<43-char-key>
 
 #### 第 4 步 · 确认工具已识别
 
-保存后，面板默认应列出 **8 个工具**（安全模式，无 `shell_exec`）；若以 `allow_shell_exec = true` 或 `--enable-shell-exec` 启动，则应列出 **9 个工具**。若数量不符，通常是隧道未连通、密钥不匹配或当前模式不同，可执行 `.\scripts\verify-public.ps1 -FullSmoke` 排查。
+保存后，面板默认应列出 **8 个工具**（安全模式）；开启 `--enable-shell-exec` 为 **9 个**，开启 `--enable-delegate` 为 **10 个**，两者同开为 **11 个**。若数量不符，通常是隧道未连通、密钥不匹配或当前模式不同，可执行 `.\scripts\verify-public.ps1 -FullSmoke` 排查。
 
 #### 第 5 步 · 开始对话
 
@@ -249,9 +255,11 @@ https://<subdomain>.trycloudflare.com/mcp/<43-char-key>
 `--allowlist` 指定的 TOML 顶层支持：
 
 ```toml
-max_timeout_ms = 18000       # 仅 scoped_exec，原有 18 秒硬上限不变
-max_response_bytes = 98304  # 可省略；只读工具默认 96 KiB，可调低或调高
-allow_shell_exec = false    # 默认关闭；改为 true 或加 --enable-shell-exec 才暴露第 9 个工具 shell_exec
+max_timeout_ms = 18000        # 仅 scoped_exec，原有 18 秒硬上限不变
+max_response_bytes = 98304    # 可省略；只读工具默认 96 KiB，可调低或调高
+allow_shell_exec = false      # 默认关闭；改为 true 或加 --enable-shell-exec 开放 shell_exec
+enable_delegate = false       # 默认关闭；改为 true 或加 --enable-delegate 开放委派任务总线与 2 个委派工具
+allow_unrestricted_fs = false # 默认关闭；改为 true 或加 --unrestricted-fs 开启跨目录自由文件系统模式
 ```
 
 - `max_response_bytes` 实际用于 `workspace_snapshot`、`code_outline`、`code_search`、`batch_read` 的最终响应；目录条目、搜索命中数、8 MiB 单文件等独立护栏仍然有效。元数据本身无法放入极小预算时，批量读会返回明确错误，而不是残缺 JSON。
@@ -327,9 +335,44 @@ cargo test --workspace
 
 ---
 
-## v0.3 `delegate` 闭环委派（可选开启）
+## v0.3 闭环委派、零重启热切工作区与自由模式
 
-通过 `--enable-delegate`（或 `allowlist.toml` 中 `enable_delegate = true`）可额外开启本地任务总线与 2 个委派工具（`get_pending_task` 纯只读、`report_task_done` 回报完工），配合纯 Rust 无 TLS 的本地 Chrome CDP 客户端，实现 `gemlatch delegate` 单命令阻塞式委派、双信号 Watchdog 监控（自动回写最终 `/app/<id>` 会话 URL 至 `delegate-session.json`）与标准退出码返回；支持 `--ui-mode`（`GEMLATCH_UI_MODE`）与 `--web-model`（`GEMLATCH_WEB_MODEL`）fail-closed 硬性门禁、`selectors.toml`（含 `mode_button` / `model_picker` / `model_option`）覆写，以及 `probe-cdp` 与最终报告中的 `ui_mode` / `web_model` 字段输出。详见 [docs/delegate-guide.md](docs/delegate-guide.md)、[docs/cdp-findings.md](docs/cdp-findings.md) 与 [`examples/`](examples/) 省额委派规则及跨平台单回合派单脚本。
+### 1. 本机零重启热切工作区（默认安全模式即享）
+
+常驻运行网关与 ngrok / Cloudflare 隧道时，无需再为切换项目而重启进程或重连隧道——通过仅限 `127.0.0.1` 的本机控制面（经公网隧道访问一律返回 `403`）毫秒级切换沙箱根目录（存在活跃任务或飞行中工具调用时自动返回 `409 Conflict` 防冲突）：
+
+```powershell
+# 查看当前工作区与文件系统模式
+gemlatch workspace get
+
+# 零重启切换到新项目目录
+gemlatch workspace set "D:\path\to\another-project"
+
+# 委派时自动热切到指定项目目录后再派单
+gemlatch delegate --workspace "D:\path\to\another-project" --new-chat --mention gemlatch --task-file task.md
+```
+
+### 2. 可选自由文件系统模式（`--unrestricted-fs`）
+
+如果你希望在 Gemini 网页端**手动聊天**时直接跨多个目录/盘符看代码、对比和改代码，可在启动时显式开启自由模式（或在 `allowlist.toml` 中设置 `allow_unrestricted_fs = true`）：
+
+```powershell
+gemlatch --unrestricted-fs --root "D:\projects" --allowlist ".\allowlist.toml"
+```
+
+- **默认关闭（Safe-by-Default）**：不开启时仍严格锁定在 `--root` 沙箱内；
+- **硬保护控制文件**：即使开启自由模式，`SandboxPath` 仍始终禁止任何工具读取、搜索或修改 `allowlist.toml` 与 `secret.key`（含通过 `..` 或符号链接绕过）；
+- **跨目录快照与回滚**：`safe_patch` 对工作区外文件照常创建 `.mcp-trash/` 快照并支持 `rollback_last` 还原。
+
+### 3. `gemlatch delegate` 闭环委派与硬性门禁
+
+通过 `--enable-delegate`（或 `enable_delegate = true`）开启本地任务总线与 2 个委派工具（`get_pending_task` 纯只读、`report_task_done` 幂等完工回报），配合纯 Rust 无 TLS 的本地 Chrome CDP 客户端，即可让 Antigravity / Claude Code / Cursor 单命令将高消耗任务委派给 Gemini 网页端并收回 `<= 16 KiB` 紧凑 JSON 报告与 `0/1/2/3/4/5` 标准退出码：
+
+- **`--ui-mode` / `--web-model` Fail-Closed 硬性门禁**：支持 CLI 参数与 `GEMLATCH_UI_MODE` / `GEMLATCH_WEB_MODEL` 环境变量，发前复核未达标即取消远端任务并以退出码 `1` 拒发；支持 `selectors.toml`（含 `mode_button` / `model_picker` / `model_option`）覆写，并在 `probe-cdp` 与最终报告中输出 `ui_mode` / `web_model`。
+- **自动回写最终会话 URL**：Watchdog 检测到新对话跳转到真实 `/app/<id>` 时自动去重回写 `delegate-session.json`，确保 `--continue` 续聊更稳。
+- **开箱即用开源模板**：[`examples/delegation-rule.md`](examples/delegation-rule.md)（[English](examples/delegation-rule.en.md)）内置「省额 5 法则」规则模板，可直接复制到 Antigravity / Claude Code / Cursor 规则目录，搭配 [`examples/dispatch-delegate.ps1`](examples/dispatch-delegate.ps1)（Windows）或 [`examples/dispatch-delegate.sh`](examples/dispatch-delegate.sh)（Linux/macOS，支持 `-AutoSwitchWorkspace` / `--auto-switch-workspace`）单回合派单。
+
+完整用法与排障详见 [docs/delegate-guide.md](docs/delegate-guide.md) 与 [docs/cdp-findings.md](docs/cdp-findings.md)。
 
 ## 开源协议
 

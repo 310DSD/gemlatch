@@ -44,6 +44,8 @@ struct SnapshotManifest {
 #[derive(Debug, Serialize, Deserialize)]
 struct SnapshotEntry {
     original_relative_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    original_absolute_path: Option<String>,
     existed: bool,
 }
 
@@ -60,19 +62,39 @@ impl SnapshotManager {
         })
     }
 
+    pub fn with_sandbox(sandbox: SandboxPath) -> Self {
+        Self { sandbox }
+    }
+
     pub fn create_snapshot(&self, files: &[PathBuf]) -> Result<String, SnapshotError> {
         let trash_root = self.trash_root(true)?;
         let (snapshot_id, snapshot_dir) = self.create_snapshot_dir(&trash_root)?;
 
         let result = (|| {
             let mut manifest = SnapshotManifest { files: Vec::new() };
-            for requested_path in files {
+            for (index, requested_path) in files.iter().enumerate() {
                 let resolved = self.sandbox.resolve_for_write(requested_path)?;
-                let relative = resolved
-                    .strip_prefix(self.sandbox.root())
-                    .map_err(|_| SandboxError::OutsideRoot(resolved.clone()))?
-                    .to_path_buf();
-                validate_relative_path(&relative)?;
+                let (relative, original_absolute_path) = if let Ok(rel) =
+                    resolved.strip_prefix(self.sandbox.root())
+                {
+                    let rel = rel.to_path_buf();
+                    validate_relative_path(&rel)?;
+                    (rel, None)
+                } else if self.sandbox.is_unrestricted() {
+                    let abs = crate::sandbox::strip_verbatim_prefix(&resolved)
+                        .display()
+                        .to_string();
+                    let file_name = resolved
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case(TRASH_DIR))
+                        .unwrap_or_else(|| "file".to_owned());
+                    let safe_rel = PathBuf::from(format!("external/{index}_{file_name}"));
+                    validate_relative_path(&safe_rel)?;
+                    (safe_rel, Some(abs))
+                } else {
+                    return Err(SandboxError::OutsideRoot(resolved).into());
+                };
 
                 let exists = match fs::metadata(&resolved) {
                     Ok(metadata) if metadata.is_file() => true,
@@ -92,6 +114,7 @@ impl SnapshotManager {
 
                 manifest.files.push(SnapshotEntry {
                     original_relative_path: relative,
+                    original_absolute_path,
                     existed: exists,
                 });
             }
@@ -136,9 +159,18 @@ impl SnapshotManager {
 
         for entry in manifest.files {
             validate_relative_path(&entry.original_relative_path)?;
-            let lexical_target = self.sandbox.root().join(&entry.original_relative_path);
-            self.reject_symlink_leaf(&lexical_target)?;
-            let target = self.sandbox.resolve_for_write(&lexical_target)?;
+            let target = if let Some(abs) = &entry.original_absolute_path {
+                if !self.sandbox.is_unrestricted() {
+                    return Err(SandboxError::OutsideRoot(PathBuf::from(abs)).into());
+                }
+                let abs_path = PathBuf::from(abs);
+                self.reject_symlink_leaf(&abs_path)?;
+                self.sandbox.resolve_for_write(&abs_path)?
+            } else {
+                let lexical_target = self.sandbox.root().join(&entry.original_relative_path);
+                self.reject_symlink_leaf(&lexical_target)?;
+                self.sandbox.resolve_for_write(&lexical_target)?
+            };
 
             if entry.existed {
                 let backup_path = content_root.join(&entry.original_relative_path);

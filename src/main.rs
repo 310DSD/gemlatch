@@ -16,8 +16,9 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use gemlatch::delegate::{
     DelegateOptions, OutputFormat, run_delegate, run_probe_cdp, run_task_cancel, run_task_status,
-    run_task_submit,
+    run_task_submit, run_workspace_get, run_workspace_set,
 };
+use gemlatch::exec::AllowlistExecutor;
 use gemlatch::guard::ExecutionGuard;
 use gemlatch::sandbox::strip_verbatim_prefix;
 use gemlatch::task_bus::{CancelTaskRequest, FinalizeTaskRequest, SubmitTaskRequest, TaskBusError};
@@ -25,7 +26,7 @@ use gemlatch::tools::{AgentTools, McpServer, ToolOptions, tool_definitions_with_
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tempfile::NamedTempFile;
 use tokio_util::sync::CancellationToken;
@@ -42,7 +43,7 @@ const KEY_LENGTH: usize = 43;
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
-    #[arg(long, required = true, value_parser = parse_root)]
+    #[arg(long, value_parser = parse_root)]
     root: Option<PathBuf>,
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
@@ -61,6 +62,10 @@ struct Cli {
     /// Opt into delegation task bus tools (get_pending_task, report_task_done).
     #[arg(long)]
     enable_delegate: bool,
+    /// Opt into unrestricted filesystem mode (cross-directory/absolute access;
+    /// allowlist.toml and secret.key remain protected). Off by default.
+    #[arg(long)]
+    unrestricted_fs: bool,
     #[arg(long)]
     rotate_key: bool,
 }
@@ -73,6 +78,26 @@ enum Commands {
     Task {
         #[command(subcommand)]
         action: TaskAction,
+    },
+    /// Inspect or hot-switch the active workspace root on a running local gateway.
+    Workspace {
+        #[command(subcommand)]
+        action: WorkspaceAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum WorkspaceAction {
+    /// Show the current gateway workspace root and filesystem mode.
+    Get {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+    },
+    /// Hot-switch the gateway workspace root when no task or write is active.
+    Set {
+        path: PathBuf,
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
     },
 }
 
@@ -141,6 +166,9 @@ struct DelegateArgs {
     /// Optional TOML file overriding built-in Gemini Web DOM selectors.
     #[arg(long)]
     selectors: Option<PathBuf>,
+    /// Optional target workspace directory; auto-switches gateway before delegating if different.
+    #[arg(long)]
+    workspace: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -364,11 +392,163 @@ fn resolve_git_head(root: &Path) -> Option<String> {
     if head.is_empty() { None } else { Some(head) }
 }
 
-fn app(server: McpServer, key: SecretKey, port: u16, shutdown: CancellationToken) -> Router {
+#[derive(serde::Deserialize)]
+struct SwitchWorkspaceRequest {
+    root: String,
+}
+
+struct WorkspaceManager {
+    current: Arc<std::sync::RwLock<Arc<AgentTools>>>,
+    switch_lock: tokio::sync::Mutex<()>,
+    allowlist_path: PathBuf,
+    key_file_path: PathBuf,
+    allow_shell_exec: bool,
+    enable_delegate: bool,
+    unrestricted_fs: bool,
+    protected_paths: Vec<PathBuf>,
+}
+
+impl WorkspaceManager {
+    fn current_tools(&self) -> Arc<AgentTools> {
+        self.current
+            .read()
+            .expect("workspace RwLock poisoned")
+            .clone()
+    }
+
+    async fn switch_root(&self, new_root: &Path) -> Result<Value, (StatusCode, Json<Value>)> {
+        let _switch_guard = self.switch_lock.lock().await;
+        let current = self.current_tools();
+        if let Some(bus) = current.task_bus() {
+            if let Some(active_id) = bus.active_task_id() {
+                return Err((
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "error": "workspace_busy",
+                        "message": format!("cannot switch workspace while task {active_id} is active"),
+                        "active_task_id": active_id,
+                    })),
+                ));
+            }
+            if bus.in_flight_calls() > 0 {
+                return Err((
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "error": "workspace_busy",
+                        "message": "cannot switch workspace while MCP tool calls are in flight",
+                        "active_task_id": Value::Null,
+                    })),
+                ));
+            }
+        }
+        let Ok(_mutation_guard) = current.mutation_lock().try_lock() else {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "workspace_busy",
+                    "message": "cannot switch workspace while a tool operation is running",
+                    "active_task_id": current.task_bus().and_then(|b| b.active_task_id()),
+                })),
+            ));
+        };
+
+        if new_root.as_os_str().is_empty() || !new_root.is_dir() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "invalid_root",
+                    "message": "root must be a non-empty existing directory",
+                })),
+            ));
+        }
+        if !self.unrestricted_fs {
+            if let Err(error) =
+                AllowlistExecutor::ensure_outside_root(new_root, &self.allowlist_path)
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": "allowlist_inside_root",
+                        "message": error.to_string(),
+                    })),
+                ));
+            }
+            if self.key_file_path.exists()
+                && let Err(error) =
+                    AllowlistExecutor::ensure_outside_root(new_root, &self.key_file_path)
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": "key_file_inside_root",
+                        "message": format!("secret.key cannot reside inside --root in sandbox mode: {error}"),
+                    })),
+                ));
+            }
+        }
+
+        let previous_root = strip_verbatim_prefix(current.root()).display().to_string();
+        let next_tools = AgentTools::new_with_options(
+            new_root,
+            &self.allowlist_path,
+            self.unrestricted_fs,
+            self.protected_paths.clone(),
+        )
+        .map_err(|error| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "workspace_init_failed",
+                    "message": error.to_string(),
+                })),
+            )
+        })?
+        .with_shell_exec(self.allow_shell_exec)
+        .with_delegate(self.enable_delegate)
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": "delegate_init_failed",
+                    "message": error.to_string(),
+                })),
+            )
+        })?;
+        let new_display = strip_verbatim_prefix(next_tools.root())
+            .display()
+            .to_string();
+        *self.current.write().expect("workspace RwLock poisoned") = Arc::new(next_tools);
+        let fs_mode = if self.unrestricted_fs {
+            "unrestricted"
+        } else {
+            "sandbox"
+        };
+        Ok(json!({
+            "status": "ok",
+            "previous_root": previous_root,
+            "root": new_display,
+            "fs_mode": fs_mode,
+            "unrestricted_fs": self.unrestricted_fs,
+        }))
+    }
+}
+
+#[derive(Clone)]
+struct LocalAppState {
+    server: McpServer,
+    manager: Arc<WorkspaceManager>,
+}
+
+fn app(
+    server: McpServer,
+    manager: Arc<WorkspaceManager>,
+    key: SecretKey,
+    port: u16,
+    shutdown: CancellationToken,
+) -> Router {
     let allow_shell_exec = server.allow_shell_exec();
     let enable_delegate = server.enable_delegate();
     let tool_count = tool_definitions_with_options(server.tool_options()).len();
-    let root_display = strip_verbatim_prefix(server.root()).display().to_string();
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_json_response(true)
@@ -381,7 +561,10 @@ fn app(server: McpServer, key: SecretKey, port: u16, shutdown: CancellationToken
         ])
         .enforce_origin_validation();
     let guard = server.execution_guard();
-    let local_server = server.clone();
+    let local_state = LocalAppState {
+        server: server.clone(),
+        manager,
+    };
     let service = StreamableHttpService::new(
         move || Ok(server.clone()),
         Arc::new(LocalSessionManager::default()),
@@ -393,25 +576,57 @@ fn app(server: McpServer, key: SecretKey, port: u16, shutdown: CancellationToken
             Arc::new(key),
             authenticate_mcp,
         ));
-    let health_bus = local_server.task_bus();
     let local = Router::new()
         .route(
             "/health",
-            get(move || {
-                let bus = health_bus.clone();
-                let root_display = root_display.clone();
-                async move {
-                    Json(json!({
-                        "status": "ok",
-                        "tools": tool_count,
-                        "shell_exec": allow_shell_exec,
-                        "delegate": enable_delegate,
-                        "root": root_display,
-                        "active_task_id": bus.as_ref().and_then(|b| b.active_task_id()),
-                        "in_flight_calls": bus.as_ref().map_or(0, |b| b.in_flight_calls()),
-                    }))
-                }
+            get(move |State(state): State<LocalAppState>| async move {
+                let tools = state.manager.current_tools();
+                let bus = tools.task_bus();
+                let root_display = strip_verbatim_prefix(tools.root()).display().to_string();
+                let unrestricted_fs = tools.is_unrestricted();
+                let fs_mode = if unrestricted_fs {
+                    "unrestricted"
+                } else {
+                    "sandbox"
+                };
+                Json(json!({
+                    "status": "ok",
+                    "tools": tool_count,
+                    "shell_exec": allow_shell_exec,
+                    "delegate": enable_delegate,
+                    "root": root_display,
+                    "fs_mode": fs_mode,
+                    "unrestricted_fs": unrestricted_fs,
+                    "active_task_id": bus.as_ref().and_then(|b| b.active_task_id()),
+                    "in_flight_calls": bus.as_ref().map_or(0, |b| b.in_flight_calls()),
+                }))
             }),
+        )
+        .route(
+            "/local/workspace",
+            get(|State(state): State<LocalAppState>| async move {
+                let tools = state.manager.current_tools();
+                let root_display = strip_verbatim_prefix(tools.root()).display().to_string();
+                let unrestricted_fs = tools.is_unrestricted();
+                let fs_mode = if unrestricted_fs {
+                    "unrestricted"
+                } else {
+                    "sandbox"
+                };
+                Json(json!({
+                    "root": root_display,
+                    "fs_mode": fs_mode,
+                    "unrestricted_fs": unrestricted_fs,
+                }))
+            })
+            .post(
+                |State(state): State<LocalAppState>, Json(req): Json<SwitchWorkspaceRequest>| async move {
+                    match state.manager.switch_root(Path::new(&req.root)).await {
+                        Ok(payload) => Ok(Json(payload)),
+                        Err(err) => Err(err),
+                    }
+                },
+            ),
         )
         .route(
             "/abort",
@@ -422,12 +637,13 @@ fn app(server: McpServer, key: SecretKey, port: u16, shutdown: CancellationToken
         )
         .route(
             "/local/tasks",
-            post(|State(srv): State<McpServer>, Json(mut req): Json<SubmitTaskRequest>| async move {
+            post(|State(state): State<LocalAppState>, Json(mut req): Json<SubmitTaskRequest>| async move {
+                let srv = &state.server;
                 let Some(bus) = srv.task_bus() else {
                     return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "delegate mode is disabled; restart with --enable-delegate" }))));
                 };
                 if req.base_head.is_none() {
-                    req.base_head = resolve_git_head(srv.root());
+                    req.base_head = resolve_git_head(&srv.root());
                 }
                 match bus.submit_task(req) {
                     Ok(record) => Ok(Json(json!({
@@ -439,7 +655,8 @@ fn app(server: McpServer, key: SecretKey, port: u16, shutdown: CancellationToken
                     Err(error) => Err((task_bus_status(&error), Json(json!({ "error": error.to_string() })))),
                 }
             })
-            .get(|State(srv): State<McpServer>| async move {
+            .get(|State(state): State<LocalAppState>| async move {
+                let srv = &state.server;
                 let Some(bus) = srv.task_bus() else {
                     return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "delegate mode is disabled; restart with --enable-delegate" }))));
                 };
@@ -453,7 +670,8 @@ fn app(server: McpServer, key: SecretKey, port: u16, shutdown: CancellationToken
         )
         .route(
             "/local/tasks/{id}",
-            get(|State(srv): State<McpServer>, AxumPath(id): AxumPath<String>| async move {
+            get(|State(state): State<LocalAppState>, AxumPath(id): AxumPath<String>| async move {
+                let srv = &state.server;
                 let Some(bus) = srv.task_bus() else {
                     return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "delegate mode is disabled; restart with --enable-delegate" }))));
                 };
@@ -470,7 +688,8 @@ fn app(server: McpServer, key: SecretKey, port: u16, shutdown: CancellationToken
         )
         .route(
             "/local/tasks/{id}/wait",
-            get(|State(srv): State<McpServer>, AxumPath(id): AxumPath<String>, Query(query): Query<WaitQuery>| async move {
+            get(|State(state): State<LocalAppState>, AxumPath(id): AxumPath<String>, Query(query): Query<WaitQuery>| async move {
+                let srv = &state.server;
                 let Some(bus) = srv.task_bus() else {
                     return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "delegate mode is disabled; restart with --enable-delegate" }))));
                 };
@@ -489,7 +708,8 @@ fn app(server: McpServer, key: SecretKey, port: u16, shutdown: CancellationToken
         )
         .route(
             "/local/tasks/{id}/cancel",
-            post(|State(srv): State<McpServer>, AxumPath(id): AxumPath<String>, body: Option<Json<CancelTaskRequest>>| async move {
+            post(|State(state): State<LocalAppState>, AxumPath(id): AxumPath<String>, body: Option<Json<CancelTaskRequest>>| async move {
+                let srv = &state.server;
                 let Some(bus) = srv.task_bus() else {
                     return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "delegate mode is disabled; restart with --enable-delegate" }))));
                 };
@@ -507,7 +727,8 @@ fn app(server: McpServer, key: SecretKey, port: u16, shutdown: CancellationToken
         )
         .route(
             "/local/tasks/{id}/finalize",
-            post(|State(srv): State<McpServer>, AxumPath(id): AxumPath<String>, Json(req): Json<FinalizeTaskRequest>| async move {
+            post(|State(state): State<LocalAppState>, AxumPath(id): AxumPath<String>, Json(req): Json<FinalizeTaskRequest>| async move {
+                let srv = &state.server;
                 let Some(bus) = srv.task_bus() else {
                     return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "delegate mode is disabled; restart with --enable-delegate" }))));
                 };
@@ -522,7 +743,7 @@ fn app(server: McpServer, key: SecretKey, port: u16, shutdown: CancellationToken
                 }
             }),
         )
-        .with_state(local_server)
+        .with_state(local_state)
         .route_layer(middleware::from_fn(local_only));
     Router::new()
         .merge(mcp)
@@ -531,12 +752,20 @@ fn app(server: McpServer, key: SecretKey, port: u16, shutdown: CancellationToken
 }
 
 async fn run(cli: Cli) -> AppResult<()> {
-    let root = cli
-        .root
-        .ok_or_else(|| io::Error::other("--root must be a non-empty existing directory"))?;
-    if root.as_os_str().is_empty() || !root.is_dir() {
-        return Err(io::Error::other("--root must be a non-empty existing directory").into());
-    }
+    let root = match cli.root {
+        Some(path) => {
+            if path.as_os_str().is_empty() || !path.is_dir() {
+                return Err(
+                    io::Error::other("--root must be a non-empty existing directory").into(),
+                );
+            }
+            path
+        }
+        None if cli.unrestricted_fs => std::env::current_dir()?,
+        None => {
+            return Err(io::Error::other("--root must be a non-empty existing directory").into());
+        }
+    };
     if !matches!(cli.host.as_str(), "127.0.0.1" | "localhost") {
         return Err(io::Error::other("--host must be exactly 127.0.0.1 or localhost").into());
     }
@@ -552,8 +781,15 @@ async fn run(cli: Cli) -> AppResult<()> {
         Some(path) => path,
         None => exe_dir.join("secret.key"),
     };
-    // Safe-by-default: shell_exec and delegate are on only when allowlist or CLI opts in.
-    let tools = AgentTools::new(&root, allowlist)?;
+    let protected_paths = vec![allowlist.clone(), key_file.clone()];
+    // Safe-by-default: shell_exec, delegate, and unrestricted_fs are on only when allowlist or CLI opts in.
+    let tools = AgentTools::new_with_options(
+        &root,
+        &allowlist,
+        cli.unrestricted_fs,
+        protected_paths.clone(),
+    )?;
+    let unrestricted_fs = tools.is_unrestricted();
     let allow_shell_exec = tools.allow_shell_exec() || cli.enable_shell_exec;
     let enable_delegate = tools.enable_delegate() || cli.enable_delegate;
     let tools = tools
@@ -568,14 +804,26 @@ async fn run(cli: Cli) -> AppResult<()> {
     let key = load_key(&key_file, cli.rotate_key)?;
     let shutdown = CancellationToken::new();
     let guard = ExecutionGuard::new();
-    let router = app(
-        McpServer::new(tools, guard.clone()),
-        key,
-        address.port(),
-        shutdown.clone(),
-    );
+    let shared_tools = Arc::new(std::sync::RwLock::new(Arc::new(tools)));
+    let manager = Arc::new(WorkspaceManager {
+        current: shared_tools.clone(),
+        switch_lock: tokio::sync::Mutex::new(()),
+        allowlist_path: allowlist,
+        key_file_path: key_file,
+        allow_shell_exec,
+        enable_delegate,
+        unrestricted_fs,
+        protected_paths,
+    });
+    let server = McpServer::from_shared(shared_tools, guard.clone(), tool_options);
+    let router = app(server, manager, key, address.port(), shutdown.clone());
+    if unrestricted_fs {
+        eprintln!(
+            "WARNING: gemlatch --unrestricted-fs is ENABLED (absolute/cross-directory filesystem access; allowlist.toml and secret.key remain protected)"
+        );
+    }
     eprintln!(
-        "gemlatch listening on {address}; tools={}; shell_exec={}; delegate={}; stateless Streamable HTTP; private path redacted",
+        "gemlatch listening on {address}; tools={}; shell_exec={}; delegate={}; fs_mode={}; stateless Streamable HTTP; private path redacted",
         tool_definitions_with_options(tool_options).len(),
         if allow_shell_exec {
             "enabled"
@@ -586,6 +834,11 @@ async fn run(cli: Cli) -> AppResult<()> {
             "enabled"
         } else {
             "disabled"
+        },
+        if unrestricted_fs {
+            "unrestricted"
+        } else {
+            "sandbox"
         },
     );
     axum::serve(
@@ -657,8 +910,16 @@ async fn main() {
                     CliFormat::Markdown => OutputFormat::Markdown,
                 },
                 selectors_path: args.selectors,
+                workspace: args.workspace,
             })
             .await;
+            std::process::exit(code);
+        }
+        Some(Commands::Workspace { action }) => {
+            let code = match action {
+                WorkspaceAction::Get { port } => run_workspace_get(port).await,
+                WorkspaceAction::Set { path, port } => run_workspace_set(port, &path).await,
+            };
             std::process::exit(code);
         }
         Some(Commands::Task { action }) => {

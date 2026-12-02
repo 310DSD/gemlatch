@@ -48,6 +48,7 @@ pub struct DelegateOptions {
     pub nudge_once: bool,
     pub format: OutputFormat,
     pub selectors_path: Option<PathBuf>,
+    pub workspace: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -254,6 +255,56 @@ pub async fn run_task_submit(
         }
     }
 }
+
+pub async fn run_workspace_get(port: u16) -> i32 {
+    match get_json::<Value>(port, "/local/workspace", Duration::from_secs(5)).await {
+        Ok(val) => {
+            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            0
+        }
+        Err(err) => {
+            eprintln!("gemlatch workspace get: {err}");
+            1
+        }
+    }
+}
+
+pub async fn run_workspace_set(port: u16, path: &Path) -> i32 {
+    if path.as_os_str().is_empty() || !path.is_dir() {
+        eprintln!(
+            "gemlatch workspace set: path must be a non-empty existing directory: {}",
+            path.display()
+        );
+        return 1;
+    }
+    let canonical = match fs::canonicalize(path) {
+        Ok(p) => strip_verbatim_prefix(p),
+        Err(err) => {
+            eprintln!(
+                "gemlatch workspace set: cannot resolve {}: {err}",
+                path.display()
+            );
+            return 1;
+        }
+    };
+    match post_json::<Value>(
+        port,
+        "/local/workspace",
+        &json!({ "root": canonical.display().to_string() }),
+        Duration::from_secs(5),
+    )
+    .await
+    {
+        Ok(val) => {
+            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            0
+        }
+        Err(err) => {
+            eprintln!("gemlatch workspace set: {err}");
+            1
+        }
+    }
+}
 pub async fn run_delegate(opts: DelegateOptions) -> i32 {
     let started = Instant::now();
     let selectors = match DomSelectors::load_optional(opts.selectors_path.as_deref()) {
@@ -289,7 +340,64 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
         );
         return 1;
     }
-    let workspace_root = health.root.map(PathBuf::from);
+    let mut workspace_root = health.root.map(PathBuf::from);
+    if let Some(target_ws) = &opts.workspace {
+        let canonical_target = match fs::canonicalize(target_ws) {
+            Ok(p) if p.is_dir() => strip_verbatim_prefix(p),
+            Ok(p) => {
+                eprintln!(
+                    "gemlatch delegate: --workspace is not a directory: {}",
+                    p.display()
+                );
+                return 1;
+            }
+            Err(err) => {
+                eprintln!(
+                    "gemlatch delegate: invalid --workspace {}: {err}",
+                    target_ws.display()
+                );
+                return 1;
+            }
+        };
+        let current_norm = workspace_root
+            .as_deref()
+            .and_then(|p| fs::canonicalize(p).ok())
+            .map(strip_verbatim_prefix);
+        let same = current_norm.as_ref().is_some_and(|cur| {
+            if cfg!(windows) {
+                cur.to_string_lossy()
+                    .eq_ignore_ascii_case(&canonical_target.to_string_lossy())
+            } else {
+                cur == &canonical_target
+            }
+        });
+        if !same {
+            match post_json::<Value>(
+                opts.port,
+                "/local/workspace",
+                &json!({ "root": canonical_target.display().to_string() }),
+                Duration::from_secs(5),
+            )
+            .await
+            {
+                Ok(resp) => {
+                    let new_root = resp
+                        .get("root")
+                        .and_then(Value::as_str)
+                        .map(PathBuf::from)
+                        .unwrap_or(canonical_target);
+                    workspace_root = Some(new_root);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "gemlatch delegate: failed to switch workspace to {}: {err}",
+                        canonical_target.display()
+                    );
+                    return 1;
+                }
+            }
+        }
+    }
 
     let targets = match list_targets(opts.cdp_port, Duration::from_secs(3)).await {
         Ok(t) => t,
@@ -611,11 +719,10 @@ async fn refresh_final_chat_url(
     .await
         && let Some(fresh_url) = val.as_str()
         && !fresh_url.is_empty()
+        && is_specific_gemini_chat_url(fresh_url)
     {
-        if is_specific_gemini_chat_url(fresh_url) {
-            *current_url = fresh_url.to_owned();
-            maybe_update_session_chat_url(workspace_root, session, last_saved_url, fresh_url);
-        }
+        *current_url = fresh_url.to_owned();
+        maybe_update_session_chat_url(workspace_root, session, last_saved_url, fresh_url);
     }
 }
 

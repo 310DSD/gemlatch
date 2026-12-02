@@ -27,7 +27,7 @@
 ```
 
 - 返工时将 `-Mode` / `--mode` 改为 `continue` 复用当前会话（自动跳过 `@` 唤醒）。
-- 严格处理前置校验错误：若返回 `outside_gateway_root`（目标目录不在网关 `--root` 内）或 `gateway_unreachable`，立即向用户报告或切换工作区，禁止绕过安全边界。
+- 跨项目派单：若返回 `outside_gateway_root`，可传 `-AutoSwitchWorkspace` / `--auto-switch-workspace`（透传 `--workspace` 在无活跃任务时热切网关工作区），或以显式 `--unrestricted-fs` 启动网关；禁止私自绕过安全边界。
 
 ## 4. 分层轻量验收与 2 轮熔断
 

@@ -120,6 +120,16 @@ impl WorkspaceLedger {
         Ok(ledger)
     }
 
+    pub fn with_unrestricted(mut self, enabled: bool) -> Self {
+        self.sandbox = self.sandbox.with_unrestricted(enabled);
+        self
+    }
+
+    pub fn with_protected_paths(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.sandbox = self.sandbox.with_protected_paths(paths);
+        self
+    }
+
     pub fn data(&self) -> &LedgerData {
         &self.data
     }
@@ -142,16 +152,27 @@ impl WorkspaceLedger {
         let mut next = self.data.clone();
         for (path, diff) in edits {
             let relative = Path::new(path);
-            if relative.as_os_str().is_empty()
-                || relative.is_absolute()
-                || relative.components().any(|part| {
-                    !matches!(part, std::path::Component::Normal(_))
-                        || part
-                            .as_os_str()
-                            .to_string_lossy()
-                            .eq_ignore_ascii_case(".mcp-trash")
-                })
-            {
+            let invalid = if self.sandbox.is_unrestricted() {
+                relative.as_os_str().is_empty()
+                    || relative.components().any(|part| {
+                        matches!(part, std::path::Component::ParentDir)
+                            || part
+                                .as_os_str()
+                                .to_string_lossy()
+                                .eq_ignore_ascii_case(".mcp-trash")
+                    })
+            } else {
+                relative.as_os_str().is_empty()
+                    || relative.is_absolute()
+                    || relative.components().any(|part| {
+                        !matches!(part, std::path::Component::Normal(_))
+                            || part
+                                .as_os_str()
+                                .to_string_lossy()
+                                .eq_ignore_ascii_case(".mcp-trash")
+                    })
+            };
+            if invalid {
                 return Err(LedgerError::InvalidPath(path.clone()));
             }
             next.recent_edits.push(EditRecord {

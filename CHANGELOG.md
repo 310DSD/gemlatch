@@ -10,7 +10,9 @@
 - **`gemlatch delegate` 与 `gemlatch task` 子命令（`src/delegate.rs`）**：单命令阻塞式委派、独立新标签页（`--new-chat`）与会话精准续接（`--continue`）、防空转双信号 Watchdog、所有退出路径终态闭环回写（零幽灵任务）、合法 `<= 16 KiB` JSON/Markdown 报告与 `0/1/2/3/4/5` 标准退出码。
 - **`--ui-mode` / `--web-model` 硬性门禁与模型/模式观测**：支持 CLI 参数与 `GEMLATCH_UI_MODE` / `GEMLATCH_WEB_MODEL` 环境变量；按 `ensure_ui_mode` → `ensure_web_model` → 发前 `probe_page` 复核执行 fail-closed 校验（未达标即取消任务并退出码 `1`）；`selectors.toml` 新增 `mode_button`、`model_picker`、`model_option` 覆写字段；`probe-cdp` 与委派报告同步输出 `ui_mode` / `web_model`。
 - **`--version` / `-V` 与最终会话 URL 自动回写**：`gemlatch --version` / `-V` 输出当前版本号；Watchdog 检测到新对话由 `/app` 跳转到 `/app/<id>`（或 `/u/<n>/app/<id>`）时自动去重回写 `delegate-session.json` 并同步到最终报告（绝不退化覆盖）。
-- **开箱即用 `examples/` 模板与 Release 发行包补全**：`examples/` 新增省额 5 法则中英文 Delegation Rule 模板与 Windows/macOS/Linux 单回合派单脚本；三平台 Release 压缩包统一打包完整 `docs/` 与全部 `examples/` 文件。
+- **本机回环零重启热切工作区（`GET/POST /local/workspace`、`gemlatch workspace`、`delegate --workspace`）**：新增受 `local_only` 中间件保护（经公网隧道一律 `403`）的工作区热切控制面，支持在无活跃任务与飞行中工具调用时（忙碌返回 `409 Conflict`）毫秒级切换工作区而无需重启网关或重连隧道；支持 `gemlatch workspace get/set` 与 `gemlatch delegate --workspace <dir>` 自动切换。
+- **可选自由文件系统模式（`--unrestricted-fs` / `allow_unrestricted_fs = true`）**：默认保持严格 `--root` 安全沙箱不变；显式开启后 8 个原生工具与 `shell_exec` 支持任意绝对路径与跨目录访问（含跨目录 `safe_patch` 原子快照与 `rollback_last` 回滚、跨目录 `git_diff`），同时通过 `SandboxPath` 受保护路径黑名单始终禁止模型读取、搜索或修改 `allowlist.toml` 与 `secret.key`；`/health` 新增 `fs_mode` 与 `unrestricted_fs` 字段。
+- **开箱即用 `examples/` 模板与 Release 发行包补全**：`examples/` 新增省额 5 法则中英文 Delegation Rule 模板与支持 `-AutoSwitchWorkspace` / `--auto-switch-workspace` 及自由模式感知的 Windows/macOS/Linux 单回合派单脚本；三平台 Release 压缩包统一打包完整 `docs/` 与全部 `examples/` 文件。
 
 ## 0.2.0 (2026-12-01)
 

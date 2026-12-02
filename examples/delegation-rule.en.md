@@ -27,7 +27,7 @@ Combine writing the UTF-8 task file and running the dispatch script into **one c
 ```
 
 - Pass `-Mode continue` / `--mode continue` on rework rounds to reuse the active chat tab without `@`-mentioning again.
-- Respect preflight failures: if `outside_gateway_root` or `gateway_unreachable` is returned, report to the user or restart the gateway on the target workspace instead of bypassing checks.
+- Cross-project dispatch: if `outside_gateway_root` is returned, pass `-AutoSwitchWorkspace` / `--auto-switch-workspace` (which forwards `--workspace` to hot-switch the idle gateway) or start the gateway with explicit `--unrestricted-fs`; never bypass checks silently.
 
 ## 4. Layered Verification & 2-Round Circuit Breaker
 

@@ -765,3 +765,45 @@ async fn cli_version_and_watchdog_session_url_update_work() {
         "https://gemini.google.com/app/9f3eb000901ad530"
     );
 }
+
+#[tokio::test]
+async fn delegate_with_workspace_flag_auto_switches_gateway_before_submit() {
+    let gw = GatewayGuard::spawn(true).await;
+    let target_ws = gw._dir.path().join("other_project");
+    fs::create_dir_all(&target_ws).unwrap();
+
+    let (cdp_port, _) = spawn_mock_chrome(gw.port, gw.key.clone(), MockMode::NormalMcp).await;
+    let out = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "Run in switched workspace".into(),
+        "--workspace".into(),
+        target_ws.display().to_string(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        cdp_port.to_string(),
+        "--mention".into(),
+        "gemlatch".into(),
+        "--new-chat".into(),
+        "--timeout-sec".into(),
+        "15".into(),
+        "--format".into(),
+        "json".into(),
+    ])
+    .await;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let health: Value = get_json(gw.port, "/health", Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(
+        health["root"].as_str().unwrap().ends_with("other_project"),
+        "{health}"
+    );
+    assert!(target_ws.join(".mcp-trash/delegate-session.json").is_file());
+}

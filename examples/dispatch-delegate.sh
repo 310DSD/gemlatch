@@ -15,6 +15,7 @@ PORT=3006
 CDP_PORT=9222
 FORCE=0
 ALLOW_CROSS_ROOT=0
+AUTO_SWITCH_WORKSPACE=0
 CHECK_ONLY=0
 
 while [[ $# -gt 0 ]]; do
@@ -32,6 +33,7 @@ while [[ $# -gt 0 ]]; do
     --cdp-port) CDP_PORT="$2"; shift 2 ;;
     --force) FORCE=1; shift ;;
     --allow-cross-root) ALLOW_CROSS_ROOT=1; shift ;;
+    --auto-switch-workspace) AUTO_SWITCH_WORKSPACE=1; shift ;;
     --check-only) CHECK_ONLY=1; shift ;;
     *)
       echo "{\"ok\":false,\"error\":\"unknown_argument\",\"message\":\"Unknown argument: $1\"}"
@@ -85,10 +87,12 @@ if ! HEALTH_RAW="$(curl --noproxy '*' -fsS --max-time 3 "$HEALTH_URL" 2>/dev/nul
 fi
 
 PREFLIGHT_JSON="$(
-  python3 - "$HEALTH_RAW" "$TARGET_DIR" "$ALLOW_CROSS_ROOT" <<'PY'
+  python3 - "$HEALTH_RAW" "$TARGET_DIR" "$ALLOW_CROSS_ROOT" "$AUTO_SWITCH_WORKSPACE" <<'PY'
 import json, os, sys
 
-health_raw, target_dir, allow_cross = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+health_raw, target_dir = sys.argv[1], sys.argv[2]
+allow_cross = sys.argv[3] == "1"
+auto_switch = sys.argv[4] == "1"
 try:
     h = json.loads(health_raw)
 except Exception as e:
@@ -102,27 +106,44 @@ if not h.get("delegate"):
     print(json.dumps({"ok": False, "error": "delegate_disabled", "message": "Gateway has delegate disabled; restart with --enable-delegate."}))
     sys.exit(1)
 
+unrestricted_fs = bool(h.get("unrestricted_fs", False))
+fs_mode = h.get("fs_mode") or ("unrestricted" if unrestricted_fs else "sandbox")
 root = h.get("root") or ""
 target_real = os.path.realpath(target_dir)
+will_switch = False
 if root:
     root_real = os.path.realpath(root)
     inside = target_real == root_real or target_real.startswith(root_real + os.sep)
-    if not inside and not allow_cross:
-        print(json.dumps({
-            "ok": False,
-            "error": "outside_gateway_root",
-            "message": f"TargetDir '{target_real}' is outside gateway root '{root_real}'. Pass --allow-cross-root to override.",
-            "target_dir": target_real,
-            "gateway_root": root_real,
-        }))
-        sys.exit(1)
+    if not inside and not unrestricted_fs:
+        if auto_switch:
+            will_switch = True
+        elif not allow_cross:
+            print(json.dumps({
+                "ok": False,
+                "error": "outside_gateway_root",
+                "message": f"TargetDir '{target_real}' is outside gateway root '{root_real}'. Pass --auto-switch-workspace or --allow-cross-root to override.",
+                "target_dir": target_real,
+                "gateway_root": root_real,
+                "fs_mode": fs_mode,
+            }))
+            sys.exit(1)
 
-print(json.dumps({"ok": True, "gateway_root": root, "target_dir": target_real}))
+print(json.dumps({
+    "ok": True,
+    "gateway_root": root,
+    "target_dir": target_real,
+    "fs_mode": fs_mode,
+    "unrestricted_fs": unrestricted_fs,
+    "will_switch": will_switch,
+}))
 PY
 )" || {
   echo "$PREFLIGHT_JSON"
   exit 1
 }
+
+WILL_SWITCH="$(python3 -c 'import json,sys; print("1" if json.loads(sys.argv[1]).get("will_switch") else "0")' "$PREFLIGHT_JSON")"
+TARGET_REAL="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("target_dir",""))' "$PREFLIGHT_JSON")"
 
 if [[ "$CHECK_ONLY" -eq 1 ]]; then
   echo "$PREFLIGHT_JSON"
@@ -156,6 +177,9 @@ if [[ -n "$WEB_MODEL" ]]; then
 fi
 if [[ "$FORCE" -eq 1 ]]; then
   CMD+=(--force)
+fi
+if [[ "$WILL_SWITCH" -eq 1 && -n "$TARGET_REAL" ]]; then
+  CMD+=(--workspace "$TARGET_REAL")
 fi
 
 run_once() {

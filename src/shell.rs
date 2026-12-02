@@ -40,8 +40,20 @@ pub async fn execute(
     timeout_ms: Option<u64>,
     cancel: CancellationToken,
 ) -> io::Result<ProcessResult> {
+    let sandbox = SandboxPath::new(root).map_err(sandbox_error)?;
+    execute_with_sandbox(&sandbox, command, subpath, shell, timeout_ms, cancel).await
+}
+
+pub async fn execute_with_sandbox(
+    sandbox: &SandboxPath,
+    command: &str,
+    subpath: Option<&str>,
+    shell: Shell,
+    timeout_ms: Option<u64>,
+    cancel: CancellationToken,
+) -> io::Result<ProcessResult> {
     let timeout_ms = validate_arguments(command, timeout_ms)?;
-    let cwd = resolve_cwd(root, subpath)?;
+    let cwd = resolve_cwd_with_sandbox(sandbox, subpath)?;
     let mut invocation = build_command(command, shell)?;
     invocation.current_dir(strip_verbatim_prefix(cwd));
     process::run(invocation, timeout_ms, MAX_OUTPUT_BYTES, cancel).await
@@ -61,10 +73,21 @@ fn validate_arguments(command: &str, timeout_ms: Option<u64>) -> io::Result<u64>
     Ok(timeout_ms.min(MAX_TIMEOUT_MS))
 }
 
+#[cfg(test)]
 fn resolve_cwd(root: &Path, subpath: Option<&str>) -> io::Result<PathBuf> {
-    let relative = subpath.unwrap_or(".");
-    validate_relative_subpath(relative)?;
     let sandbox = SandboxPath::new(root).map_err(sandbox_error)?;
+    resolve_cwd_with_sandbox(&sandbox, subpath)
+}
+
+fn resolve_cwd_with_sandbox(sandbox: &SandboxPath, subpath: Option<&str>) -> io::Result<PathBuf> {
+    let relative = subpath.unwrap_or(".");
+    if sandbox.is_unrestricted() {
+        if relative.is_empty() || relative.contains('\0') {
+            return Err(invalid("subpath must not be empty or contain NUL"));
+        }
+    } else {
+        validate_relative_subpath(relative)?;
+    }
     let cwd = sandbox.resolve_existing(relative).map_err(sandbox_error)?;
     if !cwd.is_dir() {
         return Err(invalid("subpath must name an existing directory"));

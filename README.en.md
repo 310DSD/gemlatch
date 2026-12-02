@@ -8,17 +8,21 @@
 
 [简体中文](README.md) | English
 
-A single-binary Rust MCP gateway that latches Gemini Web natively onto your local workspace — 9 agent-grade compound tools, AST outline, atomic patch + cargo check, and instant rollback.
+A single-binary Rust MCP gateway that latches Gemini Web natively onto your local workspace — 8 safe-by-default tools (up to 11 opt-in), AST outline, atomic patch + `cargo check`, instant rollback, **zero-restart workspace hot-switching & opt-in unrestricted filesystem mode**, and **v0.3 single-command closed-loop delegation (`gemlatch delegate`)**.
 
-GemLatch (`gemlatch`) connects **Gemini Web's official Custom Apps / Developer Mode** (`gemini.google.com`) to a sandboxed local workspace over Streamable HTTP — **without browser extensions, DOM scraping, or consuming separate CLI/IDE Agent quotas**. It supports Rust and TypeScript/TSX outlines (`cargo check` verification remains Rust-specific); text tools work on any text files. The separate unrestricted shell tool is high-privilege access, not an OS sandbox.
+GemLatch (`gemlatch`) connects **Gemini Web's official Custom Apps / Developer Mode** (`gemini.google.com`) to your local code workspace over Streamable HTTP — **without browser extensions or DOM scraping, turning your existing Gemini Web quota into high-density local coding throughput**. It supports Rust and TypeScript/TSX outlines (`cargo check` verification remains Rust-specific); text tools work on any text files. Unrestricted shell and unrestricted filesystem modes are explicit opt-in high-privilege flags.
 
-Three cores:
+Four cores:
 
 - **Architecture — the official protocol, not the page.** Streamable HTTP MCP plus a 256-bit private path turns the Gemini Web quota you already have into native function calling with multi-step tool chaining.
-- **Interaction — 9 composite tools for one whole edit loop.** Tree + ledger → AST outline → search → batch read → atomic patch with `cargo check` → rollback. A task typically takes a handful of turns instead of dozens.
-- **Security — explicit trust boundaries.** File tools validate canonical paths and symlinks; `scoped_exec` retains its no-shell allowlist, and patches have recovery snapshots. New `shell_exec` runs unrestricted OS commands, can access files outside the workspace, and cannot be rolled back. Expose it only to trusted clients and approve each call.
+- **Interaction — 8 default (up to 11 opt-in) composite tools covering edit & delegation loops.** Tree + ledger → AST outline → search → batch read → atomic patch with `cargo check` → rollback; with `--enable-delegate`, Antigravity / Claude Code / Cursor can dispatch blocking tasks to Gemini Web in one command and collect a compact JSON report.
+- **Workspace Ergonomics — zero-restart hot-switch + optional free mode.** Keeps a strict single-`--root` sandbox by default, while allowing instant loopback-only workspace switching (`gemlatch workspace set <dir>` / `delegate --workspace <dir>`) without restarting the gateway or tunnel; or opt into `--unrestricted-fs` for cross-directory/absolute-path access.
+- **Security — Safe-by-Default trust boundaries.** File tools validate canonical paths and symlinks; `scoped_exec` retains its no-shell allowlist; patches keep `.mcp-trash/` recovery snapshots; all high-privilege modes are off by default, and `allowlist.toml` + `secret.key` are always hard-protected from reads and writes.
 
-> **🔒 Safe-by-Default dual mode.** The out-of-the-box config exposes only **8 tools**; `shell_exec` is **hidden and direct calls are rejected (JSON-RPC `-32601`) without ever executing**. The 9th tool only appears when you explicitly set `allow_shell_exec = true` (`allowlist.toml`) or start with `--enable-shell-exec` (the `/health` `tools` and `shell_exec` fields reflect the active mode). **Once enabled it is unrestricted command execution with no OS sandbox and no `rollback_last` protection** — enable it only for trusted clients and approve each call.
+> **🔒 Safe-by-Default opt-in switches.** Out of the box, GemLatch exposes **8 tools** locked to a single `--root` sandbox; `shell_exec` and delegation tools are hidden and direct calls are rejected (`-32601`). Enable higher-privilege modes explicitly (`/health` reflects `tools`, `shell_exec`, `delegate`, `fs_mode`, and `unrestricted_fs`):
+> - `--enable-shell-exec` (or `allow_shell_exec = true`): exposes the 9th tool `shell_exec` (unrestricted OS shell, no rollback; approve each call).
+> - `--enable-delegate` (or `enable_delegate = true`): enables the local task bus and 2 delegation tools (`get_pending_task`, `report_task_done`) for `gemlatch delegate`.
+> - `--unrestricted-fs` (or `allow_unrestricted_fs = true`): enables unrestricted filesystem mode so all 8 native tools and `shell_exec` accept absolute/cross-directory paths (including cross-directory snapshots & rollback), while still hard-blocking reads, searches, or writes to `allowlist.toml` and `secret.key`.
 
 ---
 
@@ -68,9 +72,9 @@ flowchart TD
 
 ---
 
-## The Built-in Tools (8 by default, 9 in full mode)
+## The Built-in Tools (8 by default, up to 11 opt-in)
 
-On `initialize`, the server automatically injects `SERVER_INSTRUCTIONS` into the model context so you don't have to paste manual rules into every chat. The default safe mode registers the first 8 tools below; `shell_exec` is the 9th and appears only when `allow_shell_exec = true` or `--enable-shell-exec` is set.
+On `initialize`, the server automatically injects `SERVER_INSTRUCTIONS` into the model context so you don't have to paste manual rules into every chat. The default safe mode registers the first 8 tools below; `shell_exec` appears only with `allow_shell_exec = true` or `--enable-shell-exec`; `get_pending_task` and `report_task_done` appear only with `enable_delegate = true` or `--enable-delegate`.
 
 | Tool | Annotation | Purpose & Guardrails |
 |---|---|---|
@@ -78,11 +82,13 @@ On `initialize`, the server automatically injects `SERVER_INSTRUCTIONS` into the
 | `code_outline` | `readOnlyHint: true` | `.rs`: `syn` AST with syntax fallback. `.ts/.tsx`: pure Rust lexical scanner for top-level `interface/type/enum/class/function`, exported functions/components and class methods, with exact 1-based lines and no bodies. Skips `.d.ts`, `dist/`, `node_modules/`. |
 | `code_search` | `readOnlyHint: true` | Embedded ripgrep engine (`grep-searcher` + `ignore`), skips binaries & `target/`, supports regex, optional `glob`, `subpath`, and line `context` (`context` defaults to 2 lines, `max_hits` to 60). |
 | `batch_read` | `readOnlyHint: true` | Reads up to 8 file fragments with 1-based inclusive `[start_line, end_line]` ranges (`L{n}:` prefixes and total line count), default cap `96 KiB`; truncates at complete lines with JSON continuation ranges for every unfinished file. |
-| `git_diff` | `readOnlyHint: true` | Unified diffs for literal workspace `paths`, optional `staged`, `base_ref`, `context_lines`, `max_bytes` (default 96 KiB). Disables external diff/textconv; reports truncated file/hunk location and an untracked-file notice. |
+| `git_diff` | `readOnlyHint: true` | Unified diffs for literal workspace `paths`, optional `staged`, `base_ref`, `context_lines`, `subpath`, `max_bytes` (default 96 KiB). Disables external diff/textconv; reports truncated file/hunk location and an untracked-file notice. |
 | `safe_patch` | `destructiveHint: true` | Two-phase atomic multi-file patch: verifies every `old_str` occurrence count strictly matches `expect` (default `1`) before writing anything → creates `.mcp-trash/` snapshot → atomic rename → returns `similar` unified diff. Optional `verify: "cargo_check"` (or `"git_readonly"`) runs verification in the same turn. |
 | `scoped_exec` | `destructiveHint: true` | Executes a preset from `allowlist.toml` directly without a shell; rejects disallowed subcommands/metacharacters; 18s timeout. Ships with `cargo_check`, `cargo_test`, `git_readonly`; writable presets are opt-in — see [Configuration](#configuration-allowlisttoml). |
-| `rollback_last` | `destructiveHint: true` | Atomically restores the latest or specified `snapshot_id` from `.mcp-trash/`, including deleting files newly created in that snapshot. |
-| `shell_exec` | `destructiveHint: true` | **Full mode only (explicit opt-in).** Unrestricted PowerShell (default)/CMD with relative `subpath`, 60s default/300s maximum timeout, UTF-8, process-tree termination, head/tail capture per stream and JSON results. Command, duration and exit code are logged locally; no OS sandbox or rollback. |
+| `rollback_last` | `destructiveHint: true` | Atomically restores the latest or specified `snapshot_id` from `.mcp-trash/`, including deleting files newly created in that snapshot (supports cross-directory rollback in unrestricted mode with protected-path checks). |
+| `shell_exec` | `destructiveHint: true` | **Opt-in (`--enable-shell-exec`).** Unrestricted PowerShell (default)/CMD with `subpath` (cross-directory in unrestricted mode), 60s default/300s maximum timeout, UTF-8, process-tree termination, head/tail capture per stream and JSON results. Command, duration and exit code are logged locally; no OS sandbox or rollback. |
+| `get_pending_task` | `readOnlyHint: true` | **Opt-in (`--enable-delegate`).** Fetches the active pending delegated task payload and constraints from the local task bus (read-only, zero approval cards). |
+| `report_task_done` | `idempotentHint: true` | **Opt-in (`--enable-delegate`).** Submits structured completion summary, changed files, verification status, or blockers, waking up the blocking `gemlatch delegate` process immediately. |
 
 ---
 
@@ -219,7 +225,7 @@ Inside Developer Mode, create a new Custom MCP App and fill in:
 
 #### Step 4 · Confirm the tools are discovered
 
-After saving, the panel should list **8 tools** by default (safe mode, no `shell_exec`); if you start with `allow_shell_exec = true` or `--enable-shell-exec` it should list **9 tools**. A different count usually means the tunnel is not reachable, the key does not match, or the mode differs — run `.\scripts\verify-public.ps1 -FullSmoke` to diagnose.
+After saving, the panel should list **8 tools** by default (safe mode), **9** with `--enable-shell-exec`, **10** with `--enable-delegate`, or **11** with both enabled. A different count usually means the tunnel is not reachable, the key does not match, or the mode differs — run `.\scripts\verify-public.ps1 -FullSmoke` to diagnose.
 
 #### Step 5 · Start chatting
 
@@ -249,9 +255,11 @@ The top-level `allow_shell_exec` switch (default `false`) controls whether `shel
 Top-level settings in the TOML selected by `--allowlist`:
 
 ```toml
-max_timeout_ms = 18000       # scoped_exec only; existing 18s hard cap unchanged
-max_response_bytes = 98304  # optional; read-only default 96 KiB, adjustable up/down
-allow_shell_exec = false    # default off; set true or use --enable-shell-exec to expose the 9th tool shell_exec
+max_timeout_ms = 18000        # scoped_exec only; existing 18s hard cap unchanged
+max_response_bytes = 98304    # optional; read-only default 96 KiB, adjustable up/down
+allow_shell_exec = false      # default off; set true or use --enable-shell-exec to expose shell_exec
+enable_delegate = false       # default off; set true or use --enable-delegate to expose local task bus & delegate tools
+allow_unrestricted_fs = false # default off; set true or use --unrestricted-fs for cross-directory filesystem access
 ```
 
 The byte setting applies to final `workspace_snapshot`, `code_outline`, `code_search` and `batch_read` responses; independent entry/hit/8 MiB file limits still apply. `batch_read` preserves complete lines and ends truncated output with `[BATCH_READ_TRUNCATION]` and JSON:
@@ -332,9 +340,44 @@ There is also a standalone Python local HTTP smoke script in [`tests/b3_smoke.py
 
 ---
 
-## v0.3 `delegate` Closed-Loop Delegation (Opt-In)
+## v0.3 Closed-Loop Delegation, Zero-Restart Workspace Hot-Switch & Free Mode
 
-Pass `--enable-delegate` (or set `enable_delegate = true` in `allowlist.toml`) to enable the local task bus and two delegation MCP tools (`get_pending_task` read-only, `report_task_done` idempotent non-destructive), paired with a pure-Rust, no-TLS loopback Chrome CDP client (`gemlatch delegate` and `gemlatch task probe-cdp|status|cancel|submit`). Default mode stays at 8 tools (9 with `--enable-shell-exec`); enabling delegate exposes 10 (or 11) tools. Supports `--ui-mode` (`GEMLATCH_UI_MODE`) and `--web-model` (`GEMLATCH_WEB_MODEL`) fail-closed gating, `selectors.toml` overrides (`mode_button`, `model_picker`, `model_option`), `ui_mode` / `web_model` fields in `probe-cdp` and delegate reports, and automatic final `/app/<id>` URL writeback to `delegate-session.json`. See [docs/delegate-guide.md](docs/delegate-guide.md), [docs/cdp-findings.md](docs/cdp-findings.md), and the ready-to-use rule templates and dispatch scripts under [`examples/`](examples/).
+### 1. Loopback Zero-Restart Workspace Hot-Switching (Available in Default Safe Mode)
+
+Keep your gateway and ngrok / Cloudflare tunnel running continuously while switching projects in milliseconds via the loopback-only control plane (`GET/POST /local/workspace`; any tunneled/proxied request is rejected with `403`, and switching while a task or tool call is active returns `409 Conflict`):
+
+```bash
+# Inspect current workspace root and filesystem mode
+gemlatch workspace get
+
+# Hot-switch to another project directory with zero restart
+gemlatch workspace set "/path/to/another-project"
+
+# Auto-switch workspace before dispatching a delegated task
+gemlatch delegate --workspace "/path/to/another-project" --new-chat --mention gemlatch --task-file task.md
+```
+
+### 2. Opt-In Unrestricted Filesystem Mode (`--unrestricted-fs`)
+
+When you want Gemini Web to read, compare, or patch across multiple repositories during interactive chats, explicitly opt into unrestricted mode via CLI (`--unrestricted-fs`) or `allow_unrestricted_fs = true` in `allowlist.toml`:
+
+```bash
+gemlatch --unrestricted-fs --root /path/to/projects --allowlist ./allowlist.toml
+```
+
+- **Safe-by-Default**: Off by default; strict `--root` confinement stays active unless explicitly enabled.
+- **Hard Control-File Protection**: Even in unrestricted mode, `SandboxPath` always blocks reads, searches, and writes targeting `allowlist.toml` or `secret.key` (including `..` or symlink traversal).
+- **Cross-Directory Snapshots & Rollback**: `safe_patch` still snapshots files outside `--root` under `.mcp-trash/` and supports `rollback_last`.
+
+### 3. `gemlatch delegate` Closed-Loop Delegation & Fail-Closed Gates
+
+Enable `--enable-delegate` (or `enable_delegate = true`) to activate the local task bus and two delegation tools (`get_pending_task`, `report_task_done`), paired with the pure-Rust, no-TLS loopback Chrome CDP client so Antigravity / Claude Code / Cursor can offload heavy multi-turn work to Gemini Web and receive a compact `<= 16 KiB` JSON report with exit codes `0–5`:
+
+- **Fail-Closed `--ui-mode` / `--web-model` Gating**: Configurable via CLI or `GEMLATCH_UI_MODE` / `GEMLATCH_WEB_MODEL`; cancels the remote task and exits with code `1` before sending if the target UI mode or model cannot be verified. Supports `selectors.toml` overrides (`mode_button`, `model_picker`, `model_option`) and reports `ui_mode` / `web_model` in `probe-cdp` and final outputs.
+- **Automatic Final Session URL Writeback**: Watchdog detects navigation from `/app` to `/app/<id>` and atomically updates `delegate-session.json` so `--continue` stays rock-solid.
+- **Ready-to-Use Templates**: Copy [`examples/delegation-rule.en.md`](examples/delegation-rule.en.md) ([简体中文](examples/delegation-rule.md)) into your agent's rules directory and pair it with [`examples/dispatch-delegate.ps1`](examples/dispatch-delegate.ps1) (Windows) or [`examples/dispatch-delegate.sh`](examples/dispatch-delegate.sh) (Linux/macOS, supporting `-AutoSwitchWorkspace` / `--auto-switch-workspace`).
+
+See [docs/delegate-guide.md](docs/delegate-guide.md) and [docs/cdp-findings.md](docs/cdp-findings.md) for the complete guide.
 
 ---
 

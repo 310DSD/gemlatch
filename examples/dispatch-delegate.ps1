@@ -32,6 +32,8 @@ param(
 
     [switch]$AllowCrossRoot,
 
+    [switch]$AutoSwitchWorkspace,
+
     [switch]$CheckOnly
 )
 
@@ -125,7 +127,17 @@ if (-not $health.delegate) {
     exit 1
 }
 
+$unrestrictedFs = [bool]($health.PSObject.Properties['unrestricted_fs'] -and $health.unrestricted_fs)
+$fsMode = if ($health.PSObject.Properties['fs_mode'] -and -not [string]::IsNullOrWhiteSpace([string]$health.fs_mode)) {
+    [string]$health.fs_mode
+} elseif ($unrestrictedFs) {
+    'unrestricted'
+} else {
+    'sandbox'
+}
+
 $gatewayRoot = [string]$health.root
+$needsWorkspaceSwitch = $false
 if (-not [string]::IsNullOrWhiteSpace($gatewayRoot)) {
     $resolvedRoot = $gatewayRoot
     if (Test-Path -LiteralPath $gatewayRoot) {
@@ -136,24 +148,32 @@ if (-not [string]::IsNullOrWhiteSpace($gatewayRoot)) {
         $resolvedTargetDir.StartsWith("$resolvedRootNorm\", [System.StringComparison]::OrdinalIgnoreCase) -or
         $resolvedTargetDir.StartsWith("$resolvedRootNorm/", [System.StringComparison]::OrdinalIgnoreCase)
 
-    if (-not $isInside -and -not $AllowCrossRoot) {
-        Write-ErrorJson 'outside_gateway_root' "TargetDir '$resolvedTargetDir' is outside gateway root '$resolvedRootNorm'. Pass -AllowCrossRoot to override." @{
-            target_dir   = $resolvedTargetDir
-            gateway_root = $resolvedRootNorm
+    if (-not $isInside -and -not $unrestrictedFs) {
+        if ($AutoSwitchWorkspace) {
+            $needsWorkspaceSwitch = $true
+        } elseif (-not $AllowCrossRoot) {
+            Write-ErrorJson 'outside_gateway_root' "TargetDir '$resolvedTargetDir' is outside gateway root '$resolvedRootNorm'. Pass -AutoSwitchWorkspace or -AllowCrossRoot to override." @{
+                target_dir   = $resolvedTargetDir
+                gateway_root = $resolvedRootNorm
+                fs_mode      = $fsMode
+            }
+            exit 1
         }
-        exit 1
     }
 }
 
 if ($CheckOnly) {
     $okPayload = @{
-        ok           = $true
-        binary       = $binPath
-        gateway_root = $gatewayRoot
-        target_dir   = $resolvedTargetDir
-        mode         = $Mode
-        ui_mode      = $UiMode
-        web_model    = $WebModel
+        ok              = $true
+        binary          = $binPath
+        gateway_root    = $gatewayRoot
+        target_dir      = $resolvedTargetDir
+        fs_mode         = $fsMode
+        unrestricted_fs = $unrestrictedFs
+        will_switch     = $needsWorkspaceSwitch
+        mode            = $Mode
+        ui_mode         = $UiMode
+        web_model       = $WebModel
     }
     Write-Output ($okPayload | ConvertTo-Json -Compress -Depth 4)
     exit 0
@@ -186,6 +206,9 @@ if (-not [string]::IsNullOrWhiteSpace($WebModel)) {
 }
 if ($Force) {
     $baseArgs += '--force'
+}
+if ($needsWorkspaceSwitch) {
+    $baseArgs += @('--workspace', $resolvedTargetDir)
 }
 
 function Invoke-DelegateOnce([string[]]$CmdArgs) {

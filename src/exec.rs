@@ -50,6 +50,9 @@ struct AllowlistConfig {
     /// Opt-in delegation task bus tools (`get_pending_task`, `report_task_done`).
     #[serde(default)]
     enable_delegate: bool,
+    /// Opt-in unrestricted filesystem mode (cross-directory/absolute access).
+    #[serde(default)]
+    allow_unrestricted_fs: bool,
     presets: BTreeMap<String, PresetConfig>,
 }
 
@@ -85,6 +88,7 @@ pub struct AllowlistExecutor {
     max_response_bytes: usize,
     allow_shell_exec: bool,
     enable_delegate: bool,
+    allow_unrestricted_fs: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,10 +144,22 @@ impl AllowlistExecutor {
 
     /// Missing files, malformed patterns and shell presets are all startup errors.
     pub fn load(root: impl AsRef<Path>, config_path: impl AsRef<Path>) -> Result<Self, ExecError> {
+        Self::load_with_unrestricted(root, config_path, false)
+    }
+
+    /// Load allowlist with optional CLI `--unrestricted-fs` override.
+    pub fn load_with_unrestricted(
+        root: impl AsRef<Path>,
+        config_path: impl AsRef<Path>,
+        cli_unrestricted: bool,
+    ) -> Result<Self, ExecError> {
         let source = fs::read_to_string(&config_path)?;
-        Self::ensure_outside_root(root.as_ref(), config_path.as_ref())?;
         let config: AllowlistConfig =
             toml::from_str(&source).map_err(|error| ExecError::InvalidConfig(error.to_string()))?;
+        let unrestricted = cli_unrestricted || config.allow_unrestricted_fs;
+        if !unrestricted {
+            Self::ensure_outside_root(root.as_ref(), config_path.as_ref())?;
+        }
         if config.max_timeout_ms == 0 || config.max_response_bytes == 0 || config.presets.is_empty()
         {
             return Err(ExecError::InvalidConfig(
@@ -184,12 +200,13 @@ impl AllowlistExecutor {
             presets.insert(name, preset);
         }
         Ok(Self {
-            sandbox: SandboxPath::new(root)?,
+            sandbox: SandboxPath::new(root)?.with_unrestricted(unrestricted),
             presets,
             max_timeout_ms: config.max_timeout_ms.min(MAX_EXEC_TIMEOUT_MS),
             max_response_bytes: config.max_response_bytes,
             allow_shell_exec: config.allow_shell_exec,
             enable_delegate: config.enable_delegate,
+            allow_unrestricted_fs: config.allow_unrestricted_fs,
         })
     }
 
@@ -206,6 +223,11 @@ impl AllowlistExecutor {
     /// Whether delegation task bus tools were explicitly allowed in allowlist.toml.
     pub fn enable_delegate(&self) -> bool {
         self.enable_delegate
+    }
+
+    /// Whether unrestricted filesystem mode was enabled in allowlist.toml.
+    pub fn allow_unrestricted_fs(&self) -> bool {
+        self.allow_unrestricted_fs
     }
 
     pub fn validate(&self, preset: &str, args: &[String]) -> Result<(), ExecError> {

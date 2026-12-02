@@ -8,6 +8,9 @@ allow_shell_exec = false
 # Opt-in delegation task bus tools (get_pending_task, report_task_done).
 # Off by default so safe mode exposes 8 tools (or 9 with shell_exec).
 enable_delegate = false
+# Opt-in unrestricted filesystem mode (allows absolute/cross-directory paths;
+# allowlist.toml and secret.key remain protected). Off by default (safe-by-default).
+# allow_unrestricted_fs = false
 
 # The shipped allowlist cannot change tracked files: cargo_check and git_readonly
 # are read_only = true (also the only valid safe_patch `verify` targets), and

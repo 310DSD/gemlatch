@@ -156,7 +156,7 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
 /// Every stateless HTTP request shares the same workspace, mutation lock and guard.
 #[derive(Clone)]
 pub struct McpServer {
-    core: Arc<AgentTools>,
+    workspace: Arc<std::sync::RwLock<Arc<AgentTools>>>,
     guard: ExecutionGuard,
     next_call: Arc<AtomicU64>,
     allow_shell_exec: bool,
@@ -222,12 +222,33 @@ impl McpServer {
         let allow_shell_exec = core.allow_shell_exec();
         let enable_delegate = core.enable_delegate();
         Self {
-            core: Arc::new(core),
+            workspace: Arc::new(std::sync::RwLock::new(Arc::new(core))),
             guard,
             next_call: Arc::new(AtomicU64::new(1)),
             allow_shell_exec,
             enable_delegate,
         }
+    }
+
+    pub fn from_shared(
+        workspace: Arc<std::sync::RwLock<Arc<AgentTools>>>,
+        guard: ExecutionGuard,
+        options: ToolOptions,
+    ) -> Self {
+        Self {
+            workspace,
+            guard,
+            next_call: Arc::new(AtomicU64::new(1)),
+            allow_shell_exec: options.allow_shell_exec,
+            enable_delegate: options.enable_delegate,
+        }
+    }
+
+    pub fn core(&self) -> Arc<AgentTools> {
+        self.workspace
+            .read()
+            .expect("workspace RwLock poisoned")
+            .clone()
     }
 
     pub fn execution_guard(&self) -> ExecutionGuard {
@@ -252,15 +273,15 @@ impl McpServer {
     }
 
     pub fn task_bus(&self) -> Option<Arc<TaskBus>> {
-        self.core.task_bus()
+        self.core().task_bus()
     }
 
     pub fn ledger_summary(&self) -> String {
-        self.core.ledger_summary()
+        self.core().ledger_summary()
     }
 
-    pub fn root(&self) -> &Path {
-        self.core.root()
+    pub fn root(&self) -> PathBuf {
+        self.core().root().to_path_buf()
     }
 
     async fn guarded_call(
@@ -296,8 +317,8 @@ impl McpServer {
                 None,
             ));
         }
-        let heartbeat = self
-            .core
+        let core = self.core();
+        let heartbeat = core
             .task_bus()
             .map(|bus| HeartbeatGuard::start(bus, request.name.to_string()));
         // JSON-RPC request IDs can be reused by different stateless clients.
@@ -308,7 +329,6 @@ impl McpServer {
             id: id.clone(),
             cancel: cancel.clone(),
         };
-        let core = self.core.clone();
         let worker_cancel = cancel.clone();
         let runtime = tokio::runtime::Handle::current();
         let is_shell = request.name == "shell_exec";
@@ -415,6 +435,11 @@ impl ServerHandler for McpServer {
         };
         if self.enable_delegate {
             instructions.push_str(DELEGATE_INSTRUCTIONS);
+        }
+        if self.core().is_unrestricted() {
+            instructions.push_str(
+                " [unrestricted_fs enabled: absolute and cross-directory paths are allowed; allowlist.toml and secret.key remain protected]",
+            );
         }
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_protocol_version(ProtocolVersion::V_2025_11_25)
@@ -579,17 +604,35 @@ pub struct AgentTools {
 
 impl AgentTools {
     pub fn new(root: impl AsRef<Path>, allowlist: impl AsRef<Path>) -> ToolResult<Self> {
+        Self::new_with_options(root, allowlist, false, Vec::new())
+    }
+
+    pub fn new_with_options(
+        root: impl AsRef<Path>,
+        allowlist: impl AsRef<Path>,
+        cli_unrestricted_fs: bool,
+        protected_paths: Vec<PathBuf>,
+    ) -> ToolResult<Self> {
         let root = root.as_ref();
         // Fail closed before the caller can expose any tool endpoint.
-        let executor = AllowlistExecutor::load(root, allowlist)?;
+        let executor =
+            AllowlistExecutor::load_with_unrestricted(root, allowlist, cli_unrestricted_fs)?;
+        let unrestricted = cli_unrestricted_fs || executor.allow_unrestricted_fs();
+        let sandbox = SandboxPath::new(root)?
+            .with_unrestricted(unrestricted)
+            .with_protected_paths(protected_paths.clone());
+        let snapshots = SnapshotManager::with_sandbox(sandbox.clone());
+        let ledger = WorkspaceLedger::load(root)?
+            .with_unrestricted(unrestricted)
+            .with_protected_paths(protected_paths);
         let allow_shell_exec = executor.allow_shell_exec();
         let enable_delegate = executor.enable_delegate();
         Ok(Self {
-            sandbox: SandboxPath::new(root)?,
-            snapshots: SnapshotManager::new(root)?,
+            sandbox,
+            snapshots,
             response_bytes: executor.max_response_bytes(),
             executor,
-            ledger: Mutex::new(WorkspaceLedger::load(root)?),
+            ledger: Mutex::new(ledger),
             mutation: tokio::sync::Mutex::new(()),
             allow_shell_exec,
             enable_delegate,
@@ -599,6 +642,14 @@ impl AgentTools {
                 None
             },
         })
+    }
+
+    pub fn is_unrestricted(&self) -> bool {
+        self.sandbox.is_unrestricted()
+    }
+
+    pub fn mutation_lock(&self) -> &tokio::sync::Mutex<()> {
+        &self.mutation
     }
 
     pub fn allow_shell_exec(&self) -> bool {
@@ -717,7 +768,7 @@ impl AgentTools {
         let path = self.resolve_path(args.subpath.as_deref().unwrap_or("."))?;
         let depth = usize::from(args.depth.unwrap_or(3));
         let max_entries = args.max_entries.unwrap_or(500);
-        let mut builder = walk(&path);
+        let mut builder = walk(&path, &self.sandbox);
         builder.max_depth(Some(depth));
         let mut tree = format!("[WORKSPACE TREE] {}\n", self.relative(&path));
         let mut count = 0;
@@ -764,12 +815,19 @@ impl AgentTools {
             tree.push_str("[entries folded; narrow subpath or increase depth/max_entries]\n");
         }
         let tree = truncate_utf8(&tree, 20 * 1024, "\n[tree folded; narrow subpath]");
+        let git_target = if self.sandbox.is_unrestricted() {
+            if path.is_dir() {
+                path.as_path()
+            } else {
+                path.parent().unwrap_or(self.sandbox.root())
+            }
+        } else {
+            self.sandbox.root()
+        };
         let mut git = String::new();
         // A workspace can be a subdirectory of a repository. The pathspec
         // below always limits status/diff to this workspace, not its siblings.
-        if self
-            .sandbox
-            .root()
+        if git_target
             .ancestors()
             .any(|path| path.join(".git").exists())
         {
@@ -780,15 +838,44 @@ impl AgentTools {
                 let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
                 git.push_str(&format!("\n[{label}]\n"));
                 let output = match self.executor.validate_readonly("git_readonly", &args) {
-                    Ok(()) => match self
-                        .executor
-                        .execute("git_readonly", &args, Some(2000), cancel.clone())
-                        .await
-                    {
-                        Ok(result) if result.passed() => result.output,
-                        Ok(result) => format!("[git unavailable] {}", result.render()),
-                        Err(error) => format!("[git unavailable] {error}"),
-                    },
+                    Ok(()) => {
+                        if git_target == self.sandbox.root() {
+                            match self
+                                .executor
+                                .execute("git_readonly", &args, Some(2000), cancel.clone())
+                                .await
+                            {
+                                Ok(result) if result.passed() => result.output,
+                                Ok(result) => format!("[git unavailable] {}", result.render()),
+                                Err(error) => format!("[git unavailable] {error}"),
+                            }
+                        } else {
+                            let mut cmd = tokio::process::Command::new("git");
+                            cmd.current_dir(crate::sandbox::strip_verbatim_prefix(git_target))
+                                .args(&args)
+                                .env("GIT_PAGER", "")
+                                .env("GIT_TERMINAL_PROMPT", "0")
+                                .env("GIT_OPTIONAL_LOCKS", "0");
+                            match crate::process::run_with_capture(
+                                cmd,
+                                2000,
+                                4800,
+                                crate::process::CaptureMode::Prefix,
+                                cancel.clone(),
+                            )
+                            .await
+                            {
+                                Ok(r) if r.exit_code == Some(0) && !r.timed_out && !r.cancelled => {
+                                    format!("{}{}", r.stdout, r.stderr)
+                                }
+                                Ok(r) => format!(
+                                    "[git unavailable] exit={:?}: {}",
+                                    r.exit_code, r.stderr
+                                ),
+                                Err(error) => format!("[git unavailable] {error}"),
+                            }
+                        }
+                    }
                     Err(error) => format!("[git unavailable] {error}"),
                 };
                 git.push_str(&truncate_utf8(&output, 4800, "\n[git output truncated]"));
@@ -813,7 +900,7 @@ impl AgentTools {
         let max_files = args.max_files.unwrap_or(40);
         let mut output = String::new();
         let mut count = 0;
-        for entry in walk(&path).build() {
+        for entry in walk(&path, &self.sandbox).build() {
             if cancel.is_cancelled() {
                 return Err(problem("execution was cancelled"));
             }
@@ -906,7 +993,7 @@ impl AgentTools {
         let mut output = String::new();
         let mut hits = 0;
         let mut limited = max_hits == 0;
-        for entry in walk(&path).build() {
+        for entry in walk(&path, &self.sandbox).build() {
             if cancel.is_cancelled() {
                 return Err(problem("execution was cancelled"));
             }
@@ -1299,8 +1386,8 @@ impl AgentTools {
             Shell::PowerShell => "powershell",
             Shell::Cmd => "cmd",
         };
-        let result = crate::shell::execute(
-            self.sandbox.root(),
+        let result = crate::shell::execute_with_sandbox(
+            &self.sandbox,
             &args.command,
             args.subpath.as_deref(),
             shell,
@@ -1359,18 +1446,18 @@ impl AgentTools {
     }
 
     fn relative(&self, path: &Path) -> String {
-        let relative = path.strip_prefix(self.sandbox.root()).unwrap_or(path);
-        if relative.as_os_str().is_empty() {
-            ".".into()
-        } else {
-            relative.to_string_lossy().replace('\\', "/")
-        }
+        self.sandbox.display_path(path)
     }
 
     fn resolve_path(&self, input: &str) -> ToolResult<PathBuf> {
-        reject_reserved(Path::new(input))?;
+        let unrestricted = self.sandbox.is_unrestricted();
+        reject_reserved_with_mode(Path::new(input), unrestricted)?;
         let resolved = self.sandbox.resolve_existing(input)?;
-        reject_reserved(resolved.strip_prefix(self.sandbox.root())?)?;
+        if let Ok(rel) = resolved.strip_prefix(self.sandbox.root()) {
+            reject_reserved_with_mode(rel, unrestricted)?;
+        } else {
+            reject_external_reserved(&resolved)?;
+        }
         Ok(resolved)
     }
 }
@@ -1391,6 +1478,11 @@ fn poisoned<T>(_: std::sync::PoisonError<T>) -> io::Error {
 }
 
 pub(crate) fn reject_reserved(path: &Path) -> ToolResult<()> {
+    reject_reserved_with_mode(path, false)
+}
+
+pub(crate) fn reject_reserved_with_mode(path: &Path, unrestricted: bool) -> ToolResult<()> {
+    let _ = unrestricted;
     for component in path.components() {
         if let Component::Normal(part) = component {
             let name = part.to_string_lossy();
@@ -1409,7 +1501,26 @@ pub(crate) fn reject_reserved(path: &Path) -> ToolResult<()> {
     Ok(())
 }
 
-fn walk(path: &Path) -> WalkBuilder {
+fn reject_external_reserved(path: &Path) -> ToolResult<()> {
+    for component in path.components() {
+        if let Component::Normal(part) = component {
+            let name = part.to_string_lossy();
+            if name.eq_ignore_ascii_case(".git")
+                || name.eq_ignore_ascii_case(".mcp-trash")
+                || name.contains(':')
+            {
+                return Err(problem(format!(
+                    "reserved/generated workspace path: {}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn walk(path: &Path, sandbox: &SandboxPath) -> WalkBuilder {
+    let sandbox = sandbox.clone();
     let mut builder = WalkBuilder::new(path);
     builder
         .git_ignore(true)
@@ -1419,8 +1530,9 @@ fn walk(path: &Path) -> WalkBuilder {
         .require_git(false)
         .follow_links(false)
         .sort_by_file_name(|a, b| a.cmp(b))
-        .filter_entry(|entry| {
+        .filter_entry(move |entry| {
             !entry.file_type().is_some_and(|kind| kind.is_symlink())
+                && !sandbox.is_protected(entry.path())
                 && (entry.depth() == 0
                     || !EXCLUDED.iter().any(|name| {
                         entry
@@ -1826,7 +1938,8 @@ mod mcp_tests {
     #[tokio::test]
     async fn abort_cancels_guarded_calls_and_cleans_registry() {
         let (_directory, server) = server();
-        let lock = server.core.mutation.lock().await;
+        let core = server.core();
+        let lock = core.mutation.lock().await;
         let running = server.clone();
         let call = tokio::spawn(async move {
             running
@@ -1855,7 +1968,8 @@ mod mcp_tests {
     #[tokio::test]
     async fn dropped_handler_does_not_leak_guard_registration() {
         let (_directory, server) = server();
-        let lock = server.core.mutation.lock().await;
+        let core = server.core();
+        let lock = core.mutation.lock().await;
         let running = server.clone();
         let call = tokio::spawn(async move {
             running
@@ -1909,7 +2023,8 @@ mod mcp_tests {
     #[tokio::test]
     async fn queued_tool_really_times_out_at_twenty_seconds() {
         let (_directory, server) = server();
-        let lock = server.core.mutation.lock().await;
+        let core = server.core();
+        let lock = core.mutation.lock().await;
         let start = Instant::now();
         let output = tokio::time::timeout(
             Duration::from_secs(25),

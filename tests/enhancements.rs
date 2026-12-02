@@ -398,3 +398,141 @@ fn ledger_accepts_and_persists_a_shell_audit_record() {
         42
     );
 }
+
+#[tokio::test]
+async fn unrestricted_fs_allows_cross_dir_tools_and_protects_control_files() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("root");
+    let external = temp.path().join("external");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&external).unwrap();
+
+    let allowlist = temp.path().join("allowlist.toml");
+    let secret = temp.path().join("secret.key");
+    fs::write(&allowlist, include_str!("../allowlist.toml")).unwrap();
+    fs::write(&secret, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n").unwrap();
+
+    let ext_file = external.join("lib.rs");
+    fs::write(&ext_file, "pub fn ext_hello() -> i32 {\n    1\n}\n").unwrap();
+    let ext_allowlist = external.join("allowlist.toml");
+    fs::write(&ext_allowlist, "not-protected-copy").unwrap();
+
+    let tools = AgentTools::new_with_options(
+        &root,
+        &allowlist,
+        true,
+        vec![allowlist.clone(), secret.clone()],
+    )
+    .unwrap();
+
+    let ext_str = ext_file.display().to_string();
+    let read_out = tools.batch_read(BatchReadArgs {
+        items: vec![ReadItem {
+            path: ext_str.clone(),
+            start_line: Some(1),
+            end_line: Some(3),
+        }],
+    });
+    assert!(read_out.contains("ext_hello"), "{read_out}");
+
+    let outline_out = tools.code_outline(CodeOutlineArgs {
+        subpath: Some(external.display().to_string()),
+        max_files: Some(10),
+    });
+    assert!(outline_out.contains("pub fn ext_hello"), "{outline_out}");
+
+    let search_out = tools.code_search(CodeSearchArgs {
+        pattern: "ext_hello".into(),
+        subpath: Some(external.display().to_string()),
+        glob: None,
+        context: Some(0),
+        max_hits: Some(10),
+    });
+    assert!(search_out.contains("ext_hello"), "{search_out}");
+
+    let snap_out = tools
+        .workspace_snapshot(WorkspaceSnapshotArgs {
+            subpath: Some(temp.path().display().to_string()),
+            depth: Some(2),
+            max_entries: Some(100),
+        })
+        .await;
+    assert!(snap_out.contains("external/"), "{snap_out}");
+    assert!(!snap_out.contains("secret.key"), "{snap_out}");
+
+    // Protected control files are rejected via both absolute and .. paths.
+    let err_secret = tools.batch_read(BatchReadArgs {
+        items: vec![ReadItem {
+            path: "../secret.key".into(),
+            start_line: None,
+            end_line: None,
+        }],
+    });
+    assert!(err_secret.contains("[ERROR]"), "{err_secret}");
+
+    let err_patch = tools
+        .safe_patch(
+            SafePatchArgs {
+                edits: vec![PatchEdit {
+                    path: allowlist.display().to_string(),
+                    old_str: "allow_shell_exec = false".into(),
+                    new_str: "allow_shell_exec = true".into(),
+                    expect: Some(1),
+                }],
+                verify: None,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(err_patch.contains("[ERROR]"), "{err_patch}");
+
+    // Cross-directory safe_patch + rollback_last works, and safe mode refuses external rollback.
+    let patched = tools
+        .safe_patch(
+            SafePatchArgs {
+                edits: vec![PatchEdit {
+                    path: ext_str.clone(),
+                    old_str: "    1".into(),
+                    new_str: "    42".into(),
+                    expect: Some(1),
+                }],
+                verify: None,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(patched.contains("[SNAPSHOT]"), "{patched}");
+    assert!(fs::read_to_string(&ext_file).unwrap().contains("42"));
+
+    // Safe mode refuses to roll back external absolute snapshot entries.
+    let safe_tools = AgentTools::new(&root, &allowlist).unwrap();
+    let denied_rb = safe_tools.rollback_last(RollbackLastArgs::default()).await;
+    assert!(denied_rb.contains("[ERROR]"), "{denied_rb}");
+
+    // Unrestricted mode restores external file cleanly.
+    let restored = tools.rollback_last(RollbackLastArgs::default()).await;
+    assert!(restored.contains("[RESTORED]"), "{restored}");
+    assert!(fs::read_to_string(&ext_file).unwrap().contains("    1"));
+
+    // git_diff with subpath in external git repo works in unrestricted mode.
+    git(&external, &["init"]);
+    git(&external, &["config", "user.email", "test@example.com"]);
+    git(&external, &["config", "user.name", "Test"]);
+    git(&external, &["add", "lib.rs"]);
+    git(&external, &["commit", "-m", "init"]);
+    fs::write(&ext_file, "pub fn ext_hello() -> i32 {\n    99\n}\n").unwrap();
+    let diff = tools
+        .git_diff(
+            GitDiffArgs {
+                subpath: Some(external.display().to_string()),
+                paths: None,
+                staged: None,
+                base_ref: None,
+                context_lines: None,
+                max_bytes: None,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(diff.contains("+    99"), "{diff}");
+}

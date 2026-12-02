@@ -440,3 +440,86 @@ fn allowlist_enable_delegate_true_exposes_ten_tools() {
     });
     assert_eq!(defs.len(), 10);
 }
+
+#[test]
+fn local_workspace_hot_switch_and_guards() {
+    let srv = TestServer::spawn(true, false);
+    let (status, get_body) = http_request(srv.port, "GET", "/local/workspace", &[], None).unwrap();
+    assert_eq!(status, 200);
+    let ws: Value = serde_json::from_str(&get_body).unwrap();
+    assert_eq!(ws["fs_mode"], "sandbox");
+    assert_eq!(ws["unrestricted_fs"], false);
+
+    // Forwarding header rejected with 403
+    let (s_fwd, _) = http_request(
+        srv.port,
+        "POST",
+        "/local/workspace",
+        &[
+            ("Content-Type", "application/json"),
+            ("X-Forwarded-For", "1.2.3.4"),
+        ],
+        Some("{}"),
+    )
+    .unwrap();
+    assert_eq!(s_fwd, 403);
+
+    // Safe mode rejects switching into directory containing allowlist.toml
+    let allowlist_dir = srv._dir.path();
+    let payload_bad =
+        serde_json::json!({ "root": allowlist_dir.display().to_string() }).to_string();
+    let (s_bad, bad_body) = http_request(
+        srv.port,
+        "POST",
+        "/local/workspace",
+        &[("Content-Type", "application/json")],
+        Some(&payload_bad),
+    )
+    .unwrap();
+    assert_eq!(s_bad, 400, "{bad_body}");
+
+    // Switch to a clean new workspace directory
+    let next_root = srv._dir.path().join("root2");
+    fs::create_dir_all(&next_root).unwrap();
+    fs::write(next_root.join("hello.txt"), "from-root2").unwrap();
+    let payload_ok = serde_json::json!({ "root": next_root.display().to_string() }).to_string();
+    let (s_ok, ok_body) = http_request(
+        srv.port,
+        "POST",
+        "/local/workspace",
+        &[("Content-Type", "application/json")],
+        Some(&payload_ok),
+    )
+    .unwrap();
+    assert_eq!(s_ok, 200, "{ok_body}");
+    let switched: Value = serde_json::from_str(&ok_body).unwrap();
+    assert_eq!(switched["status"], "ok");
+
+    let (_, h_body) = http_request(srv.port, "GET", "/health", &[], None).unwrap();
+    let health: Value = serde_json::from_str(&h_body).unwrap();
+    assert!(
+        health["root"].as_str().unwrap().ends_with("root2"),
+        "{health}"
+    );
+    assert_eq!(health["fs_mode"], "sandbox");
+
+    // Busy guard: active task blocks hot-switching with 409 Conflict
+    let (s_sub, _) = http_request(
+        srv.port,
+        "POST",
+        "/local/tasks",
+        &[("Content-Type", "application/json")],
+        Some(r#"{"prompt":"busy task"}"#),
+    )
+    .unwrap();
+    assert_eq!(s_sub, 200);
+    let (s_busy, busy_body) = http_request(
+        srv.port,
+        "POST",
+        "/local/workspace",
+        &[("Content-Type", "application/json")],
+        Some(&payload_ok),
+    )
+    .unwrap();
+    assert_eq!(s_busy, 409, "{busy_body}");
+}
