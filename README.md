@@ -8,7 +8,7 @@
 
 简体中文 | [English](README.en.md)
 
-> **把 Gemini 网页端变成你的本地 Coding Agent，亦可变成 Antigravity 的原生子代理（Subagent）** —— 零插件、100% 官方原生 MCP 协议。既可直接在 `gemini.google.com` 对话窗口里将 Gemini 网页端作为本地 Coding Agent 读码、改码、编译验证与一键回滚；也可开启闭环委派，把它接入 Antigravity（亦兼容 Claude Code / Cursor）充当执行子代理，把高 Token 的代码探索、跨文件施工与修错循环交给已有 Gemini 网页额度完成。
+> **把 Gemini 网页端变成你的本地 Coding Agent，亦可变成 Antigravity（反重力）的原生子代理（Subagent）** —— 零插件、100% 官方原生 MCP 协议。既可直接在 `gemini.google.com` 对话窗口里将 Gemini 网页端作为本地 Coding Agent 读码、改码、编译验证与一键回滚；也可开启闭环委派，把它接入 Antigravity（反重力，亦兼容 Claude Code / Cursor）充当执行子代理，把高 Token 的代码探索、跨文件施工与修错循环交给已有 Gemini 网页额度完成。
 
 GemLatch（`gemlatch`）是一个单二进制 Rust MCP 网关，通过 **100% 官方原生 Streamable HTTP MCP 协议**将本机代码工作区直接“扣接”到 **Gemini 网页端官方 Custom Apps / Developer Mode**（`gemini.google.com`）——**无需浏览器扩展、不劫持网页 DOM 抓取工具调用，把你已有的 Gemini 网页额度转化为高密度本地研发算力**。默认开箱即可把 Gemini 网页端当成你的本地 **Coding Agent**；开启 `--enable-delegate` 后更进一步提供**本地任务总线 + 纯 Rust 回环 Chrome CDP 闭环委派（`gemlatch delegate`）**，让 Antigravity 一条命令派单给 Gemini 网页端干活（等待期间主代理 `0` Token）并收回 `<= 16 KiB` 精简 JSON 报告。内置默认 8 个受控工具（按需扩展至 11 个）、Rust 与 TypeScript/TSX 代码大纲（`cargo check` 验证仅用于 Rust，其余文本工具对任意文本文件适用）、原子补丁 + 一键即时回滚、**零重启热切工作区**与**可选自由文件系统模式**。
 
@@ -26,7 +26,7 @@ GemLatch（`gemlatch`）是一个单二进制 Rust MCP 网关，通过 **100% �
 
 ---
 
-## 🚀 双核心玩法：本地 Coding Agent & Antigravity 原生子代理
+## 🚀 双核心玩法：本地 Coding Agent & Antigravity（反重力）原生子代理
 
 GemLatch 同时覆盖两种高频研发场景，**一套网关、随时切换**：
 
