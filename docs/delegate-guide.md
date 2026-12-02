@@ -1,6 +1,6 @@
-# GemLatch v0.3 `delegate` 使用指南
+# GemLatch v0.4 `delegate` 使用指南
 
-GemLatch v0.3 新增 **本地任务总线 + 纯 Rust CDP 闭环委派**，让 Antigravity（或任何本地 CLI/IDE Agent）仅负责规划、验收与交付，把高 Token 的读码、改码与编译验证交给已登录的 Gemini Web Custom MCP App 执行。
+GemLatch v0.4 提供 **本地任务总线 + 纯 Rust CDP 闭环委派 + 服务端验收门 + 交叉审查 + 批量队列**，让 Antigravity（或任何本地 CLI/IDE Agent）仅负责规划、验收与交付，把高 Token 的读码、改码与编译修错闭环交给已登录的 Gemini Web Custom MCP App 执行。
 
 ## 1. 启动前提
 
@@ -46,7 +46,21 @@ gemlatch workspace set D:\path\to\another\project --port 3006
 
 # 6. 派单时自动热切工作区（无需重启网关）
 gemlatch delegate --task-file .gemlatch/task.md --workspace D:\path\to\another\project --mention gemlatch --new-chat --format json
+
+# 7. v0.4 模板 + 服务端验收门 + 第二会话交叉审查 + 候选模型回退
+gemlatch delegate --task-file .gemlatch/build.md --template build --acceptance "preset:cargo_check" --acceptance "cargo test --locked" --cross-review --fail-on-review-blocker --web-model "Hydrogen,Pro" --format json
+
+# 8. 顺序执行批量任务队列（全部完成后只唤醒一次）
+gemlatch delegate-batch --batch-file .gemlatch/batch.json --stop-on-error --web-model "Hydrogen,Pro" --format json
 ```
+
+### 2.4 v0.4 核心特性速览
+
+- **任务书模板（`--template recon|build|test|review`）**：由服务端在 `get_pending_task` 中自动注入标准化工具约束与汇报规范。
+- **服务端验收门（`--acceptance` / `--acceptance-note` / `--acceptance-cwd` / `--acceptance-timeout-sec` / `--max-acceptance-retries`）**：`report_task_done` 触发服务端真实执行命令（支持 `preset:<name>`），失败则自动打回 Web 端修错直至通过或耗尽重试上限。
+- **两层汇报（`--max-stdout-bytes` 默认 `3072` + `--report-path`）**：stdout 严格控制在 `<= 3 KB` 内，完整报告自动落盘至 `.mcp-trash/reports/<task_id>.json` 按需读取。
+- **第二会话交叉审查（`--cross-review` / `--review-model` / `--review-timeout-sec` / `--fail-on-review-blocker`）**：任务完成后另开独立只读会话审查 `git diff`，不污染主任务会话；若发现 `BLOCKER` 或 `CHANGES_REQUESTED` 且开启 `--fail-on-review-blocker`，返回退出码 `14`。
+- **批量队列（`gemlatch delegate-batch --batch-file`）**：顺序执行 JSON 清单中的多个独立子任务，支持 `--stop-on-error` 与优先级退出码聚合。
 
 ### 2.3 本机热切工作区与显式 `--unrestricted-fs` 自由模式
 
@@ -60,7 +74,7 @@ gemlatch delegate --task-file .gemlatch/task.md --workspace D:\path\to\another\p
 - **参数优先级**：CLI 参数（`--ui-mode` / `--web-model`） > 环境变量（`GEMLATCH_UI_MODE` / `GEMLATCH_WEB_MODEL`） > 默认不强制（`None`，仅做空白裁剪）。
 - **匹配语义**：
   - `--ui-mode`：忽略大小写的精确匹配（如 `task` / `chat`）。
-  - `--web-model`：按非字母数字分词，要求期望的所有 token 均出现在当前模型选择器文本中（如 `Hydrogen`、`Pro`、`Thinking`）。
+  - `--web-model`：支持逗号分隔或重复传参的候选模型列表（如 `"Hydrogen,Pro"`），按优先级依次匹配；按非字母数字分词，要求期望的所有 token 均出现在当前模型选择器文本中。
 - **执行链路**：`ensure_ui_mode`（`--continue` 续接时若 DOM 切换栏不可见，可回退校验 `delegate-session.json` 中已保存的 `ui_mode`） → `ensure_web_model` → 发送前 `probe_page` 二次复核。
 
 ```powershell
@@ -103,12 +117,19 @@ gemlatch delegate --task-file .gemlatch/task.md --mention gemlatch --ui-mode tas
 
 | 退出码 | 状态 | 含义 |
 | :---: | :--- | :--- |
-| `0` | `completed` / `completed_unreported` | 任务完成，可检查 `git_diff_stat` 与报告验收 |
-| `1` | 本地前置失败 | 网关未启动、未开 `--enable-delegate`、Chrome CDP 不可达或参数错误 |
-| `2` | `failed` | Gemini Web 明确回报任务失败 |
+| `0` | `completed` | 任务完成，可检查 `report_path` 与改动验收 |
+| `1` | `local_error` | 本地参数或脚本前置错误 |
+| `2` | `failed` | Gemini Web 回报失败，或服务端 `--acceptance` 耗尽重试仍未通过 |
 | `3` | `needs_input` | Gemini Web 提出澄清问题（见 `questions` / `web_reply_excerpt`） |
 | `4` | `needs_human` | 登录过期、人机校验或 Allow/Deny 确认卡片超时，需切去 Chrome 人工处理 |
-| `5` | `timed_out` / `cancelled` | 超过 `--timeout-sec` 或被 `Ctrl+C` 取消 |
+| `5` | `timed_out` | 超过 `--timeout-sec` |
+| `6` | `cancelled` | 任务被取消（`task cancel` 或 `Ctrl+C`） |
+| `7` | `completed_unreported` | Web 停止生成但未调用 `report_task_done`，可查看 `web_reply_excerpt` |
+| `10` | `gateway_unreachable` | 网关未启动或未开启 `--enable-delegate` |
+| `11` | `workspace_conflict` | 存在未完成的活跃任务（可传 `--force`）或目标目录位于 `gateway_root` 外 |
+| `12` | `cdp_unavailable` | Chrome CDP 不可达或页面未就绪 |
+| `13` | `gate_mismatch` | 当前 `--ui-mode` 或 `--web-model` 不满足门禁要求 |
+| `14` | `review_rejected` | `--cross-review` 发现 `BLOCKER` / `CHANGES_REQUESTED` 且开启 `--fail-on-review-blocker` |
 
 ## 4. 自定义 DOM 选择器覆盖
 
@@ -135,4 +156,4 @@ model_option = ['[role="menuitemradio"]', 'gem-menu-item', '[data-test-id^="bard
   - Windows PowerShell：[`examples/dispatch-delegate.ps1`](../examples/dispatch-delegate.ps1)
   - Linux / macOS Bash：[`examples/dispatch-delegate.sh`](../examples/dispatch-delegate.sh)
 
-脚本会自动绕过代理检查 `/health`、校验目标目录是否位于 `gateway_root` 内（越界默认 fail-closed）、透传 `--ui-mode` / `--web-model`，并在新对话冷启动超时时自动重试 1 次。
+脚本会自动绕过代理检查 `/health`（不可达返回退出码 `10`）、校验目标目录是否位于 `gateway_root` 内（越界返回退出码 `11`，位于子目录且传了 `-Acceptance` 时自动填充 `--acceptance-cwd`）、透传 `-Template` / `-TaskText` / `-Acceptance` / `-CrossReview` / `-BatchFile` / `--ui-mode` / `--web-model`（默认 `Hydrogen`），并在新对话冷启动超时（退出码 `1` 或 `12`）时自动重试 1 次。

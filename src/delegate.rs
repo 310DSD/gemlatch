@@ -11,17 +11,114 @@ use tempfile::NamedTempFile;
 
 use crate::cdp::{CdpClient, CdpTarget, list_targets, open_tab};
 use crate::gemini_dom::{
-    DomSelectors, PageProbe, ensure_ui_mode, ensure_web_model, parse_sentinel, probe_page,
-    read_last_reply, send_prompt, ui_mode_matches, web_model_matches,
+    DomError, DomSelectors, PageProbe, ensure_ui_mode, ensure_web_model_candidates, parse_sentinel,
+    probe_page, read_last_reply, send_prompt, ui_mode_matches, web_model_matches,
 };
 use crate::guard::truncate_utf8;
-use crate::local_http::{get_json, post_json};
+use crate::local_http::{LocalHttpError, get_json, post_json};
 use crate::sandbox::strip_verbatim_prefix;
-use crate::task_bus::{McpHeartbeat, TaskRecord, TaskStatus};
+use crate::task_bus::{AcceptanceAttempt, McpHeartbeat, TaskRecord, TaskStatus, TaskTemplate};
 
 const GEMINI_APP_URL: &str = "https://gemini.google.com/app";
 const SESSION_REL_PATH: &str = ".mcp-trash/delegate-session.json";
-const MAX_REPORT_BYTES: usize = 16 * 1024;
+pub const MAX_COMPACT_REPORT_BYTES: usize = 3 * 1024;
+const MAX_WEB_EXCERPT_BYTES: usize = 400;
+
+pub const EXIT_COMPLETED: i32 = 0;
+pub const EXIT_LOCAL_ERROR: i32 = 1;
+pub const EXIT_FAILED: i32 = 2;
+pub const EXIT_NEEDS_INPUT: i32 = 3;
+pub const EXIT_NEEDS_HUMAN: i32 = 4;
+pub const EXIT_TIMED_OUT: i32 = 5;
+pub const EXIT_CANCELLED: i32 = 6;
+pub const EXIT_COMPLETED_UNREPORTED: i32 = 7;
+pub const EXIT_GATEWAY_UNREACHABLE: i32 = 10;
+pub const EXIT_WORKSPACE_CONFLICT: i32 = 11;
+pub const EXIT_CDP_UNAVAILABLE: i32 = 12;
+pub const EXIT_GATE_MISMATCH: i32 = 13;
+pub const EXIT_REVIEW_REJECTED: i32 = 14;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DelegateErrorKind {
+    LocalError,
+    GatewayUnreachable,
+    WorkspaceConflict,
+    CdpUnavailable,
+    GateMismatch,
+}
+
+impl DelegateErrorKind {
+    pub fn exit_code(self) -> i32 {
+        match self {
+            Self::LocalError => EXIT_LOCAL_ERROR,
+            Self::GatewayUnreachable => EXIT_GATEWAY_UNREACHABLE,
+            Self::WorkspaceConflict => EXIT_WORKSPACE_CONFLICT,
+            Self::CdpUnavailable => EXIT_CDP_UNAVAILABLE,
+            Self::GateMismatch => EXIT_GATE_MISMATCH,
+        }
+    }
+
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::LocalError => "local_error",
+            Self::GatewayUnreachable => "gateway_unreachable",
+            Self::WorkspaceConflict => "workspace_conflict",
+            Self::CdpUnavailable => "cdp_unavailable",
+            Self::GateMismatch => "gate_mismatch",
+        }
+    }
+}
+
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{message}")]
+pub struct DelegateError {
+    pub kind: DelegateErrorKind,
+    pub message: String,
+}
+
+impl DelegateError {
+    pub fn new(kind: DelegateErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+pub fn parse_web_model_candidates(values: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in values {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty()
+                && !out
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+            {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+    out
+}
+
+pub fn exit_reason_for_code(code: i32) -> &'static str {
+    match code {
+        EXIT_COMPLETED => "completed",
+        EXIT_FAILED => "failed",
+        EXIT_NEEDS_INPUT => "needs_input",
+        EXIT_NEEDS_HUMAN => "needs_human",
+        EXIT_TIMED_OUT => "timed_out",
+        EXIT_CANCELLED => "cancelled",
+        EXIT_COMPLETED_UNREPORTED => "completed_unreported",
+        EXIT_GATEWAY_UNREACHABLE => "gateway_unreachable",
+        EXIT_WORKSPACE_CONFLICT => "workspace_conflict",
+        EXIT_CDP_UNAVAILABLE => "cdp_unavailable",
+        EXIT_GATE_MISMATCH => "gate_mismatch",
+        EXIT_REVIEW_REJECTED => "review_rejected",
+        _ => "local_error",
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputFormat {
@@ -34,13 +131,18 @@ pub struct DelegateOptions {
     pub prompt: String,
     pub constraints: Vec<String>,
     pub acceptance_criteria: Vec<String>,
+    pub acceptance_commands: Vec<String>,
+    pub acceptance_cwd: Option<String>,
+    pub acceptance_timeout_sec: u64,
+    pub max_acceptance_retries: u32,
+    pub template: Option<TaskTemplate>,
     pub context_files: Vec<String>,
     pub review_feedback: Option<String>,
     pub port: u16,
     pub cdp_port: u16,
     pub mention: Option<String>,
     pub ui_mode: Option<String>,
-    pub web_model: Option<String>,
+    pub web_model_candidates: Vec<String>,
     pub continue_chat: bool,
     pub force: bool,
     pub timeout_sec: u64,
@@ -49,6 +151,15 @@ pub struct DelegateOptions {
     pub format: OutputFormat,
     pub selectors_path: Option<PathBuf>,
     pub workspace: Option<PathBuf>,
+    pub report_path: Option<PathBuf>,
+    pub max_stdout_bytes: usize,
+    pub cross_review: bool,
+    pub review_model_candidates: Vec<String>,
+    pub review_timeout_sec: u64,
+    pub fail_on_review_blocker: bool,
+    pub persist_session: bool,
+    pub batch_id: Option<String>,
+    pub batch_index: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -90,10 +201,31 @@ struct TaskEnvelope {
     ledger_summary: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub struct DelegateReport {
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CrossReviewSummary {
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
+    #[serde(default)]
+    pub blocker_count: usize,
+    #[serde(default)]
+    pub warning_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_chat_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_report_path: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FullDelegateReport {
     pub task_id: String,
     pub status: TaskStatus,
+    pub exit_code: i32,
+    pub exit_reason: String,
     pub duration_ms: u64,
     pub mcp_tool_calls: u64,
     pub chat_url: Option<String>,
@@ -101,26 +233,86 @@ pub struct DelegateReport {
     pub ui_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requested_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance_passed: Option<bool>,
+    #[serde(default)]
+    pub acceptance_attempts: u32,
+    #[serde(default)]
+    pub acceptance_summary: Vec<String>,
+    #[serde(default)]
+    pub acceptance_history: Vec<AcceptanceAttempt>,
     pub summary: String,
     pub changed_files: Vec<String>,
     pub verification: Option<String>,
     pub git_diff_stat: String,
     pub ledger_summary: String,
+    #[serde(default)]
+    pub risk_points: Vec<String>,
     pub questions: Vec<String>,
     pub blockers: Vec<String>,
     pub web_reply_excerpt: Option<String>,
     pub action_required: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<CrossReviewSummary>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DelegateReport {
+    pub task_id: String,
+    pub status: TaskStatus,
+    pub exit_code: i32,
+    pub exit_reason: String,
+    pub duration_ms: u64,
+    pub mcp_tool_calls: u64,
+    pub chat_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requested_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance_passed: Option<bool>,
+    #[serde(default)]
+    pub acceptance_attempts: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acceptance_summary: Vec<String>,
+    pub summary: String,
+    pub changed_files: Vec<String>,
+    pub git_diff_stat: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub risk_points: Vec<String>,
+    pub questions: Vec<String>,
+    pub blockers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_reply_excerpt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_required: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<CrossReviewSummary>,
 }
 
 pub fn exit_code_for_status(status: TaskStatus) -> i32 {
     match status {
-        TaskStatus::Completed | TaskStatus::CompletedUnreported => 0,
-        TaskStatus::Failed => 2,
-        TaskStatus::NeedsInput => 3,
-        TaskStatus::NeedsHuman => 4,
-        TaskStatus::TimedOut | TaskStatus::Cancelled => 5,
-        TaskStatus::Pending | TaskStatus::Claimed | TaskStatus::Running => 1,
+        TaskStatus::Completed => EXIT_COMPLETED,
+        TaskStatus::Failed => EXIT_FAILED,
+        TaskStatus::NeedsInput => EXIT_NEEDS_INPUT,
+        TaskStatus::NeedsHuman => EXIT_NEEDS_HUMAN,
+        TaskStatus::TimedOut => EXIT_TIMED_OUT,
+        TaskStatus::Cancelled => EXIT_CANCELLED,
+        TaskStatus::CompletedUnreported => EXIT_COMPLETED_UNREPORTED,
+        TaskStatus::Pending | TaskStatus::Claimed | TaskStatus::Running => EXIT_LOCAL_ERROR,
     }
+}
+
+pub fn exit_reason_for_status(status: TaskStatus) -> &'static str {
+    exit_reason_for_code(exit_code_for_status(status))
 }
 
 pub async fn run_probe_cdp(cdp_port: u16, selectors_path: Option<&Path>) -> i32 {
@@ -226,6 +418,11 @@ pub async fn run_task_submit(
     prompt: &str,
     constraints: Vec<String>,
     acceptance_criteria: Vec<String>,
+    acceptance_commands: Vec<String>,
+    acceptance_cwd: Option<String>,
+    acceptance_timeout_sec: u64,
+    max_acceptance_retries: u32,
+    template: Option<TaskTemplate>,
     context_files: Vec<String>,
     review_feedback: Option<String>,
     force: bool,
@@ -237,6 +434,11 @@ pub async fn run_task_submit(
             "prompt": prompt,
             "constraints": constraints,
             "acceptance_criteria": acceptance_criteria,
+            "acceptance_commands": acceptance_commands,
+            "acceptance_cwd": acceptance_cwd,
+            "acceptance_timeout_sec": acceptance_timeout_sec,
+            "max_acceptance_retries": max_acceptance_retries,
+            "template": template,
             "context_files": context_files,
             "review_feedback": review_feedback,
             "force": force,
@@ -305,58 +507,113 @@ pub async fn run_workspace_set(port: u16, path: &Path) -> i32 {
         }
     }
 }
-pub async fn run_delegate(opts: DelegateOptions) -> i32 {
-    let started = Instant::now();
-    let selectors = match DomSelectors::load_optional(opts.selectors_path.as_deref()) {
-        Ok(s) => s,
-        Err(err) => {
-            eprintln!("gemlatch delegate: {err}");
-            return 1;
+fn classify_http_error(err: &LocalHttpError, context: &str) -> DelegateError {
+    match err {
+        LocalHttpError::HttpStatus { status: 409, body } => DelegateError::new(
+            DelegateErrorKind::WorkspaceConflict,
+            format!("{context}: HTTP 409: {body}"),
+        ),
+        LocalHttpError::HttpStatus { status: 403, body } => DelegateError::new(
+            DelegateErrorKind::GatewayUnreachable,
+            format!("{context}: HTTP 403: {body}"),
+        ),
+        LocalHttpError::HttpStatus { status: 400, body } => DelegateError::new(
+            DelegateErrorKind::LocalError,
+            format!("{context}: HTTP 400: {body}"),
+        ),
+        _ => DelegateError::new(
+            DelegateErrorKind::GatewayUnreachable,
+            format!("{context}: {err}"),
+        ),
+    }
+}
+
+fn classify_dom_error(err: DomError) -> DelegateError {
+    let kind = match &err {
+        DomError::UiModeMismatch { .. }
+        | DomError::ModelMismatch { .. }
+        | DomError::ModelCandidatesMismatch { .. } => DelegateErrorKind::GateMismatch,
+        DomError::Selectors(_) => DelegateErrorKind::LocalError,
+        DomError::Cdp(_) | DomError::InputNotFound | DomError::SendFailed => {
+            DelegateErrorKind::CdpUnavailable
         }
     };
+    DelegateError::new(kind, err.to_string())
+}
+
+pub fn emit_error_json(err: &DelegateError) -> String {
+    serde_json::to_string(&json!({
+        "ok": false,
+        "exit_code": err.kind.exit_code(),
+        "reason": err.kind.reason(),
+        "detail": err.message,
+    }))
+    .unwrap_or_else(|_| "{\"ok\":false,\"exit_code\":1,\"reason\":\"local_error\"}".into())
+}
+
+pub async fn run_delegate(opts: DelegateOptions) -> i32 {
+    let format = opts.format;
+    let max_stdout_bytes = opts.max_stdout_bytes;
+    match execute_delegate_internal(opts).await {
+        Ok(report) => {
+            emit_report(&report, format, max_stdout_bytes);
+            report.exit_code
+        }
+        Err(err) => {
+            eprintln!("gemlatch delegate: {}", err.message);
+            if format == OutputFormat::Json {
+                println!("{}", emit_error_json(&err));
+            }
+            err.kind.exit_code()
+        }
+    }
+}
+
+async fn execute_delegate_internal(opts: DelegateOptions) -> Result<DelegateReport, DelegateError> {
+    let started = Instant::now();
+    let selectors = DomSelectors::load_optional(opts.selectors_path.as_deref())
+        .map_err(|err| DelegateError::new(DelegateErrorKind::LocalError, err.to_string()))?;
 
     let health =
         match get_json::<HealthResponse>(opts.port, "/health", Duration::from_secs(3)).await {
             Ok(h) if h.status == "ok" => h,
             Ok(_) => {
-                eprintln!(
-                    "gemlatch delegate: gateway on port {} is not healthy",
-                    opts.port
-                );
-                return 1;
+                return Err(DelegateError::new(
+                    DelegateErrorKind::GatewayUnreachable,
+                    format!("gateway on port {} is not healthy", opts.port),
+                ));
             }
             Err(err) => {
-                eprintln!(
-                    "gemlatch delegate: cannot reach gateway on 127.0.0.1:{}: {err}",
-                    opts.port
-                );
-                return 1;
+                return Err(DelegateError::new(
+                    DelegateErrorKind::GatewayUnreachable,
+                    format!("cannot reach gateway on 127.0.0.1:{}: {err}", opts.port),
+                ));
             }
         };
     if !health.delegate.unwrap_or(false) {
-        eprintln!(
-            "gemlatch delegate: gateway on port {} has delegate disabled; restart with --enable-delegate",
-            opts.port
-        );
-        return 1;
+        return Err(DelegateError::new(
+            DelegateErrorKind::GatewayUnreachable,
+            format!(
+                "gateway on port {} has delegate disabled; restart with --enable-delegate",
+                opts.port
+            ),
+        ));
     }
     let mut workspace_root = health.root.map(PathBuf::from);
     if let Some(target_ws) = &opts.workspace {
         let canonical_target = match fs::canonicalize(target_ws) {
             Ok(p) if p.is_dir() => strip_verbatim_prefix(p),
             Ok(p) => {
-                eprintln!(
-                    "gemlatch delegate: --workspace is not a directory: {}",
-                    p.display()
-                );
-                return 1;
+                return Err(DelegateError::new(
+                    DelegateErrorKind::LocalError,
+                    format!("--workspace is not a directory: {}", p.display()),
+                ));
             }
             Err(err) => {
-                eprintln!(
-                    "gemlatch delegate: invalid --workspace {}: {err}",
-                    target_ws.display()
-                );
-                return 1;
+                return Err(DelegateError::new(
+                    DelegateErrorKind::LocalError,
+                    format!("invalid --workspace {}: {err}", target_ws.display()),
+                ));
             }
         };
         let current_norm = workspace_root
@@ -389,33 +646,36 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
                     workspace_root = Some(new_root);
                 }
                 Err(err) => {
-                    eprintln!(
-                        "gemlatch delegate: failed to switch workspace to {}: {err}",
-                        canonical_target.display()
-                    );
-                    return 1;
+                    return Err(classify_http_error(
+                        &err,
+                        &format!(
+                            "failed to switch workspace to {}",
+                            canonical_target.display()
+                        ),
+                    ));
                 }
             }
         }
     }
 
-    let targets = match list_targets(opts.cdp_port, Duration::from_secs(3)).await {
-        Ok(t) => t,
-        Err(err) => {
-            eprintln!(
-                "gemlatch delegate: Chrome CDP on 127.0.0.1:{} unavailable ({err}). Launch Chrome with --remote-debugging-port={}",
-                opts.cdp_port, opts.cdp_port
-            );
-            return 1;
-        }
-    };
+    let targets = list_targets(opts.cdp_port, Duration::from_secs(3))
+        .await
+        .map_err(|err| {
+            DelegateError::new(
+                DelegateErrorKind::CdpUnavailable,
+                format!(
+                    "Chrome CDP on 127.0.0.1:{} unavailable ({err}). Launch Chrome with --remote-debugging-port={}",
+                    opts.cdp_port, opts.cdp_port
+                ),
+            )
+        })?;
 
     let mode = if opts.continue_chat {
         "continue"
     } else {
         "new"
     };
-    let submitted = match post_json::<SubmitResponse>(
+    let submitted = post_json::<SubmitResponse>(
         opts.port,
         "/local/tasks",
         &json!({
@@ -423,24 +683,29 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
             "mode": mode,
             "constraints": opts.constraints,
             "acceptance_criteria": opts.acceptance_criteria,
+            "acceptance_commands": opts.acceptance_commands,
+            "acceptance_cwd": opts.acceptance_cwd,
+            "acceptance_timeout_sec": opts.acceptance_timeout_sec,
+            "max_acceptance_retries": opts.max_acceptance_retries,
+            "template": opts.template,
             "context_files": opts.context_files,
             "review_feedback": opts.review_feedback,
+            "batch_id": opts.batch_id,
+            "batch_index": opts.batch_index,
             "force": opts.force,
         }),
         Duration::from_secs(5),
     )
     .await
-    {
-        Ok(s) => s,
-        Err(err) => {
-            eprintln!("gemlatch delegate: failed to submit task: {err}");
-            return 1;
-        }
-    };
+    .map_err(|err| classify_http_error(&err, "failed to submit task"))?;
     let task_id = submitted.task_id;
     let mut last_seq = submitted.seq;
 
-    let session = workspace_root.as_deref().and_then(load_session);
+    let session = if opts.continue_chat {
+        workspace_root.as_deref().and_then(load_session)
+    } else {
+        None
+    };
     let (target, skip_mention) = match select_or_open_tab(
         opts.cdp_port,
         &targets,
@@ -452,21 +717,24 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
         Ok(pair) => pair,
         Err(err) => {
             let _ = cancel_remote(opts.port, &task_id, false).await;
-            eprintln!("gemlatch delegate: {err}");
-            return 1;
+            return Err(DelegateError::new(DelegateErrorKind::CdpUnavailable, err));
         }
     };
     let Some(ws_url) = target.web_socket_debugger_url.as_deref() else {
         let _ = cancel_remote(opts.port, &task_id, false).await;
-        eprintln!("gemlatch delegate: selected Chrome tab has no webSocketDebuggerUrl");
-        return 1;
+        return Err(DelegateError::new(
+            DelegateErrorKind::CdpUnavailable,
+            "selected Chrome tab has no webSocketDebuggerUrl",
+        ));
     };
     let cdp = match CdpClient::connect(ws_url, Duration::from_secs(5)).await {
         Ok(c) => c,
         Err(err) => {
             let _ = cancel_remote(opts.port, &task_id, false).await;
-            eprintln!("gemlatch delegate: CDP connect failed: {err}");
-            return 1;
+            return Err(DelegateError::new(
+                DelegateErrorKind::CdpUnavailable,
+                format!("CDP connect failed: {err}"),
+            ));
         }
     };
 
@@ -502,12 +770,13 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
                     started,
                     Some(current_url),
                     &web_meta,
+                    &opts.web_model_candidates,
                     reason,
                     None,
                     workspace_root.as_deref(),
+                    opts.report_path.as_deref(),
                 );
-                emit_report(&report, opts.format);
-                return exit_code_for_status(TaskStatus::NeedsHuman);
+                return Ok(report);
             }
             let page_loaded = probe.ready_state.is_empty() || probe.ready_state == "complete";
             let fresh_chat_ok =
@@ -521,14 +790,15 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
         }
         if Instant::now() >= ready_deadline {
             let _ = cancel_remote(opts.port, &task_id, false).await;
-            eprintln!("gemlatch delegate: Gemini Web input box did not become ready within 25s");
-            return 1;
+            return Err(DelegateError::new(
+                DelegateErrorKind::CdpUnavailable,
+                "Gemini Web input box did not become ready within 25s",
+            ));
         }
         tokio::time::sleep(Duration::from_millis(400)).await;
     }
 
-    // Hard fail-closed gate for UI mode (e.g. "task") and Web model (e.g. "Hydrogen").
-    // Switch UI mode first, then Web model, then re-verify both right before sending.
+    // Hard fail-closed gate for UI mode (e.g. "task") and Web model candidates.
     if let Some(req_mode) = opts.ui_mode.as_deref() {
         if opts.continue_chat && web_meta.ui_mode.is_none() {
             let saved_mode = session.as_ref().and_then(|s| s.ui_mode.as_deref());
@@ -536,35 +806,35 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
                 web_meta.ui_mode = saved_mode.map(str::to_owned);
             } else {
                 let _ = cancel_remote(opts.port, &task_id, false).await;
-                eprintln!(
-                    "gemlatch delegate: cannot verify required --ui-mode '{req_mode}' on --continue tab (saved session ui_mode: {saved_mode:?}); start a fresh tab with --new-chat"
-                );
-                return 1;
+                return Err(DelegateError::new(
+                    DelegateErrorKind::GateMismatch,
+                    format!(
+                        "cannot verify required --ui-mode '{req_mode}' on --continue tab (saved session ui_mode: {saved_mode:?}); start a fresh tab with --new-chat"
+                    ),
+                ));
             }
         } else {
             match ensure_ui_mode(&cdp, &selectors, req_mode).await {
                 Ok(observed) => web_meta.ui_mode = Some(observed),
                 Err(err) => {
                     let _ = cancel_remote(opts.port, &task_id, false).await;
-                    eprintln!("gemlatch delegate: {err}");
-                    return 1;
+                    return Err(classify_dom_error(err));
                 }
             }
         }
     }
 
-    if let Some(req_model) = opts.web_model.as_deref() {
-        match ensure_web_model(&cdp, &selectors, req_model).await {
+    if !opts.web_model_candidates.is_empty() {
+        match ensure_web_model_candidates(&cdp, &selectors, &opts.web_model_candidates).await {
             Ok(observed) => web_meta.web_model = Some(observed),
             Err(err) => {
                 let _ = cancel_remote(opts.port, &task_id, false).await;
-                eprintln!("gemlatch delegate: {err}");
-                return 1;
+                return Err(classify_dom_error(err));
             }
         }
     }
 
-    if opts.ui_mode.is_some() || opts.web_model.is_some() {
+    if opts.ui_mode.is_some() || !opts.web_model_candidates.is_empty() {
         match probe_page(&cdp, &selectors).await {
             Ok(verify) => {
                 if let Some(req_mode) = opts.ui_mode.as_deref()
@@ -572,21 +842,28 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
                     && !ui_mode_matches(verify.ui_mode.as_deref(), req_mode)
                 {
                     let _ = cancel_remote(opts.port, &task_id, false).await;
-                    eprintln!(
-                        "gemlatch delegate: pre-send verification failed for --ui-mode '{req_mode}' (observed: {:?})",
-                        verify.ui_mode
-                    );
-                    return 1;
+                    return Err(DelegateError::new(
+                        DelegateErrorKind::GateMismatch,
+                        format!(
+                            "pre-send verification failed for --ui-mode '{req_mode}' (observed: {:?})",
+                            verify.ui_mode
+                        ),
+                    ));
                 }
-                if let Some(req_model) = opts.web_model.as_deref()
-                    && !web_model_matches(verify.web_model.as_deref(), req_model)
+                if !opts.web_model_candidates.is_empty()
+                    && !opts
+                        .web_model_candidates
+                        .iter()
+                        .any(|c| web_model_matches(verify.web_model.as_deref(), c))
                 {
                     let _ = cancel_remote(opts.port, &task_id, false).await;
-                    eprintln!(
-                        "gemlatch delegate: pre-send verification failed for --web-model '{req_model}' (observed: {:?})",
-                        verify.web_model
-                    );
-                    return 1;
+                    return Err(DelegateError::new(
+                        DelegateErrorKind::GateMismatch,
+                        format!(
+                            "pre-send verification failed for --web-model {:?} (observed: {:?})",
+                            opts.web_model_candidates, verify.web_model
+                        ),
+                    ));
                 }
                 if verify.ui_mode.is_some() {
                     web_meta.ui_mode = verify.ui_mode;
@@ -598,8 +875,10 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
             }
             Err(err) => {
                 let _ = cancel_remote(opts.port, &task_id, false).await;
-                eprintln!("gemlatch delegate: pre-send verification probe failed: {err}");
-                return 1;
+                return Err(DelegateError::new(
+                    DelegateErrorKind::CdpUnavailable,
+                    format!("pre-send verification probe failed: {err}"),
+                ));
             }
         }
     }
@@ -614,8 +893,10 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
     );
     if let Err(err) = send_prompt(&cdp, &selectors, mention_to_use, &trigger).await {
         let _ = cancel_remote(opts.port, &task_id, false).await;
-        eprintln!("gemlatch delegate: failed to send trigger prompt: {err}");
-        return 1;
+        return Err(DelegateError::new(
+            DelegateErrorKind::CdpUnavailable,
+            format!("failed to send trigger prompt: {err}"),
+        ));
     }
     if let Ok(probe) = probe_page(&cdp, &selectors).await
         && !probe.url.is_empty()
@@ -635,11 +916,13 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
     } else {
         String::new()
     };
-    if let Some(root) = workspace_root.as_deref() {
+    if opts.persist_session
+        && let Some(root) = workspace_root.as_deref()
+    {
         let _ = save_session(root, &session_state);
     }
 
-    watchdog_loop(
+    let mut report = watchdog_loop(
         &opts,
         &cdp,
         &selectors,
@@ -653,7 +936,25 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
         workspace_root.as_deref(),
         started,
     )
-    .await
+    .await;
+
+    if opts.cross_review && report.status == TaskStatus::Completed {
+        let review = run_cross_review(&opts, &report, workspace_root.as_deref()).await;
+        let rejected = opts.fail_on_review_blocker
+            && (review.blocker_count > 0 || review.verdict.as_deref() == Some("CHANGES_REQUESTED"));
+        report.review = Some(review);
+        if rejected {
+            report.exit_code = EXIT_REVIEW_REJECTED;
+            report.exit_reason = "review_rejected".to_owned();
+        }
+        update_persisted_full_report(
+            workspace_root.as_deref(),
+            opts.report_path.as_deref(),
+            &report,
+        );
+    }
+
+    Ok(report)
 }
 
 pub fn is_specific_gemini_chat_url(url: &str) -> bool {
@@ -685,6 +986,7 @@ pub fn is_specific_gemini_chat_url(url: &str) -> bool {
 }
 
 fn maybe_update_session_chat_url(
+    persist_session: bool,
     workspace_root: Option<&Path>,
     session: &mut DelegateSession,
     last_saved_url: &mut String,
@@ -695,13 +997,14 @@ fn maybe_update_session_chat_url(
     }
     session.chat_url = candidate_url.to_owned();
     session.updated_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-    if let Some(root) = workspace_root {
+    if persist_session && let Some(root) = workspace_root {
         let _ = save_session(root, session);
     }
     *last_saved_url = candidate_url.to_owned();
 }
 
 async fn refresh_final_chat_url(
+    persist_session: bool,
     cdp: &CdpClient,
     current_url: &mut String,
     workspace_root: Option<&Path>,
@@ -709,7 +1012,13 @@ async fn refresh_final_chat_url(
     last_saved_url: &mut String,
 ) {
     if is_specific_gemini_chat_url(current_url) {
-        maybe_update_session_chat_url(workspace_root, session, last_saved_url, current_url);
+        maybe_update_session_chat_url(
+            persist_session,
+            workspace_root,
+            session,
+            last_saved_url,
+            current_url,
+        );
         return;
     }
     if let Ok(Ok(val)) = tokio::time::timeout(
@@ -722,7 +1031,13 @@ async fn refresh_final_chat_url(
         && is_specific_gemini_chat_url(fresh_url)
     {
         *current_url = fresh_url.to_owned();
-        maybe_update_session_chat_url(workspace_root, session, last_saved_url, fresh_url);
+        maybe_update_session_chat_url(
+            persist_session,
+            workspace_root,
+            session,
+            last_saved_url,
+            fresh_url,
+        );
     }
 }
 
@@ -740,7 +1055,7 @@ async fn watchdog_loop(
     web_meta: &WebSessionMeta,
     workspace_root: Option<&Path>,
     started: Instant,
-) -> i32 {
+) -> DelegateReport {
     let deadline = Instant::now() + Duration::from_secs(opts.timeout_sec.max(5));
     let mut idle_samples = 0u8;
     let mut last_idle_sample_at: Option<Instant> = None;
@@ -755,6 +1070,7 @@ async fn watchdog_loop(
         let iter_started = Instant::now();
         if Instant::now() >= deadline {
             refresh_final_chat_url(
+                opts.persist_session,
                 cdp,
                 &mut current_url,
                 workspace_root,
@@ -774,19 +1090,19 @@ async fn watchdog_loop(
                 true,
             )
             .await;
-            let report = build_final_report(
+            return build_final_report(
                 task_id,
                 TaskStatus::TimedOut,
                 started,
                 Some(current_url),
                 web_meta,
+                &opts.web_model_candidates,
                 last_envelope.as_ref(),
                 workspace_root,
+                opts.report_path.as_deref(),
                 None,
                 Some("Delegation exceeded --timeout-sec".into()),
             );
-            emit_report(&report, opts.format);
-            return exit_code_for_status(TaskStatus::TimedOut);
         }
 
         let wait_path = format!(
@@ -799,12 +1115,10 @@ async fn watchdog_loop(
         let (wait_res, probe_res) = tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 let _ = cancel_remote(opts.port, task_id, true).await;
-                let report = build_final_report(
+                return build_final_report(
                     task_id, TaskStatus::Cancelled, started, Some(current_url), web_meta,
-                    last_envelope.as_ref(), workspace_root, None, Some("Cancelled by Ctrl+C".into()),
+                    &opts.web_model_candidates, last_envelope.as_ref(), workspace_root, opts.report_path.as_deref(), None, Some("Cancelled by Ctrl+C".into()),
                 );
-                emit_report(&report, opts.format);
-                return exit_code_for_status(TaskStatus::Cancelled);
             }
             pair = async { tokio::join!(wait_fut, probe_fut) } => pair,
         };
@@ -813,6 +1127,7 @@ async fn watchdog_loop(
             *last_seq = env.seq;
             if env.task.status.is_terminal() {
                 refresh_final_chat_url(
+                    opts.persist_session,
                     cdp,
                     &mut current_url,
                     workspace_root,
@@ -821,19 +1136,19 @@ async fn watchdog_loop(
                 )
                 .await;
                 let status = env.task.status;
-                let report = build_final_report(
+                return build_final_report(
                     task_id,
                     status,
                     started,
                     Some(current_url),
                     web_meta,
+                    &opts.web_model_candidates,
                     Some(&env),
                     workspace_root,
+                    opts.report_path.as_deref(),
                     None,
                     None,
                 );
-                emit_report(&report, opts.format);
-                return exit_code_for_status(status);
             }
             last_envelope = Some(env);
         }
@@ -850,7 +1165,13 @@ async fn watchdog_loop(
                 {
                     current_url = probe.url.clone();
                 }
-                maybe_update_session_chat_url(workspace_root, session, last_saved_url, &probe.url);
+                maybe_update_session_chat_url(
+                    opts.persist_session,
+                    workspace_root,
+                    session,
+                    last_saved_url,
+                    &probe.url,
+                );
             }
             if probe.login_redirect || probe.captcha_or_rate_limit {
                 let reason = if probe.login_redirect {
@@ -870,17 +1191,17 @@ async fn watchdog_loop(
                     false,
                 )
                 .await;
-                let report = build_human_report(
+                return build_human_report(
                     task_id,
                     started,
                     Some(current_url),
                     web_meta,
+                    &opts.web_model_candidates,
                     reason,
                     last_envelope.as_ref(),
                     workspace_root,
+                    opts.report_path.as_deref(),
                 );
-                emit_report(&report, opts.format);
-                return exit_code_for_status(TaskStatus::NeedsHuman);
             }
 
             let in_flight = last_envelope
@@ -910,17 +1231,17 @@ async fn watchdog_loop(
                         false,
                     )
                     .await;
-                    let report = build_human_report(
+                    return build_human_report(
                         task_id,
                         started,
                         Some(current_url),
                         web_meta,
+                        &opts.web_model_candidates,
                         reason,
                         last_envelope.as_ref(),
                         workspace_root,
+                        opts.report_path.as_deref(),
                     );
-                    emit_report(&report, opts.format);
-                    return exit_code_for_status(TaskStatus::NeedsHuman);
                 }
                 idle_samples = 0;
                 last_idle_sample_at = None;
@@ -964,6 +1285,7 @@ async fn watchdog_loop(
                 }
                 if nudge_deadline.is_none_or(|d| Instant::now() >= d) {
                     refresh_final_chat_url(
+                        opts.persist_session,
                         cdp,
                         &mut current_url,
                         workspace_root,
@@ -978,10 +1300,11 @@ async fn watchdog_loop(
                         started,
                         Some(current_url),
                         web_meta,
+                        &opts.web_model_candidates,
                         &reply_text,
                         last_envelope.as_ref(),
                         workspace_root,
-                        opts.format,
+                        opts.report_path.as_deref(),
                     )
                     .await;
                 }
@@ -1087,11 +1410,12 @@ async fn finish_with_fallback(
     started: Instant,
     chat_url: Option<String>,
     web_meta: &WebSessionMeta,
+    requested_models: &[String],
     reply_text: &str,
     envelope: Option<&TaskEnvelope>,
     workspace_root: Option<&Path>,
-    format: OutputFormat,
-) -> i32 {
+    report_path_override: Option<&Path>,
+) -> DelegateReport {
     let git_stat = workspace_root
         .map(compute_git_diff_stat)
         .unwrap_or_default();
@@ -1109,32 +1433,27 @@ async fn finish_with_fallback(
             false,
         )
         .await;
-        let report = DelegateReport {
-            task_id: task_id.to_owned(),
+        return assemble_and_persist_reports(
+            task_id,
             status,
-            duration_ms: started.elapsed().as_millis() as u64,
-            mcp_tool_calls: envelope.map_or(0, |e| e.mcp_heartbeat.total_calls_for_task),
+            started,
             chat_url,
-            ui_mode: web_meta.ui_mode.clone(),
-            web_model: web_meta.web_model.clone(),
-            summary: truncate_utf8(&sentinel.summary, 4096, "…"),
-            changed_files: sentinel.changed_files,
-            verification: sentinel.verification,
-            git_diff_stat: truncate_utf8(&git_stat, 3072, "\n[diff stat truncated]"),
-            ledger_summary: truncate_utf8(
-                envelope
-                    .and_then(|e| e.ledger_summary.as_deref())
-                    .unwrap_or(""),
-                1024,
-                "…",
-            ),
-            questions: sentinel.questions,
-            blockers: sentinel.blockers,
-            web_reply_excerpt: Some(truncate_utf8(reply_text, 2048, "…")),
-            action_required: None,
-        };
-        emit_report(&report, format);
-        return exit_code_for_status(status);
+            web_meta,
+            requested_models,
+            envelope,
+            workspace_root,
+            report_path_override,
+            sentinel.summary,
+            sentinel.changed_files,
+            sentinel.verification,
+            git_stat,
+            Vec::new(),
+            sentinel.questions,
+            sentinel.blockers,
+            Some(reply_text.to_owned()),
+            None,
+            false,
+        );
     }
 
     let trimmed = reply_text.trim();
@@ -1162,19 +1481,19 @@ async fn finish_with_fallback(
         false,
     )
     .await;
-    let report = build_final_report(
+    build_final_report(
         task_id,
         status,
         started,
         chat_url,
         web_meta,
+        requested_models,
         envelope,
         workspace_root,
-        Some(truncate_utf8(trimmed, 3072, "…")),
+        report_path_override,
+        Some(trimmed.to_owned()),
         None,
-    );
-    emit_report(&report, format);
-    exit_code_for_status(status)
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1184,8 +1503,10 @@ fn build_final_report(
     started: Instant,
     chat_url: Option<String>,
     web_meta: &WebSessionMeta,
+    requested_models: &[String],
     envelope: Option<&TaskEnvelope>,
     workspace_root: Option<&Path>,
+    report_path_override: Option<&Path>,
     web_reply_excerpt: Option<String>,
     action_required: Option<String>,
 ) -> DelegateReport {
@@ -1193,6 +1514,7 @@ fn build_final_report(
         .map(compute_git_diff_stat)
         .unwrap_or_default();
     let rep = envelope.and_then(|e| e.task.report.as_ref());
+    let raw_summary_empty = rep.is_none_or(|r| r.summary.trim().is_empty());
     let summary = rep.map(|r| r.summary.clone()).unwrap_or_else(|| match status {
         TaskStatus::CompletedUnreported => "Gemini Web finished without calling report_task_done; see web_reply_excerpt and git_diff_stat.".into(),
         TaskStatus::NeedsInput => "Gemini Web asked a clarifying question; see web_reply_excerpt.".into(),
@@ -1200,64 +1522,270 @@ fn build_final_report(
         TaskStatus::Cancelled => "Delegated task was cancelled.".into(),
         _ => format!("Task ended with status {status:?}."),
     });
-    DelegateReport {
-        task_id: task_id.to_owned(),
+    assemble_and_persist_reports(
+        task_id,
         status,
-        duration_ms: started.elapsed().as_millis() as u64,
-        mcp_tool_calls: envelope.map_or(0, |e| e.mcp_heartbeat.total_calls_for_task),
+        started,
         chat_url,
-        ui_mode: web_meta.ui_mode.clone(),
-        web_model: web_meta.web_model.clone(),
-        summary: truncate_utf8(&summary, 4096, "…"),
-        changed_files: rep.map(|r| r.changed_files.clone()).unwrap_or_default(),
-        verification: rep.and_then(|r| r.verification.clone()),
-        git_diff_stat: truncate_utf8(&git_stat, 3072, "\n[diff stat truncated]"),
-        ledger_summary: truncate_utf8(
-            envelope
-                .and_then(|e| e.ledger_summary.as_deref())
-                .unwrap_or(""),
-            1024,
-            "…",
-        ),
-        questions: rep.map(|r| r.questions.clone()).unwrap_or_default(),
-        blockers: rep.map(|r| r.blockers.clone()).unwrap_or_default(),
+        web_meta,
+        requested_models,
+        envelope,
+        workspace_root,
+        report_path_override,
+        summary,
+        rep.map(|r| r.changed_files.clone()).unwrap_or_default(),
+        rep.and_then(|r| r.verification.clone()),
+        git_stat,
+        rep.map(|r| r.risk_points.clone()).unwrap_or_default(),
+        rep.map(|r| r.questions.clone()).unwrap_or_default(),
+        rep.map(|r| r.blockers.clone()).unwrap_or_default(),
         web_reply_excerpt,
         action_required,
-    }
+        raw_summary_empty,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_human_report(
     task_id: &str,
     started: Instant,
     chat_url: Option<String>,
     web_meta: &WebSessionMeta,
+    requested_models: &[String],
     reason: &str,
     envelope: Option<&TaskEnvelope>,
     workspace_root: Option<&Path>,
+    report_path_override: Option<&Path>,
 ) -> DelegateReport {
+    let git_stat = workspace_root
+        .map(compute_git_diff_stat)
+        .unwrap_or_default();
+    assemble_and_persist_reports(
+        task_id,
+        TaskStatus::NeedsHuman,
+        started,
+        chat_url,
+        web_meta,
+        requested_models,
+        envelope,
+        workspace_root,
+        report_path_override,
+        reason.to_owned(),
+        Vec::new(),
+        None,
+        git_stat,
+        Vec::new(),
+        Vec::new(),
+        vec![reason.to_owned()],
+        None,
+        Some(reason.to_owned()),
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_and_persist_reports(
+    task_id: &str,
+    status: TaskStatus,
+    started: Instant,
+    chat_url: Option<String>,
+    web_meta: &WebSessionMeta,
+    requested_models: &[String],
+    envelope: Option<&TaskEnvelope>,
+    workspace_root: Option<&Path>,
+    report_path_override: Option<&Path>,
+    summary: String,
+    changed_files: Vec<String>,
+    verification: Option<String>,
+    git_stat: String,
+    risk_points: Vec<String>,
+    questions: Vec<String>,
+    blockers: Vec<String>,
+    web_reply_excerpt: Option<String>,
+    action_required: Option<String>,
+    allow_compact_excerpt: bool,
+) -> DelegateReport {
+    let exit_code = exit_code_for_status(status);
+    let exit_reason = exit_reason_for_code(exit_code).to_owned();
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let mcp_tool_calls = envelope.map_or(0, |e| e.mcp_heartbeat.total_calls_for_task);
     let ledger_summary = envelope
         .and_then(|e| e.ledger_summary.as_deref())
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_owned();
+    let acceptance_attempts = envelope.map_or(0, |e| e.task.acceptance_attempts);
+    let acceptance_history = envelope
+        .map(|e| e.task.acceptance_history.clone())
+        .unwrap_or_default();
+    let acceptance_passed = if status == TaskStatus::CompletedUnreported
+        && envelope.is_some_and(|e| !e.task.acceptance_commands.is_empty())
+    {
+        Some(false)
+    } else {
+        envelope
+            .and_then(|e| e.task.report.as_ref().and_then(|r| r.acceptance_passed))
+            .or_else(|| acceptance_history.last().map(|a| a.passed))
+    };
+    let acceptance_summary = format_acceptance_summary(&acceptance_history);
+
+    let mut full_report = FullDelegateReport {
+        task_id: task_id.to_owned(),
+        status,
+        exit_code,
+        exit_reason: exit_reason.clone(),
+        duration_ms,
+        mcp_tool_calls,
+        chat_url: chat_url.clone(),
+        ui_mode: web_meta.ui_mode.clone(),
+        web_model: web_meta.web_model.clone(),
+        requested_models: requested_models.to_vec(),
+        report_path: None,
+        acceptance_passed,
+        acceptance_attempts,
+        acceptance_summary: acceptance_summary.clone(),
+        acceptance_history,
+        summary: summary.clone(),
+        changed_files: changed_files.clone(),
+        verification,
+        git_diff_stat: git_stat.clone(),
+        ledger_summary,
+        risk_points: risk_points.clone(),
+        questions: questions.clone(),
+        blockers: blockers.clone(),
+        web_reply_excerpt: web_reply_excerpt.clone(),
+        action_required: action_required.clone(),
+        review: None,
+    };
+    let report_path = write_full_report(&mut full_report, workspace_root, report_path_override);
+
+    let compact_excerpt = if allow_compact_excerpt
+        && matches!(
+            status,
+            TaskStatus::CompletedUnreported | TaskStatus::NeedsInput | TaskStatus::NeedsHuman
+        ) {
+        web_reply_excerpt
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| truncate_utf8(s, MAX_WEB_EXCERPT_BYTES, "…"))
+    } else {
+        None
+    };
+    let compact_requested_models = if requested_models.len() > 1 {
+        requested_models.to_vec()
+    } else {
+        Vec::new()
+    };
+
     DelegateReport {
         task_id: task_id.to_owned(),
-        status: TaskStatus::NeedsHuman,
-        duration_ms: started.elapsed().as_millis() as u64,
-        mcp_tool_calls: envelope.map_or(0, |e| e.mcp_heartbeat.total_calls_for_task),
+        status,
+        exit_code,
+        exit_reason,
+        duration_ms,
+        mcp_tool_calls,
         chat_url,
         ui_mode: web_meta.ui_mode.clone(),
         web_model: web_meta.web_model.clone(),
-        summary: reason.to_owned(),
-        changed_files: Vec::new(),
-        verification: None,
-        git_diff_stat: workspace_root
-            .map(compute_git_diff_stat)
-            .unwrap_or_default(),
-        ledger_summary: truncate_utf8(ledger_summary, 1024, "…"),
-        questions: Vec::new(),
-        blockers: vec![reason.to_owned()],
-        web_reply_excerpt: None,
-        action_required: Some(reason.to_owned()),
+        requested_models: compact_requested_models,
+        report_path,
+        acceptance_passed,
+        acceptance_attempts,
+        acceptance_summary,
+        summary,
+        changed_files,
+        git_diff_stat: git_stat,
+        risk_points,
+        questions,
+        blockers,
+        web_reply_excerpt: compact_excerpt,
+        action_required,
+        review: None,
     }
+}
+
+fn update_persisted_full_report(
+    workspace_root: Option<&Path>,
+    report_path_override: Option<&Path>,
+    compact: &DelegateReport,
+) {
+    let raw_target = match report_path_override {
+        Some(p) if p.is_absolute() => p.to_path_buf(),
+        Some(p) => workspace_root.unwrap_or(Path::new(".")).join(p),
+        None => workspace_root
+            .unwrap_or(Path::new("."))
+            .join(".mcp-trash")
+            .join("reports")
+            .join(format!("{}.json", compact.task_id)),
+    };
+    let Ok(bytes) = fs::read(&raw_target) else {
+        return;
+    };
+    let Ok(mut full) = serde_json::from_slice::<FullDelegateReport>(&bytes) else {
+        return;
+    };
+    full.exit_code = compact.exit_code;
+    full.exit_reason = compact.exit_reason.clone();
+    full.review = compact.review.clone();
+    let _ = write_full_report(&mut full, workspace_root, report_path_override);
+}
+
+fn format_acceptance_summary(history: &[AcceptanceAttempt]) -> Vec<String> {
+    let Some(last) = history.last() else {
+        return Vec::new();
+    };
+    last.results
+        .iter()
+        .map(|r| {
+            let verdict = if r.passed { "PASS" } else { "FAIL" };
+            let detail = if r.timed_out {
+                "timeout".to_owned()
+            } else if let Some(code) = r.exit_code {
+                format!("exit={code}")
+            } else {
+                "exit=none".to_owned()
+            };
+            format!("{} => {verdict} ({detail}, {}ms)", r.command, r.duration_ms)
+        })
+        .collect()
+}
+
+fn write_full_report(
+    report: &mut FullDelegateReport,
+    workspace_root: Option<&Path>,
+    override_path: Option<&Path>,
+) -> Option<String> {
+    let raw_target = match override_path {
+        Some(p) if p.is_absolute() => p.to_path_buf(),
+        Some(p) => workspace_root.unwrap_or(Path::new(".")).join(p),
+        None => workspace_root
+            .unwrap_or(Path::new("."))
+            .join(".mcp-trash")
+            .join("reports")
+            .join(format!("{}.json", report.task_id)),
+    };
+    let parent = raw_target.parent()?;
+    if fs::create_dir_all(parent).is_err() {
+        return None;
+    }
+    let abs_target = fs::canonicalize(parent)
+        .ok()
+        .and_then(|p| raw_target.file_name().map(|name| p.join(name)))
+        .unwrap_or_else(|| raw_target.clone());
+    let display_path = strip_verbatim_prefix(&abs_target).display().to_string();
+    report.report_path = Some(display_path.clone());
+    let Ok(bytes) = serde_json::to_vec_pretty(report) else {
+        return None;
+    };
+    let Ok(mut temp) = NamedTempFile::new_in(parent) else {
+        return None;
+    };
+    if temp.write_all(&bytes).is_err() || temp.as_file().sync_all().is_err() {
+        return None;
+    }
+    if temp.persist(&abs_target).is_err() {
+        return None;
+    }
+    Some(display_path)
 }
 
 pub fn serialize_bounded_json(report: &DelegateReport, max_bytes: usize) -> String {
@@ -1272,13 +1800,30 @@ pub fn serialize_bounded_json(report: &DelegateReport, max_bytes: usize) -> Stri
     {
         return compact;
     }
-    for cap in [2048usize, 512, 128, 0] {
-        if let Some(ref mut excerpt) = trimmed.web_reply_excerpt {
-            *excerpt = truncate_utf8(excerpt, cap, "…");
+    if let Some(ref mut excerpt) = trimmed.web_reply_excerpt {
+        *excerpt = truncate_utf8(excerpt, MAX_WEB_EXCERPT_BYTES, "…");
+    }
+    for cap in [1024usize, 512, 256, 128, 64, 0] {
+        if cap == 0 {
+            trimmed.web_reply_excerpt = None;
+            if let Some(ref mut rev) = trimmed.review {
+                rev.summary = None;
+            }
+        } else {
+            if let Some(ref mut excerpt) = trimmed.web_reply_excerpt {
+                *excerpt = truncate_utf8(excerpt, cap.min(MAX_WEB_EXCERPT_BYTES), "…");
+            }
+            if let Some(ref mut rev) = trimmed.review
+                && let Some(ref mut rev_sum) = rev.summary
+            {
+                *rev_sum = truncate_utf8(rev_sum, cap.min(256), "…");
+            }
         }
         trimmed.git_diff_stat = truncate_utf8(&trimmed.git_diff_stat, cap, "…");
-        trimmed.ledger_summary = truncate_utf8(&trimmed.ledger_summary, cap.min(512), "…");
-        trimmed.summary = truncate_utf8(&trimmed.summary, cap.max(256), "…");
+        trimmed.summary = truncate_utf8(&trimmed.summary, cap.max(128), "…");
+        if let Some(ref mut action) = trimmed.action_required {
+            *action = truncate_utf8(action, cap.max(64), "…");
+        }
         if let Ok(compact) = serde_json::to_string(&trimmed)
             && compact.len() <= max_bytes
         {
@@ -1287,22 +1832,72 @@ pub fn serialize_bounded_json(report: &DelegateReport, max_bytes: usize) -> Stri
     }
     trimmed.web_reply_excerpt = None;
     trimmed.git_diff_stat.clear();
-    trimmed.ledger_summary.clear();
-    trimmed.changed_files.truncate(16);
+    trimmed.changed_files.truncate(8);
+    trimmed.acceptance_summary.truncate(4);
+    trimmed.risk_points.truncate(4);
     trimmed.questions.truncate(4);
     trimmed.blockers.truncate(4);
-    trimmed.summary = truncate_utf8(&trimmed.summary, 256, "…");
+    trimmed.requested_models.clear();
+    if let Some(ref mut rev) = trimmed.review {
+        rev.summary = None;
+        rev.review_chat_url = None;
+        rev.review_report_path = None;
+    }
+    trimmed.summary = truncate_utf8(&trimmed.summary, 128, "…");
+    if let Ok(compact) = serde_json::to_string(&trimmed)
+        && compact.len() <= max_bytes
+    {
+        return compact;
+    }
+    trimmed.changed_files.clear();
+    trimmed.acceptance_summary.clear();
+    trimmed.risk_points.clear();
+    trimmed.questions.clear();
+    trimmed.blockers.clear();
+    trimmed.action_required = None;
+    trimmed.chat_url = None;
+    trimmed.ui_mode = None;
+    trimmed.web_model = None;
+    for sum_cap in [128usize, 64, 32, 0] {
+        trimmed.summary = if sum_cap == 0 {
+            String::new()
+        } else {
+            truncate_utf8(&trimmed.summary, sum_cap, "…")
+        };
+        if let Ok(compact) = serde_json::to_string(&trimmed)
+            && compact.len() <= max_bytes
+        {
+            return compact;
+        }
+    }
+    trimmed.review = None;
     serde_json::to_string(&trimmed).unwrap_or_else(|_| "{}".into())
 }
 
-fn emit_report(report: &DelegateReport, format: OutputFormat) {
+fn emit_report(report: &DelegateReport, format: OutputFormat, max_stdout_bytes: usize) {
     match format {
-        OutputFormat::Json => println!("{}", serialize_bounded_json(report, MAX_REPORT_BYTES)),
+        OutputFormat::Json => {
+            println!("{}", serialize_bounded_json(report, max_stdout_bytes));
+        }
         OutputFormat::Markdown => {
             let mut out = format!(
-                "## GemLatch Delegate Report (`{}`)\n- **Status**: `{:?}`\n- **Duration**: {} ms\n- **MCP calls**: {}\n",
-                report.task_id, report.status, report.duration_ms, report.mcp_tool_calls
+                "## GemLatch Delegate Report (`{}`)\n- **Status**: `{:?}` (exit={})\n- **Duration**: {} ms\n- **MCP calls**: {}\n",
+                report.task_id,
+                report.status,
+                report.exit_code,
+                report.duration_ms,
+                report.mcp_tool_calls
             );
+            if let Some(path) = &report.report_path {
+                out.push_str(&format!("- **Full Report**: `{path}`\n"));
+            }
+            if let Some(passed) = report.acceptance_passed {
+                out.push_str(&format!(
+                    "- **Acceptance**: {} (attempts: {})\n",
+                    if passed { "PASS" } else { "FAIL" },
+                    report.acceptance_attempts
+                ));
+            }
             if let Some(url) = &report.chat_url {
                 out.push_str(&format!("- **Chat**: {url}\n"));
             }
@@ -1312,9 +1907,18 @@ fn emit_report(report: &DelegateReport, format: OutputFormat) {
             if let Some(model) = &report.web_model {
                 out.push_str(&format!("- **Web Model**: `{model}`\n"));
             }
+            if !report.acceptance_summary.is_empty() {
+                out.push_str("\n### Acceptance Summary\n");
+                for item in &report.acceptance_summary {
+                    out.push_str(&format!("- {item}\n"));
+                }
+            }
             out.push_str(&format!("\n### Summary\n{}\n", report.summary));
-            if let Some(v) = &report.verification {
-                out.push_str(&format!("\n### Verification\n{v}\n"));
+            if !report.risk_points.is_empty() {
+                out.push_str("\n### Risk Points\n");
+                for r in &report.risk_points {
+                    out.push_str(&format!("- {r}\n"));
+                }
             }
             if !report.git_diff_stat.trim().is_empty() {
                 out.push_str(&format!(
@@ -1325,7 +1929,7 @@ fn emit_report(report: &DelegateReport, format: OutputFormat) {
             if let Some(action) = &report.action_required {
                 out.push_str(&format!("\n### Action Required\n{action}\n"));
             }
-            println!("{}", truncate_utf8(&out, MAX_REPORT_BYTES, "\n[truncated]"));
+            println!("{}", truncate_utf8(&out, max_stdout_bytes, "\n[truncated]"));
         }
     }
 }
@@ -1348,6 +1952,787 @@ fn compute_git_diff_stat(root: &Path) -> String {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
         _ => String::new(),
     }
+}
+
+fn has_workspace_git_diff(root: &Path) -> bool {
+    if !compute_git_diff_stat(root).trim().is_empty() {
+        return true;
+    }
+    let output = std::process::Command::new("git")
+        .current_dir(strip_verbatim_prefix(root))
+        .args([
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--stat",
+            "--",
+            ".",
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output();
+    output.ok().is_some_and(|out| {
+        out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
+    })
+}
+
+pub fn parse_review_findings(text: &str) -> (Option<String>, usize, usize) {
+    let upper = text.to_ascii_uppercase();
+    let blocker_count = upper.matches("[BLOCKER]").count();
+    let warning_count = upper.matches("[WARNING]").count();
+    let mut verdict = None;
+    for line in upper.lines().rev() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("VERDICT:") {
+            let token = rest.split_whitespace().next().unwrap_or("");
+            if matches!(token, "APPROVE" | "CHANGES_REQUESTED" | "COMMENT") {
+                verdict = Some(token.to_owned());
+                break;
+            }
+        }
+    }
+    if verdict.is_none() {
+        if upper.contains("CHANGES_REQUESTED") {
+            verdict = Some("CHANGES_REQUESTED".into());
+        } else if upper.contains("VERDICT: APPROVE") || upper.contains("APPROVE") {
+            verdict = Some("APPROVE".into());
+        } else if upper.contains("COMMENT") {
+            verdict = Some("COMMENT".into());
+        }
+    }
+    (verdict, blocker_count, warning_count)
+}
+
+async fn run_cross_review(
+    primary_opts: &DelegateOptions,
+    primary_report: &DelegateReport,
+    workspace_root: Option<&Path>,
+) -> CrossReviewSummary {
+    let has_git_diff = workspace_root.is_some_and(has_workspace_git_diff);
+    if primary_report.changed_files.is_empty() && !has_git_diff {
+        return CrossReviewSummary {
+            status: "skipped_no_changes".into(),
+            verdict: None,
+            blocker_count: 0,
+            warning_count: 0,
+            summary: Some("Skipped cross-review: no changed_files or workspace git diff.".into()),
+            review_task_id: None,
+            review_chat_url: None,
+            review_report_path: None,
+        };
+    }
+
+    let review_models = if primary_opts.review_model_candidates.is_empty() {
+        primary_opts.web_model_candidates.clone()
+    } else {
+        primary_opts.review_model_candidates.clone()
+    };
+    let goal_excerpt = truncate_utf8(&primary_opts.prompt, 1200, "\n[truncated]");
+    let constraints_text = if primary_opts.constraints.is_empty() {
+        "(none)".into()
+    } else {
+        primary_opts.constraints.join("; ")
+    };
+    let files_text = if primary_report.changed_files.is_empty() {
+        "(see git_diff)".into()
+    } else {
+        primary_report.changed_files.join(", ")
+    };
+    let acceptance_text = if primary_report.acceptance_summary.is_empty() {
+        format!("{:?}", primary_report.acceptance_passed)
+    } else {
+        primary_report.acceptance_summary.join("; ")
+    };
+    let review_prompt = format!(
+        "Perform an independent read-only cross-review of the primary task changes.\n\n\
+         Primary task goal:\n{goal_excerpt}\n\n\
+         Constraints: {constraints_text}\n\
+         Reported changed_files: {files_text}\n\
+         Acceptance result: {acceptance_text}\n\n\
+         Instructions:\n\
+         - Use ONLY read-only tools (`git_diff`, `batch_read`, `code_search`, `code_outline`) to inspect the real diff.\n\
+         - Categorize every finding with `[BLOCKER]`, `[WARNING]`, or `[NIT]`.\n\
+         - In your `report_task_done` `summary`, include an explicit `VERDICT: APPROVE`, `VERDICT: CHANGES_REQUESTED`, or `VERDICT: COMMENT`.\n\
+         - Call `report_task_done` when finished."
+    );
+
+    let review_opts = DelegateOptions {
+        prompt: review_prompt,
+        constraints: vec![
+            "Strictly read-only review: do NOT modify files or run mutating commands.".into(),
+        ],
+        acceptance_criteria: vec![],
+        acceptance_commands: vec![],
+        acceptance_cwd: None,
+        acceptance_timeout_sec: primary_opts.acceptance_timeout_sec,
+        max_acceptance_retries: 1,
+        template: Some(TaskTemplate::Review),
+        context_files: primary_report.changed_files.clone(),
+        review_feedback: None,
+        port: primary_opts.port,
+        cdp_port: primary_opts.cdp_port,
+        mention: primary_opts.mention.clone(),
+        ui_mode: primary_opts.ui_mode.clone(),
+        web_model_candidates: review_models,
+        continue_chat: false,
+        force: false,
+        timeout_sec: primary_opts.review_timeout_sec.max(10),
+        approval_timeout_sec: primary_opts.approval_timeout_sec,
+        nudge_once: primary_opts.nudge_once,
+        format: primary_opts.format,
+        selectors_path: primary_opts.selectors_path.clone(),
+        workspace: primary_opts.workspace.clone(),
+        report_path: None,
+        max_stdout_bytes: primary_opts.max_stdout_bytes,
+        cross_review: false,
+        review_model_candidates: vec![],
+        review_timeout_sec: primary_opts.review_timeout_sec,
+        fail_on_review_blocker: false,
+        persist_session: false,
+        batch_id: primary_opts.batch_id.clone(),
+        batch_index: primary_opts.batch_index,
+    };
+
+    match Box::pin(execute_delegate_internal(review_opts)).await {
+        Ok(rev) => {
+            let combined_text = format!("{}\n{}", rev.summary, rev.blockers.join("\n"));
+            let (verdict, blocker_count, warning_count) = parse_review_findings(&combined_text);
+            CrossReviewSummary {
+                status: rev.exit_reason,
+                verdict,
+                blocker_count,
+                warning_count,
+                summary: Some(truncate_utf8(&rev.summary, 600, "…")),
+                review_task_id: Some(rev.task_id),
+                review_chat_url: rev.chat_url,
+                review_report_path: rev.report_path,
+            }
+        }
+        Err(err) => CrossReviewSummary {
+            status: err.kind.reason().into(),
+            verdict: None,
+            blocker_count: 0,
+            warning_count: 0,
+            summary: Some(truncate_utf8(&err.message, 400, "…")),
+            review_task_id: None,
+            review_chat_url: None,
+            review_report_path: None,
+        },
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum StringOrVec {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl StringOrVec {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::One(s) => vec![s],
+            Self::Many(v) => v,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct BatchDefaults {
+    pub workspace: Option<PathBuf>,
+    pub ui_mode: Option<String>,
+    pub web_model: Option<StringOrVec>,
+    pub mention: Option<String>,
+    pub timeout_sec: Option<u64>,
+    pub approval_timeout_sec: Option<u64>,
+    pub acceptance_timeout_sec: Option<u64>,
+    pub max_acceptance_retries: Option<u32>,
+    pub cross_review: Option<bool>,
+    pub review_model: Option<StringOrVec>,
+    pub review_timeout_sec: Option<u64>,
+    pub fail_on_review_blocker: Option<bool>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct BatchTaskItem {
+    pub id: Option<String>,
+    pub prompt: Option<String>,
+    pub task_file: Option<PathBuf>,
+    pub template: Option<TaskTemplate>,
+    pub mode: Option<String>,
+    pub workspace: Option<PathBuf>,
+    #[serde(default, alias = "constraints")]
+    pub constraint: Vec<String>,
+    #[serde(default, alias = "acceptance_commands")]
+    pub acceptance: Vec<String>,
+    #[serde(default, alias = "acceptance_criteria")]
+    pub acceptance_note: Vec<String>,
+    pub acceptance_cwd: Option<String>,
+    pub acceptance_timeout_sec: Option<u64>,
+    pub max_acceptance_retries: Option<u32>,
+    pub timeout_sec: Option<u64>,
+    pub web_model: Option<StringOrVec>,
+    pub ui_mode: Option<String>,
+    pub cross_review: Option<bool>,
+    pub fail_on_review_blocker: Option<bool>,
+    pub continue_on_error: Option<bool>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct BatchManifest {
+    pub batch_id: Option<String>,
+    pub stop_on_error: Option<bool>,
+    #[serde(default)]
+    pub defaults: BatchDefaults,
+    pub tasks: Vec<BatchTaskItem>,
+}
+
+#[derive(Clone, Debug)]
+pub struct BatchCliOptions {
+    pub batch_file: PathBuf,
+    pub port: u16,
+    pub cdp_port: u16,
+    pub mention: Option<String>,
+    pub ui_mode: Option<String>,
+    pub web_model_candidates: Vec<String>,
+    pub stop_on_error: bool,
+    pub max_stdout_bytes: usize,
+    pub report_path: Option<PathBuf>,
+    pub format: OutputFormat,
+    pub selectors_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BatchItemCompact {
+    pub id: String,
+    pub index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    pub status: String,
+    pub exit_code: i32,
+    pub exit_reason: String,
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BatchDelegateReport {
+    pub batch_id: String,
+    pub status: String,
+    pub exit_code: i32,
+    pub exit_reason: String,
+    pub total: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_path: Option<String>,
+    pub items: Vec<BatchItemCompact>,
+}
+
+fn generate_batch_id() -> String {
+    let mut bytes = [0u8; 3];
+    rand::fill(&mut bytes);
+    format!(
+        "batch_{}_{:02x}{:02x}{:02x}",
+        Utc::now().format("%Y%m%d_%H%M%S"),
+        bytes[0],
+        bytes[1],
+        bytes[2]
+    )
+}
+
+pub fn batch_exit_code_priority(code: i32) -> u8 {
+    match code {
+        EXIT_NEEDS_HUMAN => 12,
+        EXIT_GATEWAY_UNREACHABLE => 11,
+        EXIT_CDP_UNAVAILABLE => 10,
+        EXIT_GATE_MISMATCH => 9,
+        EXIT_WORKSPACE_CONFLICT => 8,
+        EXIT_REVIEW_REJECTED => 7,
+        EXIT_FAILED => 6,
+        EXIT_TIMED_OUT => 5,
+        EXIT_NEEDS_INPUT => 4,
+        EXIT_COMPLETED_UNREPORTED => 3,
+        EXIT_CANCELLED => 2,
+        EXIT_COMPLETED => 0,
+        _ => 1,
+    }
+}
+
+pub fn aggregate_batch_exit_code(codes: &[i32]) -> i32 {
+    codes
+        .iter()
+        .copied()
+        .filter(|&c| c != EXIT_COMPLETED)
+        .max_by_key(|&c| batch_exit_code_priority(c))
+        .unwrap_or(EXIT_COMPLETED)
+}
+
+fn is_blocking_batch_exit(code: i32) -> bool {
+    matches!(
+        code,
+        EXIT_NEEDS_HUMAN | EXIT_GATEWAY_UNREACHABLE | EXIT_CDP_UNAVAILABLE
+    )
+}
+
+pub fn serialize_bounded_batch_json(report: &BatchDelegateReport, max_bytes: usize) -> String {
+    if let Ok(pretty) = serde_json::to_string_pretty(report)
+        && pretty.len() <= max_bytes
+    {
+        return pretty;
+    }
+    let mut trimmed = report.clone();
+    if let Ok(compact) = serde_json::to_string(&trimmed)
+        && compact.len() <= max_bytes
+    {
+        return compact;
+    }
+    for cap in [128usize, 48, 0] {
+        for item in &mut trimmed.items {
+            if cap == 0 {
+                item.summary = None;
+            } else if let Some(ref mut s) = item.summary {
+                *s = truncate_utf8(s, cap, "…");
+            }
+        }
+        if let Ok(compact) = serde_json::to_string(&trimmed)
+            && compact.len() <= max_bytes
+        {
+            return compact;
+        }
+    }
+    for item in &mut trimmed.items {
+        item.report_path = None;
+    }
+    if let Ok(compact) = serde_json::to_string(&trimmed)
+        && compact.len() <= max_bytes
+    {
+        return compact;
+    }
+    while trimmed.items.len() > 1 {
+        trimmed.items.pop();
+        if let Ok(compact) = serde_json::to_string(&trimmed)
+            && compact.len() <= max_bytes
+        {
+            return compact;
+        }
+    }
+    trimmed.items.clear();
+    serde_json::to_string(&trimmed).unwrap_or_else(|_| "{}".into())
+}
+
+fn write_batch_report(
+    report: &mut BatchDelegateReport,
+    workspace_root: Option<&Path>,
+    override_path: Option<&Path>,
+) -> Option<String> {
+    let raw_target = match override_path {
+        Some(p) if p.is_absolute() => p.to_path_buf(),
+        Some(p) => workspace_root.unwrap_or(Path::new(".")).join(p),
+        None => workspace_root
+            .unwrap_or(Path::new("."))
+            .join(".mcp-trash")
+            .join("reports")
+            .join(format!("{}.json", report.batch_id)),
+    };
+    let parent = raw_target.parent()?;
+    if fs::create_dir_all(parent).is_err() {
+        return None;
+    }
+    let abs_target = fs::canonicalize(parent)
+        .ok()
+        .and_then(|p| raw_target.file_name().map(|name| p.join(name)))
+        .unwrap_or_else(|| raw_target.clone());
+    let display_path = strip_verbatim_prefix(&abs_target).display().to_string();
+    report.report_path = Some(display_path.clone());
+    let Ok(bytes) = serde_json::to_vec_pretty(report) else {
+        return None;
+    };
+    let Ok(mut temp) = NamedTempFile::new_in(parent) else {
+        return None;
+    };
+    if temp.write_all(&bytes).is_err() || temp.as_file().sync_all().is_err() {
+        return None;
+    }
+    if temp.persist(&abs_target).is_err() {
+        return None;
+    }
+    Some(display_path)
+}
+
+pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
+    let started = Instant::now();
+    let raw = match fs::read_to_string(&cli.batch_file) {
+        Ok(s) => s,
+        Err(err) => {
+            let de = DelegateError::new(
+                DelegateErrorKind::LocalError,
+                format!(
+                    "failed to read batch file {}: {err}",
+                    cli.batch_file.display()
+                ),
+            );
+            eprintln!("gemlatch delegate-batch: {}", de.message);
+            if cli.format == OutputFormat::Json {
+                println!("{}", emit_error_json(&de));
+            }
+            return EXIT_LOCAL_ERROR;
+        }
+    };
+    let manifest: BatchManifest = match serde_json::from_str(&raw) {
+        Ok(m) => m,
+        Err(err) => {
+            let de = DelegateError::new(
+                DelegateErrorKind::LocalError,
+                format!("invalid batch manifest JSON: {err}"),
+            );
+            eprintln!("gemlatch delegate-batch: {}", de.message);
+            if cli.format == OutputFormat::Json {
+                println!("{}", emit_error_json(&de));
+            }
+            return EXIT_LOCAL_ERROR;
+        }
+    };
+    if manifest.tasks.is_empty() {
+        let de = DelegateError::new(
+            DelegateErrorKind::LocalError,
+            "batch manifest must contain at least one task",
+        );
+        eprintln!("gemlatch delegate-batch: {}", de.message);
+        if cli.format == OutputFormat::Json {
+            println!("{}", emit_error_json(&de));
+        }
+        return EXIT_LOCAL_ERROR;
+    }
+
+    let manifest_dir = cli
+        .batch_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut resolved_prompts = Vec::with_capacity(manifest.tasks.len());
+    for (idx, item) in manifest.tasks.iter().enumerate() {
+        let item_label = item
+            .id
+            .clone()
+            .unwrap_or_else(|| format!("item_{}", idx + 1));
+        if let Some(mode) = item.mode.as_deref()
+            && !matches!(mode, "new" | "continue")
+        {
+            let de = DelegateError::new(
+                DelegateErrorKind::LocalError,
+                format!("task '{item_label}' has unsupported mode '{mode}'"),
+            );
+            eprintln!("gemlatch delegate-batch: {}", de.message);
+            if cli.format == OutputFormat::Json {
+                println!("{}", emit_error_json(&de));
+            }
+            return EXIT_LOCAL_ERROR;
+        }
+        let prompt = match (&item.prompt, &item.task_file) {
+            (Some(p), None) if !p.trim().is_empty() => p.clone(),
+            (None, Some(tf)) => {
+                let path = if tf.is_absolute() {
+                    tf.clone()
+                } else {
+                    manifest_dir.join(tf)
+                };
+                match fs::read_to_string(&path) {
+                    Ok(content) if !content.trim().is_empty() => content,
+                    Ok(_) => {
+                        let de = DelegateError::new(
+                            DelegateErrorKind::LocalError,
+                            format!("task '{item_label}' task_file {} is empty", path.display()),
+                        );
+                        eprintln!("gemlatch delegate-batch: {}", de.message);
+                        if cli.format == OutputFormat::Json {
+                            println!("{}", emit_error_json(&de));
+                        }
+                        return EXIT_LOCAL_ERROR;
+                    }
+                    Err(err) => {
+                        let de = DelegateError::new(
+                            DelegateErrorKind::LocalError,
+                            format!(
+                                "task '{item_label}' cannot read task_file {}: {err}",
+                                path.display()
+                            ),
+                        );
+                        eprintln!("gemlatch delegate-batch: {}", de.message);
+                        if cli.format == OutputFormat::Json {
+                            println!("{}", emit_error_json(&de));
+                        }
+                        return EXIT_LOCAL_ERROR;
+                    }
+                }
+            }
+            _ => {
+                let de = DelegateError::new(
+                    DelegateErrorKind::LocalError,
+                    format!(
+                        "task '{item_label}' must specify either non-empty prompt or task_file"
+                    ),
+                );
+                eprintln!("gemlatch delegate-batch: {}", de.message);
+                if cli.format == OutputFormat::Json {
+                    println!("{}", emit_error_json(&de));
+                }
+                return EXIT_LOCAL_ERROR;
+            }
+        };
+        resolved_prompts.push(prompt);
+    }
+
+    let batch_id = manifest
+        .batch_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(generate_batch_id);
+    let global_stop_on_error = cli.stop_on_error || manifest.stop_on_error.unwrap_or(false);
+
+    let health_root = get_json::<HealthResponse>(cli.port, "/health", Duration::from_secs(2))
+        .await
+        .ok()
+        .and_then(|h| h.root)
+        .map(PathBuf::from);
+    let report_workspace_root = manifest.defaults.workspace.clone().or(health_root);
+
+    let default_models = if !cli.web_model_candidates.is_empty() {
+        cli.web_model_candidates.clone()
+    } else if let Some(m) = manifest.defaults.web_model.clone() {
+        parse_web_model_candidates(&m.into_vec())
+    } else {
+        Vec::new()
+    };
+    let default_review_models = manifest
+        .defaults
+        .review_model
+        .clone()
+        .map(|m| parse_web_model_candidates(&m.into_vec()))
+        .unwrap_or_default();
+
+    let mut items_out: Vec<BatchItemCompact> = Vec::with_capacity(manifest.tasks.len());
+    let mut error_codes: Vec<i32> = Vec::new();
+    let mut abort_reason: Option<String> = None;
+
+    for (idx, (item, prompt)) in manifest.tasks.into_iter().zip(resolved_prompts).enumerate() {
+        let item_id = item
+            .id
+            .clone()
+            .unwrap_or_else(|| format!("item_{}", idx + 1));
+        if let Some(ref reason) = abort_reason {
+            items_out.push(BatchItemCompact {
+                id: item_id,
+                index: idx,
+                task_id: None,
+                status: "skipped".into(),
+                exit_code: EXIT_LOCAL_ERROR,
+                exit_reason: "skipped".into(),
+                duration_ms: 0,
+                report_path: None,
+                summary: Some(reason.clone()),
+            });
+            continue;
+        }
+
+        let item_models = item
+            .web_model
+            .clone()
+            .map(|m| parse_web_model_candidates(&m.into_vec()))
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| default_models.clone());
+        let continue_chat = item.mode.as_deref() == Some("continue");
+        let item_opts = DelegateOptions {
+            prompt,
+            constraints: item.constraint,
+            acceptance_criteria: item.acceptance_note,
+            acceptance_commands: item.acceptance,
+            acceptance_cwd: item.acceptance_cwd,
+            acceptance_timeout_sec: item
+                .acceptance_timeout_sec
+                .or(manifest.defaults.acceptance_timeout_sec)
+                .unwrap_or(180),
+            max_acceptance_retries: item
+                .max_acceptance_retries
+                .or(manifest.defaults.max_acceptance_retries)
+                .unwrap_or(3),
+            template: item.template,
+            context_files: vec![],
+            review_feedback: None,
+            port: cli.port,
+            cdp_port: cli.cdp_port,
+            mention: cli
+                .mention
+                .clone()
+                .or_else(|| manifest.defaults.mention.clone()),
+            ui_mode: item
+                .ui_mode
+                .or_else(|| cli.ui_mode.clone())
+                .or_else(|| manifest.defaults.ui_mode.clone()),
+            web_model_candidates: item_models,
+            continue_chat,
+            force: false,
+            timeout_sec: item
+                .timeout_sec
+                .or(manifest.defaults.timeout_sec)
+                .unwrap_or(600),
+            approval_timeout_sec: manifest.defaults.approval_timeout_sec.unwrap_or(180),
+            nudge_once: true,
+            format: cli.format,
+            selectors_path: cli.selectors_path.clone(),
+            workspace: item
+                .workspace
+                .or_else(|| manifest.defaults.workspace.clone()),
+            report_path: None,
+            max_stdout_bytes: cli.max_stdout_bytes,
+            cross_review: item
+                .cross_review
+                .or(manifest.defaults.cross_review)
+                .unwrap_or(false),
+            review_model_candidates: default_review_models.clone(),
+            review_timeout_sec: manifest.defaults.review_timeout_sec.unwrap_or(300),
+            fail_on_review_blocker: item
+                .fail_on_review_blocker
+                .or(manifest.defaults.fail_on_review_blocker)
+                .unwrap_or(false),
+            persist_session: true,
+            batch_id: Some(batch_id.clone()),
+            batch_index: Some(idx),
+        };
+
+        let item_started = Instant::now();
+        match execute_delegate_internal(item_opts).await {
+            Ok(rep) => {
+                let code = rep.exit_code;
+                let reason = rep.exit_reason.clone();
+                if code != EXIT_COMPLETED {
+                    error_codes.push(code);
+                    let should_stop = is_blocking_batch_exit(code)
+                        || item.continue_on_error == Some(false)
+                        || (item.continue_on_error.is_none() && global_stop_on_error);
+                    if should_stop {
+                        abort_reason = Some(format!(
+                            "Aborted after '{item_id}' exited with {code} ({reason})"
+                        ));
+                    }
+                }
+                items_out.push(BatchItemCompact {
+                    id: item_id,
+                    index: idx,
+                    task_id: Some(rep.task_id),
+                    status: reason.clone(),
+                    exit_code: code,
+                    exit_reason: reason,
+                    duration_ms: rep.duration_ms,
+                    report_path: rep.report_path,
+                    summary: Some(truncate_utf8(&rep.summary, 200, "…")),
+                });
+            }
+            Err(err) => {
+                let code = err.kind.exit_code();
+                let reason = err.kind.reason().to_owned();
+                error_codes.push(code);
+                let should_stop = is_blocking_batch_exit(code)
+                    || item.continue_on_error == Some(false)
+                    || (item.continue_on_error.is_none() && global_stop_on_error);
+                if should_stop {
+                    abort_reason = Some(format!(
+                        "Aborted after '{item_id}' failed with {code} ({reason})"
+                    ));
+                }
+                items_out.push(BatchItemCompact {
+                    id: item_id,
+                    index: idx,
+                    task_id: None,
+                    status: reason.clone(),
+                    exit_code: code,
+                    exit_reason: reason,
+                    duration_ms: item_started.elapsed().as_millis() as u64,
+                    report_path: None,
+                    summary: Some(truncate_utf8(&err.message, 200, "…")),
+                });
+            }
+        }
+    }
+
+    let total = items_out.len();
+    let succeeded = items_out
+        .iter()
+        .filter(|i| i.exit_code == EXIT_COMPLETED && i.status != "skipped")
+        .count();
+    let skipped = items_out.iter().filter(|i| i.status == "skipped").count();
+    let failed = total.saturating_sub(succeeded + skipped);
+    let batch_exit_code = aggregate_batch_exit_code(&error_codes);
+    let batch_exit_reason = exit_reason_for_code(batch_exit_code).to_owned();
+    let batch_status = if batch_exit_code == EXIT_COMPLETED {
+        "completed".to_owned()
+    } else if skipped > 0 {
+        "aborted".to_owned()
+    } else {
+        "failed".to_owned()
+    };
+
+    let mut report = BatchDelegateReport {
+        batch_id,
+        status: batch_status,
+        exit_code: batch_exit_code,
+        exit_reason: batch_exit_reason,
+        total,
+        succeeded,
+        failed,
+        skipped,
+        duration_ms: started.elapsed().as_millis() as u64,
+        report_path: None,
+        items: items_out,
+    };
+    write_batch_report(
+        &mut report,
+        report_workspace_root.as_deref(),
+        cli.report_path.as_deref(),
+    );
+
+    match cli.format {
+        OutputFormat::Json => {
+            println!(
+                "{}",
+                serialize_bounded_batch_json(&report, cli.max_stdout_bytes)
+            );
+        }
+        OutputFormat::Markdown => {
+            let mut out = format!(
+                "## GemLatch Batch Report (`{}`)\n- **Status**: `{}` (exit={} `{}`)\n- **Counts**: {}/{} succeeded, {} failed, {} skipped\n",
+                report.batch_id,
+                report.status,
+                report.exit_code,
+                report.exit_reason,
+                report.succeeded,
+                report.total,
+                report.failed,
+                report.skipped
+            );
+            if let Some(ref path) = report.report_path {
+                out.push_str(&format!("- **Full Report**: `{path}`\n"));
+            }
+            for item in &report.items {
+                out.push_str(&format!(
+                    "- **{}** (`{}`): exit={} `{}` ({}ms)\n",
+                    item.id, item.index, item.exit_code, item.exit_reason, item.duration_ms
+                ));
+            }
+            println!(
+                "{}",
+                truncate_utf8(&out, cli.max_stdout_bytes, "\n[truncated]")
+            );
+        }
+    }
+
+    batch_exit_code
 }
 
 fn session_path(root: &Path) -> Option<PathBuf> {
@@ -1425,6 +2810,7 @@ mod tests {
 
         // Bare /app never overwrites.
         maybe_update_session_chat_url(
+            true,
             Some(dir.path()),
             &mut session,
             &mut last_saved,
@@ -1435,7 +2821,13 @@ mod tests {
 
         // Redirect to specific /app/<id> updates disk and memory.
         let specific = "https://gemini.google.com/app/9f3eb000901ad530";
-        maybe_update_session_chat_url(Some(dir.path()), &mut session, &mut last_saved, specific);
+        maybe_update_session_chat_url(
+            true,
+            Some(dir.path()),
+            &mut session,
+            &mut last_saved,
+            specific,
+        );
         assert_eq!(session.chat_url, specific);
         assert_eq!(last_saved, specific);
         let reloaded = load_session(dir.path()).unwrap();
@@ -1443,6 +2835,7 @@ mod tests {
 
         // Subsequent bare /app never regresses saved specific URL.
         maybe_update_session_chat_url(
+            true,
             Some(dir.path()),
             &mut session,
             &mut last_saved,
@@ -1450,5 +2843,91 @@ mod tests {
         );
         assert_eq!(session.chat_url, specific);
         assert_eq!(load_session(dir.path()).unwrap().chat_url, specific);
+
+        // persist_session = false updates in-memory only, never overwrites disk.
+        let other = "https://gemini.google.com/app/1111111111111111";
+        maybe_update_session_chat_url(
+            false,
+            Some(dir.path()),
+            &mut session,
+            &mut last_saved,
+            other,
+        );
+        assert_eq!(load_session(dir.path()).unwrap().chat_url, specific);
+    }
+
+    #[test]
+    fn refined_exit_codes_and_reasons_cover_all_states() {
+        assert_eq!(exit_code_for_status(TaskStatus::Completed), 0);
+        assert_eq!(exit_code_for_status(TaskStatus::Failed), 2);
+        assert_eq!(exit_code_for_status(TaskStatus::NeedsInput), 3);
+        assert_eq!(exit_code_for_status(TaskStatus::NeedsHuman), 4);
+        assert_eq!(exit_code_for_status(TaskStatus::TimedOut), 5);
+        assert_eq!(exit_code_for_status(TaskStatus::Cancelled), 6);
+        assert_eq!(exit_code_for_status(TaskStatus::CompletedUnreported), 7);
+
+        assert_eq!(DelegateErrorKind::LocalError.exit_code(), 1);
+        assert_eq!(DelegateErrorKind::GatewayUnreachable.exit_code(), 10);
+        assert_eq!(DelegateErrorKind::WorkspaceConflict.exit_code(), 11);
+        assert_eq!(DelegateErrorKind::CdpUnavailable.exit_code(), 12);
+        assert_eq!(DelegateErrorKind::GateMismatch.exit_code(), 13);
+        assert_eq!(exit_reason_for_code(14), "review_rejected");
+    }
+
+    #[test]
+    fn parses_candidate_models_review_findings_and_batch_priority() {
+        let parsed = parse_web_model_candidates(&[
+            "Hydrogen, Pro".into(),
+            "pro".into(),
+            " , Thinking ".into(),
+        ]);
+        assert_eq!(parsed, vec!["Hydrogen", "Pro", "Thinking"]);
+
+        let (v1, b1, w1) = parse_review_findings(
+            "[BLOCKER] Race condition\n[WARNING] Missing doc\nVERDICT: CHANGES_REQUESTED",
+        );
+        assert_eq!(v1.as_deref(), Some("CHANGES_REQUESTED"));
+        assert_eq!(b1, 1);
+        assert_eq!(w1, 1);
+
+        let (v2, b2, w2) = parse_review_findings("[NIT] Minor naming\nVERDICT: APPROVE");
+        assert_eq!(v2.as_deref(), Some("APPROVE"));
+        assert_eq!(b2, 0);
+        assert_eq!(w2, 0);
+
+        assert_eq!(aggregate_batch_exit_code(&[0, 0]), 0);
+        assert_eq!(aggregate_batch_exit_code(&[0, 2, 14, 13, 4]), 4);
+        assert_eq!(aggregate_batch_exit_code(&[6, 7, 3, 5, 2, 14]), 14);
+
+        let huge_batch = BatchDelegateReport {
+            batch_id: "batch_big".into(),
+            status: "failed".into(),
+            exit_code: 2,
+            exit_reason: "failed".into(),
+            total: 2,
+            succeeded: 1,
+            failed: 1,
+            skipped: 0,
+            duration_ms: 100,
+            report_path: Some("D:/ws/.mcp-trash/reports/batch_big.json".into()),
+            items: (0..10)
+                .map(|idx| BatchItemCompact {
+                    id: format!("item_{idx}"),
+                    index: idx,
+                    task_id: Some(format!("task_{idx}")),
+                    status: "completed".into(),
+                    exit_code: 0,
+                    exit_reason: "completed".into(),
+                    duration_ms: 10,
+                    report_path: Some(format!("D:/ws/.mcp-trash/reports/task_{idx}.json")),
+                    summary: Some("S".repeat(1000)),
+                })
+                .collect(),
+        };
+        let encoded = serialize_bounded_batch_json(&huge_batch, 3072);
+        assert!(encoded.len() <= 3072, "len={}", encoded.len());
+        let val: Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(val["batch_id"], "batch_big");
+        assert_eq!(val["exit_code"], 2);
     }
 }

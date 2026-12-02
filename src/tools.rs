@@ -26,7 +26,7 @@ use crate::sandbox::SandboxPath;
 use crate::shell::Shell;
 use crate::snapshot::SnapshotManager;
 use crate::state::{CommandRecord, WorkspaceLedger};
-use crate::task_bus::{ReportStatus, TaskBus};
+use crate::task_bus::{AcceptanceCommandResult, ReportStatus, TaskBus, TaskStatus};
 
 pub const TOOL_RESPONSE_BYTES: usize = 96 * 1024;
 const MUTATION_RESPONSE_BYTES: usize = 32 * 1024;
@@ -343,6 +343,26 @@ impl McpServer {
                 .unwrap_or(60_000)
                 .min(300_000)
                 .saturating_add(5_000)
+        } else if request.name == "report_task_done" {
+            let parsed = request.arguments.clone().and_then(|a| {
+                serde_json::from_value::<ReportTaskDoneArgs>(serde_json::Value::Object(a)).ok()
+            });
+            if let Some(args) = parsed
+                && args.status == ReportStatus::Completed
+                && let Some(bus) = core.task_bus()
+                && let Ok(snap) = bus.get_task(&args.task_id)
+                && !snap.task.acceptance_commands.is_empty()
+            {
+                let secs = snap
+                    .task
+                    .acceptance_timeout_sec
+                    .saturating_mul(snap.task.acceptance_commands.len() as u64)
+                    .saturating_add(15)
+                    .min(600);
+                secs.saturating_mul(1000)
+            } else {
+                HARD_TIMEOUT_MS
+            }
         } else {
             HARD_TIMEOUT_MS
         };
@@ -415,7 +435,7 @@ async fn dispatch_tool(
         "scoped_exec" => core.scoped_exec(arguments(args)?, cancel).await,
         "rollback_last" => core.rollback_last(arguments(args)?).await,
         "get_pending_task" => core.get_pending_task(arguments(args)?),
-        "report_task_done" => core.report_task_done(arguments(args)?),
+        "report_task_done" => core.report_task_done(arguments(args)?, cancel).await,
         _ => {
             return Err(McpError::new(
                 ErrorCode::METHOD_NOT_FOUND,
@@ -584,6 +604,8 @@ pub struct ReportTaskDoneArgs {
     pub blockers: Vec<String>,
     #[serde(default)]
     pub questions: Vec<String>,
+    #[serde(default)]
+    pub risk_points: Vec<String>,
 }
 
 /// Transport-independent B-2 core. B-3 can share one instance for all MCP calls.
@@ -637,7 +659,9 @@ impl AgentTools {
             allow_shell_exec,
             enable_delegate,
             task_bus: if enable_delegate {
-                Some(Arc::new(TaskBus::load(root)?))
+                Some(Arc::new(
+                    TaskBus::load(root)?.with_unrestricted(unrestricted),
+                ))
             } else {
                 None
             },
@@ -668,7 +692,10 @@ impl AgentTools {
     pub fn with_delegate(mut self, enabled: bool) -> ToolResult<Self> {
         self.enable_delegate = enabled;
         if enabled && self.task_bus.is_none() {
-            self.task_bus = Some(Arc::new(TaskBus::load(self.sandbox.root())?));
+            self.task_bus = Some(Arc::new(
+                TaskBus::load(self.sandbox.root())?
+                    .with_unrestricted(self.sandbox.is_unrestricted()),
+            ));
         } else if !enabled {
             self.task_bus = None;
         }
@@ -709,32 +736,250 @@ impl AgentTools {
             })
             .to_string());
         };
+        let mut protocol_parts = vec![
+            "Explore with read-only tools first, batch edits into minimal safe_patch calls with verify, and call report_task_done when finished.".to_owned(),
+        ];
+        let template_instructions = task.template.map(|t| t.instructions());
+        if let Some(instr) = template_instructions {
+            protocol_parts.push(instr.to_owned());
+        }
+        let acceptance_gate_notice = if !task.acceptance_commands.is_empty() {
+            let notice = "ACCEPTANCE GATE: When you call report_task_done(status=\"completed\"), the gateway will automatically execute acceptance_commands on the server. If any command fails, the task remains Running and will be returned to you with failure details to fix.".to_owned();
+            protocol_parts.push(notice.clone());
+            Some(notice)
+        } else {
+            None
+        };
         Ok(serde_json::json!({
             "has_task": true,
             "task_id": task.task_id,
             "mode": task.mode,
+            "template": task.template,
+            "template_instructions": template_instructions,
             "prompt": task.prompt,
             "constraints": task.constraints,
             "acceptance_criteria": task.acceptance_criteria,
+            "acceptance_commands": task.acceptance_commands,
+            "acceptance_cwd": task.acceptance_cwd,
+            "acceptance_timeout_sec": task.acceptance_timeout_sec,
+            "max_acceptance_retries": task.max_acceptance_retries,
+            "acceptance_gate_notice": acceptance_gate_notice,
             "context_files": task.context_files,
             "review_feedback": task.review_feedback,
             "base_head": task.base_head,
-            "protocol_reminder": "Explore with read-only tools first, batch edits into minimal safe_patch calls with verify, and call report_task_done when finished."
-        }).to_string())
+            "protocol_reminder": protocol_parts.join("\n")
+        })
+        .to_string())
     }
 
-    pub fn report_task_done(&self, args: ReportTaskDoneArgs) -> String {
+    pub async fn report_task_done(
+        &self,
+        args: ReportTaskDoneArgs,
+        cancel: CancellationToken,
+    ) -> String {
         if !self.enable_delegate {
             return "[ERROR] delegate tools are disabled; restart with --enable-delegate or set enable_delegate = true".to_owned();
         }
-        bounded(self.report_task_done_inner(args))
+        bounded(self.report_task_done_inner(args, cancel).await)
     }
 
-    fn report_task_done_inner(&self, args: ReportTaskDoneArgs) -> ToolResult<String> {
+    async fn report_task_done_inner(
+        &self,
+        args: ReportTaskDoneArgs,
+        cancel: CancellationToken,
+    ) -> ToolResult<String> {
         let bus = self
             .task_bus
             .as_ref()
             .ok_or_else(|| problem("delegate task bus is not enabled"))?;
+        if args.status == ReportStatus::Completed {
+            let task = bus.get_task(&args.task_id)?.task;
+            if task.status == TaskStatus::Completed {
+                return Ok(serde_json::json!({
+                    "recorded": true,
+                    "task_id": task.task_id,
+                    "status": task.status,
+                })
+                .to_string());
+            }
+            if task.status.is_terminal() {
+                return Err(problem(format!(
+                    "task {} is already finalized with status {:?}",
+                    task.task_id, task.status
+                )));
+            }
+            if !task.acceptance_commands.is_empty() {
+                let _operation = tokio::select! {
+                    _ = cancel.cancelled() => return Err(problem("execution was cancelled")),
+                    operation = self.mutation.lock() => operation,
+                };
+                let cwd = if let Some(ref dir) = task.acceptance_cwd {
+                    Some(crate::shell::resolve_cwd_with_sandbox(
+                        &self.sandbox,
+                        Some(dir),
+                    )?)
+                } else {
+                    None
+                };
+                let timeout_ms = task
+                    .acceptance_timeout_sec
+                    .clamp(1, 600)
+                    .saturating_mul(1000);
+                let gate_started = std::time::Instant::now();
+                let mut results = Vec::with_capacity(task.acceptance_commands.len());
+                for cmd in &task.acceptance_commands {
+                    if cancel.is_cancelled() {
+                        return Err(problem("execution was cancelled"));
+                    }
+                    let cmd_started = std::time::Instant::now();
+                    let res = if let Some(preset_spec) = cmd.strip_prefix("preset:") {
+                        let mut parts = preset_spec.split_whitespace();
+                        let preset_name = parts.next().unwrap_or("");
+                        let preset_args: Vec<String> = parts.map(str::to_owned).collect();
+                        if preset_name.is_empty() {
+                            AcceptanceCommandResult {
+                                command: cmd.clone(),
+                                passed: false,
+                                exit_code: None,
+                                timed_out: false,
+                                duration_ms: cmd_started.elapsed().as_millis() as u64,
+                                output_tail: "empty preset name".to_owned(),
+                            }
+                        } else {
+                            match self
+                                .executor
+                                .execute_with_override(
+                                    preset_name,
+                                    &preset_args,
+                                    cwd.as_deref(),
+                                    timeout_ms,
+                                    cancel.clone(),
+                                )
+                                .await
+                            {
+                                Ok(exec_res) => AcceptanceCommandResult {
+                                    command: cmd.clone(),
+                                    passed: exec_res.passed(),
+                                    exit_code: exec_res.exit_code,
+                                    timed_out: exec_res.status == crate::exec::ExecStatus::TimedOut,
+                                    duration_ms: exec_res.elapsed_ms as u64,
+                                    output_tail: tail_utf8(&exec_res.output, 4096),
+                                },
+                                Err(err) => AcceptanceCommandResult {
+                                    command: cmd.clone(),
+                                    passed: false,
+                                    exit_code: None,
+                                    timed_out: false,
+                                    duration_ms: cmd_started.elapsed().as_millis() as u64,
+                                    output_tail: tail_utf8(&err.to_string(), 4096),
+                                },
+                            }
+                        }
+                    } else {
+                        match crate::shell::execute_with_sandbox_limit(
+                            &self.sandbox,
+                            cmd,
+                            task.acceptance_cwd.as_deref(),
+                            Shell::platform_default(),
+                            timeout_ms,
+                            crate::shell::MAX_ACCEPTANCE_TIMEOUT_MS,
+                            cancel.clone(),
+                        )
+                        .await
+                        {
+                            Ok(proc_res) => {
+                                let mut combined = String::new();
+                                if !proc_res.stdout.is_empty() {
+                                    combined.push_str(&proc_res.stdout);
+                                }
+                                if !proc_res.stderr.is_empty() {
+                                    if !combined.is_empty() && !combined.ends_with('\n') {
+                                        combined.push('\n');
+                                    }
+                                    combined.push_str(&proc_res.stderr);
+                                }
+                                AcceptanceCommandResult {
+                                    command: cmd.clone(),
+                                    passed: !proc_res.timed_out
+                                        && !proc_res.cancelled
+                                        && proc_res.exit_code == Some(0),
+                                    exit_code: proc_res.exit_code,
+                                    timed_out: proc_res.timed_out,
+                                    duration_ms: proc_res.duration_ms,
+                                    output_tail: tail_utf8(&combined, 4096),
+                                }
+                            }
+                            Err(err) => AcceptanceCommandResult {
+                                command: cmd.clone(),
+                                passed: false,
+                                exit_code: None,
+                                timed_out: false,
+                                duration_ms: cmd_started.elapsed().as_millis() as u64,
+                                output_tail: tail_utf8(&err.to_string(), 4096),
+                            },
+                        }
+                    };
+                    results.push(res);
+                }
+                if cancel.is_cancelled() {
+                    return Err(problem("execution was cancelled"));
+                }
+                let total_duration_ms = gate_started.elapsed().as_millis() as u64;
+                if results.iter().all(|r| r.passed) {
+                    let record = bus.record_acceptance_pass_and_complete(
+                        &args.task_id,
+                        total_duration_ms,
+                        results,
+                        args.summary,
+                        args.changed_files,
+                        args.verification,
+                        args.blockers,
+                        args.questions,
+                        args.risk_points,
+                    )?;
+                    return Ok(serde_json::json!({
+                        "recorded": true,
+                        "task_id": record.task_id,
+                        "status": record.status,
+                        "acceptance_passed": true,
+                        "acceptance_attempts": record.acceptance_attempts,
+                    })
+                    .to_string());
+                }
+                let failure_details = results
+                    .iter()
+                    .filter(|r| !r.passed)
+                    .map(|r| {
+                        format!(
+                            "- command: {}\n  exit_code: {:?}, timed_out: {}\n  output_tail:\n{}",
+                            r.command, r.exit_code, r.timed_out, r.output_tail
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let (record, exhausted, attempt_num) = bus.record_acceptance_failure(
+                    &args.task_id,
+                    total_duration_ms,
+                    results,
+                    args.summary,
+                    args.changed_files,
+                    args.verification,
+                    args.blockers,
+                    args.questions,
+                    args.risk_points,
+                )?;
+                if exhausted {
+                    return Err(problem(format!(
+                        "ACCEPTANCE GATE EXHAUSTED ({attempt_num}/{}):\n{failure_details}",
+                        record.max_acceptance_retries
+                    )));
+                }
+                return Err(problem(format!(
+                    "ACCEPTANCE GATE FAILED (attempt {attempt_num}/{}). Task is NOT completed yet (status remains Running). Please fix the failures below and call report_task_done(status=\"completed\") again:\n{failure_details}",
+                    record.max_acceptance_retries
+                )));
+            }
+        }
         let record = bus.report_task_done(
             &args.task_id,
             args.status,
@@ -743,6 +988,8 @@ impl AgentTools {
             args.verification,
             args.blockers,
             args.questions,
+            args.risk_points,
+            None,
         )?;
         Ok(serde_json::json!({
             "recorded": true,
@@ -1385,6 +1632,7 @@ impl AgentTools {
         let shell_name = match shell {
             Shell::PowerShell => "powershell",
             Shell::Cmd => "cmd",
+            Shell::Sh => "sh",
         };
         let result = crate::shell::execute_with_sandbox(
             &self.sandbox,
@@ -1472,6 +1720,22 @@ fn bounded(result: ToolResult<String>) -> String {
 
 fn problem(message: impl Into<String>) -> ToolError {
     io::Error::other(message.into()).into()
+}
+
+fn tail_utf8(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_owned();
+    }
+    let prefix = "...[tail]\n";
+    if max_bytes <= prefix.len() {
+        return truncate_utf8(input, max_bytes, "");
+    }
+    let budget = max_bytes - prefix.len();
+    let mut start = input.len() - budget;
+    while start < input.len() && !input.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("{prefix}{}", &input[start..])
 }
 fn poisoned<T>(_: std::sync::PoisonError<T>) -> io::Error {
     io::Error::other("workspace ledger lock poisoned")

@@ -30,6 +30,14 @@ pub enum DomError {
         expected: String,
         observed: Option<String>,
     },
+    #[error(
+        "failed to select any requested Gemini Web model {requested:?} (available: {available:?}, observed: {observed:?})"
+    )]
+    ModelCandidatesMismatch {
+        requested: Vec<String>,
+        available: Vec<String>,
+        observed: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -640,6 +648,114 @@ pub async fn ensure_web_model(
     })
 }
 
+pub async fn list_visible_model_options(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+) -> Result<Vec<String>, DomError> {
+    let sel_json = serde_json::to_string(&selectors.model_option).unwrap_or_else(|_| "[]".into());
+    let script = format!(
+        r#"(() => {{
+            {VISIBILITY_HELPER}
+            const out = [];
+            const seen = new Set();
+            for (const q of {sel_json}) {{
+                for (const el of document.querySelectorAll(q)) {{
+                    if (!isVis(el)) continue;
+                    const label = (el.innerText || el.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ');
+                    if (label && !seen.has(label)) {{
+                        seen.add(label);
+                        out.push(label);
+                    }}
+                }}
+            }}
+            return out;
+        }})()"#
+    );
+    let val = cdp.eval_json(&script).await?;
+    Ok(val
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+pub fn pick_matching_candidate<'a>(
+    candidates: &'a [String],
+    available_options: &[String],
+) -> Option<&'a str> {
+    candidates.iter().find_map(|cand| {
+        available_options
+            .iter()
+            .any(|opt| web_model_matches(Some(opt.as_str()), cand))
+            .then_some(cand.as_str())
+    })
+}
+
+pub async fn ensure_web_model_candidates(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    candidates: &[String],
+) -> Result<String, DomError> {
+    let Some(first) = candidates.first() else {
+        return Ok(String::new());
+    };
+    let initial = probe_page(cdp, selectors).await?;
+    if web_model_matches(initial.web_model.as_deref(), first) {
+        return Ok(initial.web_model.unwrap_or_else(|| first.clone()));
+    }
+    let _ = cdp.bring_to_front().await;
+    let mut last_available = Vec::new();
+    for attempt in 0..2 {
+        let dom_click = attempt == 1;
+        if let Some((px, py)) = locate_model_picker_point(cdp, selectors, dom_click).await?
+            && !dom_click
+        {
+            let _ = cdp.mouse_click(px, py).await;
+        }
+        let opt_deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+        let mut available = Vec::new();
+        while tokio::time::Instant::now() < opt_deadline {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            available = list_visible_model_options(cdp, selectors).await?;
+            if !available.is_empty() {
+                break;
+            }
+        }
+        if !available.is_empty() {
+            last_available = available.clone();
+        }
+        if let Some(chosen) = pick_matching_candidate(candidates, &available)
+            && let Some((ox, oy)) =
+                locate_model_option_point(cdp, selectors, chosen, dom_click).await?
+        {
+            if !dom_click {
+                let _ = cdp.mouse_click(ox, oy).await;
+            }
+            let verify_deadline = tokio::time::Instant::now() + Duration::from_millis(3000);
+            while tokio::time::Instant::now() < verify_deadline {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let probe = probe_page(cdp, selectors).await?;
+                if web_model_matches(probe.web_model.as_deref(), chosen) {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    return Ok(probe.web_model.unwrap_or_else(|| chosen.to_owned()));
+                }
+            }
+        }
+        let _ = cdp.press_key("Escape", "Escape", 27).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    let final_probe = probe_page(cdp, selectors).await?;
+    Err(DomError::ModelCandidatesMismatch {
+        requested: candidates.to_vec(),
+        available: last_available,
+        observed: final_probe.web_model,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -668,5 +784,24 @@ mod tests {
         assert!(!web_model_matches(Some("Neon"), "Hydrogen"));
         assert!(!web_model_matches(Some("Neon Medium"), "Hydrogen"));
         assert!(!web_model_matches(None, "Hydrogen"));
+    }
+
+    #[test]
+    fn picks_highest_priority_matching_candidate_model() {
+        let candidates = vec!["Hydrogen".into(), "Pro".into(), "Thinking".into()];
+        let available1 = vec!["Flash".into(), "Pro".into(), "Hydrogen".into()];
+        assert_eq!(
+            pick_matching_candidate(&candidates, &available1),
+            Some("Hydrogen")
+        );
+
+        let available2 = vec!["Flash".into(), "Thinking".into(), "Pro".into()];
+        assert_eq!(
+            pick_matching_candidate(&candidates, &available2),
+            Some("Pro")
+        );
+
+        let available3 = vec!["Flash".into(), "Neon".into()];
+        assert_eq!(pick_matching_candidate(&candidates, &available3), None);
     }
 }

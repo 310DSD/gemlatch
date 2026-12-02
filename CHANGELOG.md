@@ -1,5 +1,17 @@
 # Changelog / 更新说明
 
+## 0.4.0 (2026-12-02)
+
+### ✨ 核心新增：服务端验收门、交叉审查、批量队列与精细退出码
+
+- **任务书模板（`--template recon|build|test|review`）**：由服务端在 `get_pending_task` 中自动注入标准化工具约束与汇报规范。
+- **服务端验收门（`--acceptance` / `--acceptance-note` / `--acceptance-cwd` / `--acceptance-timeout-sec` / `--max-acceptance-retries`）**：`report_task_done` 触发服务端真实执行验收命令（支持 `preset:<name>`），未通过则自动打回 Web 端修错直至通过或耗尽重试上限。
+- **两层紧凑汇报（`--max-stdout-bytes` 默认 `3072` + `--report-path`）**：stdout 严格控制在 `<= 3 KiB` 内进一步节省主代理上下文，完整报告自动落盘 `.mcp-trash/reports/<task_id>.json` 按需读取。
+- **第二会话独立交叉审查（`--cross-review` / `--review-model` / `--review-timeout-sec` / `--fail-on-review-blocker`）**：任务完成后另开独立只读会话审查 `git diff`，发现 `BLOCKER` 或 `CHANGES_REQUESTED` 且开启 `--fail-on-review-blocker` 时返回退出码 `14`。
+- **批量顺序队列（`gemlatch delegate-batch --batch-file`）**：顺序执行 JSON 清单中的多个独立子任务，支持 `--stop-on-error` 与优先级退出码聚合。
+- **候选模型回退与精细退出码**：`--web-model` 支持逗号分隔或重复传参的候选列表（如 `"Hydrogen,Pro"`）；细化标准退出码体系（`0–7`、`10–14`），并同步更新 Windows/Linux/macOS 派单脚本与规则模板。
+- **文档、多语言预设与合规说明**：`README.md` 升级为英文主文档并配套 `README.zh-CN.md`（同步更新三平台 Release 打包清单），新增主代理额度对比配图、`examples/allowlist.{python,node,go}.toml` 多语言白名单预设，以及 100% 官方原生 MCP 合规与账号安全专章。
+
 ## 0.3.0 (2026-12-02)
 
 ### ✨ 核心新增：`delegate` 闭环 + 本地任务总线 + 纯 Rust CDP

@@ -23,6 +23,10 @@ fn free_port() -> u16 {
 }
 
 async fn mcp_post(port: u16, key: &str, body: &str) {
+    let _ = mcp_post_resp(port, key, body).await;
+}
+
+async fn mcp_post_resp(port: u16, key: &str, body: &str) -> String {
     if let Ok(mut stream) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
         let req = format!(
             "POST /mcp/{key} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-11-25\r\nContent-Length: {}\r\n\r\n{body}",
@@ -31,7 +35,9 @@ async fn mcp_post(port: u16, key: &str, body: &str) {
         let _ = stream.write_all(req.as_bytes()).await;
         let mut sink = Vec::new();
         let _ = stream.read_to_end(&mut sink).await;
+        return String::from_utf8_lossy(&sink).into_owned();
     }
+    String::new()
 }
 
 struct GatewayGuard {
@@ -114,7 +120,10 @@ impl Drop for GatewayGuard {
 enum MockMode {
     NormalMcp,
     NormalTaskHydrogen,
+    FallbackModelPro,
     RedirectToSpecificChat,
+    CrossReviewApprove,
+    CrossReviewBlocker,
     WrongModeChatNeon,
     LoginRedirect,
     ApprovalCard,
@@ -132,7 +141,9 @@ async fn spawn_mock_chrome(
     let ws_listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
     let ws_port = ws_listener.local_addr().unwrap().port();
     let inserted_texts = Arc::new(Mutex::new(Vec::<String>::new()));
-    let prompt_sent = Arc::new(Mutex::new(false));
+    let selected_model = Arc::new(Mutex::new(None::<String>));
+    let tab_counter = Arc::new(Mutex::new(0usize));
+    let ws_counter = Arc::new(Mutex::new(0usize));
 
     tokio::spawn(async move {
         loop {
@@ -142,12 +153,19 @@ async fn spawn_mock_chrome(
             let mut buf = [0u8; 1024];
             let n = stream.read(&mut buf).await.unwrap_or(0);
             let req_line = String::from_utf8_lossy(&buf[..n]);
+            let tab_num = if req_line.contains("/json/new") {
+                let mut guard = tab_counter.lock().unwrap();
+                *guard += 1;
+                *guard
+            } else {
+                1
+            };
             let tab = json!({
-                "id": "TAB_1",
+                "id": format!("TAB_{tab_num}"),
                 "type": "page",
                 "title": "Gemini",
-                "url": "https://gemini.google.com/app/session123",
-                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/page/TAB_1")
+                "url": format!("https://gemini.google.com/app/session{tab_num}"),
+                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/page/TAB_{tab_num}")
             });
             let body = if req_line.contains("/json/new") {
                 tab.to_string()
@@ -169,7 +187,13 @@ async fn spawn_mock_chrome(
                 break;
             };
             let recorded = recorded.clone();
-            let prompt_sent = prompt_sent.clone();
+            let prompt_sent = Arc::new(Mutex::new(false));
+            let ws_id = {
+                let mut guard = ws_counter.lock().unwrap();
+                *guard += 1;
+                *guard
+            };
+            let selected_model = selected_model.clone();
             let gw_key = gw_key.clone();
             let mode = mode.clone();
             tokio::spawn(async move {
@@ -191,20 +215,55 @@ async fn spawn_mock_chrome(
                                     mode,
                                     MockMode::NormalMcp
                                         | MockMode::NormalTaskHydrogen
+                                        | MockMode::FallbackModelPro
                                         | MockMode::RedirectToSpecificChat
+                                        | MockMode::CrossReviewApprove
+                                        | MockMode::CrossReviewBlocker
                                 ) {
                                     let rest = &s[pos + 9..];
                                     if let Some(end) = rest.find('"') {
                                         let tid = rest[..end].to_owned();
                                         let key = gw_key.clone();
+                                        let mode_clone = mode.clone();
                                         tokio::spawn(async move {
                                             tokio::time::sleep(Duration::from_millis(80)).await;
                                             let claim_body = json!({
                                                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                                                 "params": { "name": "get_pending_task", "arguments": { "task_id": tid } }
                                             }).to_string();
-                                            mcp_post(gw_port, &key, &claim_body).await;
+                                            let claim_resp =
+                                                mcp_post_resp(gw_port, &key, &claim_body).await;
+                                            let is_review = claim_resp
+                                                .contains("TEMPLATE [review]")
+                                                || claim_resp.contains("\"template\":\"review\"");
                                             tokio::time::sleep(Duration::from_millis(50)).await;
+                                            let (summary, changed) = if is_review {
+                                                match mode_clone {
+                                                    MockMode::CrossReviewBlocker => (
+                                                        "[BLOCKER] Unhandled edge case in src/lib.rs\nVERDICT: CHANGES_REQUESTED".to_owned(),
+                                                        vec![],
+                                                    ),
+                                                    _ => (
+                                                        "Looks clean.\nVERDICT: APPROVE".to_owned(),
+                                                        vec![],
+                                                    ),
+                                                }
+                                            } else if matches!(
+                                                mode_clone,
+                                                MockMode::CrossReviewApprove
+                                                    | MockMode::CrossReviewBlocker
+                                            ) {
+                                                (
+                                                    "Mock Gemini completed primary task."
+                                                        .to_owned(),
+                                                    vec!["src/lib.rs".to_owned()],
+                                                )
+                                            } else {
+                                                (
+                                                    "Mock Gemini completed the task.".to_owned(),
+                                                    vec!["src/lib.rs".to_owned()],
+                                                )
+                                            };
                                             let done_body = json!({
                                                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
                                                 "params": {
@@ -212,12 +271,13 @@ async fn spawn_mock_chrome(
                                                     "arguments": {
                                                         "task_id": tid,
                                                         "status": "completed",
-                                                        "summary": "Mock Gemini completed the task.",
-                                                        "changed_files": ["src/lib.rs"],
+                                                        "summary": summary,
+                                                        "changed_files": changed,
                                                         "verification": "cargo check ok"
                                                     }
                                                 }
-                                            }).to_string();
+                                            })
+                                            .to_string();
                                             mcp_post(gw_port, &key, &done_body).await;
                                         });
                                     }
@@ -243,7 +303,10 @@ async fn spawn_mock_chrome(
                                         ),
                                         MockMode::NormalMcp
                                         | MockMode::NormalTaskHydrogen
+                                        | MockMode::FallbackModelPro
                                         | MockMode::RedirectToSpecificChat
+                                        | MockMode::CrossReviewApprove
+                                        | MockMode::CrossReviewBlocker
                                         | MockMode::WrongModeChatNeon => {
                                             (false, false, false, 0, 0)
                                         }
@@ -251,6 +314,14 @@ async fn spawn_mock_chrome(
                                 let (ui_mode, web_model) = match &mode {
                                     MockMode::NormalTaskHydrogen => {
                                         (json!("task"), json!("Hydrogen"))
+                                    }
+                                    MockMode::FallbackModelPro => {
+                                        let cur = selected_model
+                                            .lock()
+                                            .unwrap()
+                                            .clone()
+                                            .unwrap_or_else(|| "Neon".into());
+                                        (json!("task"), json!(cur))
                                     }
                                     MockMode::WrongModeChatNeon => (json!("chat"), json!("Neon")),
                                     _ => (Value::Null, Value::Null),
@@ -262,6 +333,15 @@ async fn spawn_mock_chrome(
                                         "https://gemini.google.com/app/9f3eb000901ad530"
                                     } else {
                                         "https://gemini.google.com/app"
+                                    }
+                                } else if matches!(
+                                    mode,
+                                    MockMode::CrossReviewApprove | MockMode::CrossReviewBlocker
+                                ) {
+                                    if ws_id > 1 {
+                                        "https://gemini.google.com/app/review_session_999"
+                                    } else {
+                                        "https://gemini.google.com/app/primary_session_111"
                                     }
                                 } else {
                                     "https://gemini.google.com/app/session123"
@@ -282,6 +362,23 @@ async fn spawn_mock_chrome(
                                     "ui_mode": ui_mode,
                                     "web_model": web_model
                                 })
+                            } else if expr.contains("const out = [];")
+                                && expr.contains("seen.add(label)")
+                            {
+                                match &mode {
+                                    MockMode::FallbackModelPro => json!(["Neon", "Pro", "Flash"]),
+                                    MockMode::WrongModeChatNeon => json!(["Neon", "Flash"]),
+                                    _ => json!(["Hydrogen", "Pro"]),
+                                }
+                            } else if expr.contains("const needles =") {
+                                if matches!(mode, MockMode::FallbackModelPro)
+                                    && expr.contains("\"pro\"")
+                                {
+                                    *selected_model.lock().unwrap() = Some("Pro".into());
+                                    json!({"x": 10.0, "y": 10.0, "w": 20.0, "h": 20.0})
+                                } else {
+                                    Value::Null
+                                }
                             } else if expr.contains("assistant_message")
                                 || expr.contains("model-response")
                             {
@@ -329,8 +426,12 @@ async fn delegate_preflight_failures_return_exit_code_one() {
         free_port().to_string(),
     ])
     .await;
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(10));
     assert!(String::from_utf8_lossy(&out.stderr).contains("delegate disabled"));
+    let err_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(err_json["ok"], false);
+    assert_eq!(err_json["exit_code"], 10);
+    assert_eq!(err_json["reason"], "gateway_unreachable");
 
     let gw_ok = GatewayGuard::spawn(true).await;
     let out = run_cli(vec![
@@ -343,8 +444,12 @@ async fn delegate_preflight_failures_return_exit_code_one() {
         free_port().to_string(),
     ])
     .await;
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(12));
     assert!(String::from_utf8_lossy(&out.stderr).contains("Chrome CDP"));
+    let err_json2: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(err_json2["ok"], false);
+    assert_eq!(err_json2["exit_code"], 12);
+    assert_eq!(err_json2["reason"], "cdp_unavailable");
 }
 
 #[tokio::test]
@@ -367,7 +472,7 @@ async fn delegate_new_chat_continue_markdown_and_selectors_work() {
         "Implement X".into(),
         "--constraint".into(),
         "pure rust".into(),
-        "--acceptance".into(),
+        "--acceptance-note".into(),
         "tests pass".into(),
         "--context-file".into(),
         "src/lib.rs".into(),
@@ -394,6 +499,22 @@ async fn delegate_new_chat_continue_markdown_and_selectors_work() {
     );
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["status"], "completed");
+    assert!(
+        out.stdout.len() <= 3072,
+        "compact stdout exceeded 3072 bytes: {}",
+        out.stdout.len()
+    );
+    let report_path = report["report_path"]
+        .as_str()
+        .expect("delegate must write report_path");
+    assert!(report.get("ledger_summary").is_none());
+    assert!(report.get("verification").is_none());
+    let full_report: Value =
+        serde_json::from_slice(&fs::read(report_path).expect("report_path file must exist"))
+            .expect("full report must be valid JSON");
+    assert_eq!(full_report["task_id"], report["task_id"]);
+    assert!(full_report.get("ledger_summary").is_some());
+    assert!(full_report.get("acceptance_history").is_some());
     assert!(gw.active_task_id().await.is_none());
     assert!(inserted.lock().unwrap().iter().any(|s| s == "@"));
 
@@ -624,30 +745,43 @@ async fn task_subcommands_and_bounded_json_work() {
     assert_eq!(cancel.status.code(), Some(0));
     assert!(gw.active_task_id().await.is_none());
 
-    // Oversized report must still serialize to valid JSON <= 16 KiB
+    // Oversized report must still serialize to valid JSON <= 3072 bytes
     let huge = DelegateReport {
         task_id: "task_big".into(),
         status: TaskStatus::Completed,
+        exit_code: 0,
+        exit_reason: "completed".into(),
         duration_ms: 100,
         mcp_tool_calls: 5,
         chat_url: Some("https://gemini.google.com/app/1".into()),
         ui_mode: Some("task".into()),
         web_model: Some("Hydrogen".into()),
+        requested_models: vec!["Hydrogen".into(), "Pro".into()],
+        report_path: Some("D:/ws/.mcp-trash/reports/task_big.json".into()),
+        acceptance_passed: Some(true),
+        acceptance_attempts: 1,
+        acceptance_summary: vec!["cargo test => PASS (exit=0, 120ms)".into()],
         summary: "S".repeat(20_000),
         changed_files: vec!["a.rs".into()],
-        verification: None,
         git_diff_stat: "D".repeat(20_000),
-        ledger_summary: "L".repeat(20_000),
+        risk_points: vec!["R".repeat(500)],
         questions: vec![],
         blockers: vec![],
         web_reply_excerpt: Some("W".repeat(20_000)),
         action_required: None,
+        review: None,
     };
-    let encoded = serialize_bounded_json(&huge, 16 * 1024);
-    assert!(encoded.len() <= 16 * 1024);
+    let encoded = serialize_bounded_json(&huge, 3072);
+    assert!(encoded.len() <= 3072, "len={}", encoded.len());
     let parsed: Value =
         serde_json::from_str(&encoded).expect("bounded JSON must remain valid JSON");
     assert_eq!(parsed["task_id"], "task_big");
+    assert_eq!(parsed["exit_code"], 0);
+    assert_eq!(parsed["acceptance_passed"], true);
+    assert_eq!(
+        parsed["report_path"],
+        "D:/ws/.mcp-trash/reports/task_big.json"
+    );
 }
 
 #[tokio::test]
@@ -673,7 +807,11 @@ async fn delegate_enforces_task_mode_and_hydrogen_model_fail_closed() {
         "15".into(),
     ])
     .await;
-    assert_eq!(rejected.status.code(), Some(1));
+    assert_eq!(rejected.status.code(), Some(13));
+    let rej_json: Value = serde_json::from_slice(&rejected.stdout).unwrap();
+    assert_eq!(rej_json["ok"], false);
+    assert_eq!(rej_json["exit_code"], 13);
+    assert_eq!(rej_json["reason"], "gate_mismatch");
     assert!(
         bad_inserted.lock().unwrap().is_empty(),
         "must never insert prompt text when UI mode/model gate fails"
@@ -806,4 +944,223 @@ async fn delegate_with_workspace_flag_auto_switches_gateway_before_submit() {
         "{health}"
     );
     assert!(target_ws.join(".mcp-trash/delegate-session.json").is_file());
+}
+
+#[tokio::test]
+async fn delegate_writes_full_report_to_custom_report_path() {
+    let gw = GatewayGuard::spawn(true).await;
+    let custom_report = gw._dir.path().join("custom/report.json");
+    let (cdp_port, _) = spawn_mock_chrome(gw.port, gw.key.clone(), MockMode::NormalMcp).await;
+    let out = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "Custom report path test".into(),
+        "--report-path".into(),
+        custom_report.display().to_string(),
+        "--max-stdout-bytes".into(),
+        "2048".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        cdp_port.to_string(),
+        "--mention".into(),
+        "gemlatch".into(),
+        "--new-chat".into(),
+        "--timeout-sec".into(),
+        "15".into(),
+        "--format".into(),
+        "json".into(),
+    ])
+    .await;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.len() <= 2048, "len={}", out.stdout.len());
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(custom_report.is_file(), "custom report_path must exist");
+    let full: Value = serde_json::from_slice(&fs::read(&custom_report).unwrap()).unwrap();
+    assert_eq!(full["task_id"], report["task_id"]);
+    assert_eq!(full["verification"], "cargo check ok");
+}
+
+#[tokio::test]
+async fn candidate_model_fallback_cross_review_and_batch_queue_work() {
+    let gw = GatewayGuard::spawn(true).await;
+
+    // 1. Candidate model fallback: Hydrogen missing, Pro available -> falls back to Pro, exit 0.
+    let (fb_cdp, _) = spawn_mock_chrome(gw.port, gw.key.clone(), MockMode::FallbackModelPro).await;
+    let fb_out = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "fallback model test".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        fb_cdp.to_string(),
+        "--ui-mode".into(),
+        "task".into(),
+        "--web-model".into(),
+        "Hydrogen,Pro".into(),
+        "--timeout-sec".into(),
+        "15".into(),
+    ])
+    .await;
+    assert_eq!(
+        fb_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&fb_out.stderr)
+    );
+    let fb_rep: Value = serde_json::from_slice(&fb_out.stdout).unwrap();
+    assert_eq!(fb_rep["web_model"], "Pro");
+    assert_eq!(fb_rep["requested_models"], json!(["Hydrogen", "Pro"]));
+
+    // 2. Cross-review APPROVE: exit 0, primary session URL NOT overwritten by review session.
+    let (rev_ok_cdp, _) =
+        spawn_mock_chrome(gw.port, gw.key.clone(), MockMode::CrossReviewApprove).await;
+    let rev_ok_out = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "cross review approve test".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        rev_ok_cdp.to_string(),
+        "--cross-review".into(),
+        "--fail-on-review-blocker".into(),
+        "--timeout-sec".into(),
+        "15".into(),
+    ])
+    .await;
+    assert_eq!(
+        rev_ok_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&rev_ok_out.stderr)
+    );
+    assert!(rev_ok_out.stdout.len() <= 3072);
+    let rev_ok_rep: Value = serde_json::from_slice(&rev_ok_out.stdout).unwrap();
+    assert_eq!(rev_ok_rep["review"]["verdict"], "APPROVE");
+    let saved_sess: Value = serde_json::from_slice(
+        &fs::read(gw._dir.path().join("root/.mcp-trash/delegate-session.json")).unwrap(),
+    )
+    .unwrap();
+    assert_ne!(
+        saved_sess["chat_url"],
+        "https://gemini.google.com/app/review_session_999"
+    );
+
+    // 3. Cross-review BLOCKER + --fail-on-review-blocker -> exit 14.
+    let (rev_blk_cdp, _) =
+        spawn_mock_chrome(gw.port, gw.key.clone(), MockMode::CrossReviewBlocker).await;
+    let rev_blk_out = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "cross review blocker test".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        rev_blk_cdp.to_string(),
+        "--cross-review".into(),
+        "--fail-on-review-blocker".into(),
+        "--timeout-sec".into(),
+        "15".into(),
+    ])
+    .await;
+    assert_eq!(rev_blk_out.status.code(), Some(14));
+    assert!(rev_blk_out.stdout.len() <= 3072);
+    let rev_blk_rep: Value = serde_json::from_slice(&rev_blk_out.stdout).unwrap();
+    assert_eq!(rev_blk_rep["exit_code"], 14);
+    assert_eq!(rev_blk_rep["exit_reason"], "review_rejected");
+    assert_eq!(rev_blk_rep["review"]["verdict"], "CHANGES_REQUESTED");
+    assert_eq!(rev_blk_rep["review"]["blocker_count"], 1);
+
+    // 4. Batch queue: invalid manifest -> exit 1.
+    let bad_manifest = gw._dir.path().join("bad_batch.json");
+    fs::write(&bad_manifest, r#"{"tasks":[]}"#).unwrap();
+    let bad_batch_out = run_cli(vec![
+        "delegate-batch".into(),
+        "--batch-file".into(),
+        bad_manifest.to_str().unwrap().into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        rev_ok_cdp.to_string(),
+    ])
+    .await;
+    assert_eq!(bad_batch_out.status.code(), Some(1));
+
+    // 5. Batch queue: 2 tasks sequential success -> exit 0, report persisted, <= 3072B.
+    let ok_manifest = gw._dir.path().join("ok_batch.json");
+    fs::write(
+        &ok_manifest,
+        json!({
+            "batch_id": "batch_e2e_ok",
+            "tasks": [
+                { "id": "step1", "prompt": "First batch task", "timeout_sec": 15 },
+                { "id": "step2", "prompt": "Second batch task", "timeout_sec": 15 }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (batch_cdp, _) = spawn_mock_chrome(gw.port, gw.key.clone(), MockMode::NormalMcp).await;
+    let ok_batch_out = run_cli(vec![
+        "delegate-batch".into(),
+        "--batch-file".into(),
+        ok_manifest.to_str().unwrap().into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        batch_cdp.to_string(),
+    ])
+    .await;
+    assert_eq!(
+        ok_batch_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&ok_batch_out.stderr)
+    );
+    assert!(ok_batch_out.stdout.len() <= 3072);
+    let batch_rep: Value = serde_json::from_slice(&ok_batch_out.stdout).unwrap();
+    assert_eq!(batch_rep["batch_id"], "batch_e2e_ok");
+    assert_eq!(batch_rep["succeeded"], 2);
+    assert_eq!(batch_rep["failed"], 0);
+    assert_eq!(batch_rep["skipped"], 0);
+    let batch_report_path = batch_rep["report_path"].as_str().unwrap();
+    assert!(fs::metadata(batch_report_path).is_ok());
+
+    // 6. Batch queue: blocking NeedsHuman(4) aborts remaining items as skipped.
+    let (human_cdp, _) = spawn_mock_chrome(gw.port, gw.key.clone(), MockMode::LoginRedirect).await;
+    let abort_manifest = gw._dir.path().join("abort_batch.json");
+    fs::write(
+        &abort_manifest,
+        json!({
+            "stop_on_error": false,
+            "tasks": [
+                { "id": "hit_login", "prompt": "Needs login", "timeout_sec": 15 },
+                { "id": "should_skip", "prompt": "Never runs", "timeout_sec": 15 }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let abort_out = run_cli(vec![
+        "delegate-batch".into(),
+        "--batch-file".into(),
+        abort_manifest.to_str().unwrap().into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        human_cdp.to_string(),
+    ])
+    .await;
+    assert_eq!(abort_out.status.code(), Some(4));
+    let abort_rep: Value = serde_json::from_slice(&abort_out.stdout).unwrap();
+    assert_eq!(abort_rep["status"], "aborted");
+    assert_eq!(abort_rep["skipped"], 1);
+    assert_eq!(abort_rep["items"][1]["status"], "skipped");
 }

@@ -523,3 +523,272 @@ fn local_workspace_hot_switch_and_guards() {
     .unwrap();
     assert_eq!(s_busy, 409, "{busy_body}");
 }
+
+#[test]
+fn templates_inject_standardized_instructions_into_get_pending_task() {
+    let srv = TestServer::spawn(true, false);
+    for (tpl, expected_snippet) in [
+        ("recon", "TEMPLATE [recon]"),
+        ("build", "TEMPLATE [build]"),
+        ("test", "TEMPLATE [test]"),
+        ("review", "TEMPLATE [review]"),
+    ] {
+        let (st, body) = http_request(
+            srv.port,
+            "POST",
+            "/local/tasks",
+            &[("Content-Type", "application/json")],
+            Some(
+                &json!({
+                    "prompt": format!("Run {tpl}"),
+                    "template": tpl,
+                    "acceptance_commands": ["preset:git_readonly"],
+                    "force": true
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(st, 200, "{body}");
+        let tid = serde_json::from_str::<Value>(&body).unwrap()["task_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let claimed = srv.rpc(
+            "tools/call",
+            Some(json!({"name": "get_pending_task", "arguments": {"task_id": tid}})),
+        );
+        let payload: Value =
+            serde_json::from_str(claimed["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(payload["template"], tpl);
+        assert!(
+            payload["template_instructions"]
+                .as_str()
+                .unwrap()
+                .contains(expected_snippet),
+            "{payload}"
+        );
+        assert!(
+            payload["acceptance_gate_notice"]
+                .as_str()
+                .unwrap()
+                .contains("acceptance_commands"),
+            "{payload}"
+        );
+        assert!(
+            payload["protocol_reminder"]
+                .as_str()
+                .unwrap()
+                .contains(expected_snippet),
+            "{payload}"
+        );
+    }
+}
+
+#[test]
+fn acceptance_gate_rejects_bad_cwd_and_skips_for_failed_or_needs_input() {
+    let srv = TestServer::spawn(true, false);
+    let (bad_st, _) = http_request(
+        srv.port,
+        "POST",
+        "/local/tasks",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "prompt": "bad cwd",
+                "acceptance_cwd": "../escape"
+            })
+            .to_string(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(bad_st, 400);
+
+    for terminal in ["failed", "needs_input"] {
+        let (st, body) = http_request(
+            srv.port,
+            "POST",
+            "/local/tasks",
+            &[("Content-Type", "application/json")],
+            Some(
+                &json!({
+                    "prompt": format!("skip for {terminal}"),
+                    "acceptance_commands": ["preset:nonexistent_preset"],
+                    "force": true
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(st, 200, "{body}");
+        let tid = serde_json::from_str::<Value>(&body).unwrap()["task_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let rep = srv.rpc(
+            "tools/call",
+            Some(json!({
+                "name": "report_task_done",
+                "arguments": {
+                    "task_id": tid,
+                    "status": terminal,
+                    "summary": "Skipped gate"
+                }
+            })),
+        );
+        assert_ne!(rep["result"]["isError"], true, "{rep}");
+        let (_, snap_body) =
+            http_request(srv.port, "GET", &format!("/local/tasks/{tid}"), &[], None).unwrap();
+        let snap: Value = serde_json::from_str(&snap_body).unwrap();
+        assert_eq!(snap["task"]["status"], terminal);
+        assert_eq!(snap["task"]["acceptance_attempts"], 0);
+    }
+}
+
+#[test]
+fn acceptance_gate_handles_retry_pass_exhaustion_and_preset_commands() {
+    let srv = TestServer::spawn(true, false);
+    let root = srv._dir.path().join("root");
+    let sub = root.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let git_ok = Command::new("git")
+        .arg("init")
+        .current_dir(&root)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    assert!(git_ok, "git init failed in test tempdir");
+
+    // 1. Fail once -> remains Running -> fix -> pass on 2nd attempt
+    let fail_then_pass_cmd = if cfg!(windows) {
+        "if (-not (Test-Path ok.txt)) { Write-Error 'missing ok.txt'; exit 1 }"
+    } else {
+        "test -f ok.txt"
+    };
+    let (st, body) = http_request(
+        srv.port,
+        "POST",
+        "/local/tasks",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "prompt": "Retry then pass",
+                "acceptance_commands": ["preset:git_readonly", fail_then_pass_cmd],
+                "acceptance_cwd": "sub",
+                "max_acceptance_retries": 3
+            })
+            .to_string(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(st, 200, "{body}");
+    let tid = serde_json::from_str::<Value>(&body).unwrap()["task_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let _ = srv.rpc(
+        "tools/call",
+        Some(json!({"name": "get_pending_task", "arguments": {"task_id": tid}})),
+    );
+
+    let first_try = srv.rpc(
+        "tools/call",
+        Some(json!({
+            "name": "report_task_done",
+            "arguments": {
+                "task_id": tid,
+                "status": "completed",
+                "summary": "First attempt"
+            }
+        })),
+    );
+    assert_eq!(first_try["result"]["isError"], true, "{first_try}");
+    let err_text = first_try["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        err_text.contains("ACCEPTANCE GATE FAILED (attempt 1/3)"),
+        "{err_text}"
+    );
+    let (_, snap_body) =
+        http_request(srv.port, "GET", &format!("/local/tasks/{tid}"), &[], None).unwrap();
+    let snap: Value = serde_json::from_str(&snap_body).unwrap();
+    assert_eq!(snap["task"]["status"], "running");
+    assert_eq!(snap["task"]["acceptance_attempts"], 1);
+
+    fs::write(sub.join("ok.txt"), "fixed").unwrap();
+    let second_try = srv.rpc(
+        "tools/call",
+        Some(json!({
+            "name": "report_task_done",
+            "arguments": {
+                "task_id": tid,
+                "status": "completed",
+                "summary": "Fixed and passing",
+                "risk_points": ["none"]
+            }
+        })),
+    );
+    assert_ne!(second_try["result"]["isError"], true, "{second_try}");
+    let (_, snap_body2) =
+        http_request(srv.port, "GET", &format!("/local/tasks/{tid}"), &[], None).unwrap();
+    let snap2: Value = serde_json::from_str(&snap_body2).unwrap();
+    assert_eq!(snap2["task"]["status"], "completed");
+    assert_eq!(snap2["task"]["acceptance_attempts"], 2);
+    assert_eq!(snap2["task"]["report"]["acceptance_passed"], true);
+    assert_eq!(snap2["task"]["report"]["risk_points"][0], "none");
+
+    // 2. Exhaust max_acceptance_retries = 2 -> transitions to Failed
+    let always_fail_cmd = if cfg!(windows) {
+        "Write-Output 'boom'; exit 2"
+    } else {
+        "echo boom; exit 2"
+    };
+    let (st2, body2) = http_request(
+        srv.port,
+        "POST",
+        "/local/tasks",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "prompt": "Exhaust retries",
+                "acceptance_commands": [always_fail_cmd],
+                "max_acceptance_retries": 2
+            })
+            .to_string(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(st2, 200, "{body2}");
+    let tid2 = serde_json::from_str::<Value>(&body2).unwrap()["task_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r1 = srv.rpc(
+        "tools/call",
+        Some(json!({
+            "name": "report_task_done",
+            "arguments": {"task_id": tid2, "status": "completed", "summary": "try 1"}
+        })),
+    );
+    assert_eq!(r1["result"]["isError"], true);
+    let r2 = srv.rpc(
+        "tools/call",
+        Some(json!({
+            "name": "report_task_done",
+            "arguments": {"task_id": tid2, "status": "completed", "summary": "try 2"}
+        })),
+    );
+    assert_eq!(r2["result"]["isError"], true);
+    assert!(
+        r2["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("ACCEPTANCE GATE EXHAUSTED (2/2)"),
+        "{r2}"
+    );
+    let (_, snap_ex) =
+        http_request(srv.port, "GET", &format!("/local/tasks/{tid2}"), &[], None).unwrap();
+    let snap_ex: Value = serde_json::from_str(&snap_ex).unwrap();
+    assert_eq!(snap_ex["task"]["status"], "failed");
+    assert_eq!(snap_ex["task"]["report"]["acceptance_passed"], false);
+}

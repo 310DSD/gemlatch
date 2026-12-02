@@ -16,6 +16,7 @@ use crate::sandbox::{SandboxError, SandboxPath, strip_verbatim_prefix};
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 pub const MAX_TIMEOUT_MS: u64 = 300_000;
+pub const MAX_ACCEPTANCE_TIMEOUT_MS: u64 = 600_000;
 /// Each stream retains 64 KiB of raw output: 8 KiB head + 56 KiB tail.
 pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
@@ -27,6 +28,21 @@ pub enum Shell {
     PowerShell,
     #[serde(alias = "Cmd", alias = "CMD")]
     Cmd,
+    #[serde(alias = "Sh", alias = "SH")]
+    Sh,
+}
+
+impl Shell {
+    pub fn platform_default() -> Self {
+        #[cfg(windows)]
+        {
+            Self::PowerShell
+        }
+        #[cfg(not(windows))]
+        {
+            Self::Sh
+        }
+    }
 }
 
 /// Run a nonempty shell command in root or an existing, safe relative subpath.
@@ -53,6 +69,28 @@ pub async fn execute_with_sandbox(
     cancel: CancellationToken,
 ) -> io::Result<ProcessResult> {
     let timeout_ms = validate_arguments(command, timeout_ms)?;
+    execute_with_sandbox_limit(
+        sandbox,
+        command,
+        subpath,
+        shell,
+        timeout_ms,
+        MAX_TIMEOUT_MS,
+        cancel,
+    )
+    .await
+}
+
+pub async fn execute_with_sandbox_limit(
+    sandbox: &SandboxPath,
+    command: &str,
+    subpath: Option<&str>,
+    shell: Shell,
+    timeout_ms: u64,
+    max_timeout_ms: u64,
+    cancel: CancellationToken,
+) -> io::Result<ProcessResult> {
+    let timeout_ms = validate_arguments_with_limit(command, Some(timeout_ms), max_timeout_ms)?;
     let cwd = resolve_cwd_with_sandbox(sandbox, subpath)?;
     let mut invocation = build_command(command, shell)?;
     invocation.current_dir(strip_verbatim_prefix(cwd));
@@ -60,6 +98,14 @@ pub async fn execute_with_sandbox(
 }
 
 fn validate_arguments(command: &str, timeout_ms: Option<u64>) -> io::Result<u64> {
+    validate_arguments_with_limit(command, timeout_ms, MAX_TIMEOUT_MS)
+}
+
+fn validate_arguments_with_limit(
+    command: &str,
+    timeout_ms: Option<u64>,
+    max_timeout_ms: u64,
+) -> io::Result<u64> {
     if command.trim().is_empty() {
         return Err(invalid("command must not be empty"));
     }
@@ -70,7 +116,7 @@ fn validate_arguments(command: &str, timeout_ms: Option<u64>) -> io::Result<u64>
     if timeout_ms == 0 {
         return Err(invalid("timeout_ms must be positive"));
     }
-    Ok(timeout_ms.min(MAX_TIMEOUT_MS))
+    Ok(timeout_ms.min(max_timeout_ms))
 }
 
 #[cfg(test)]
@@ -79,7 +125,10 @@ fn resolve_cwd(root: &Path, subpath: Option<&str>) -> io::Result<PathBuf> {
     resolve_cwd_with_sandbox(&sandbox, subpath)
 }
 
-fn resolve_cwd_with_sandbox(sandbox: &SandboxPath, subpath: Option<&str>) -> io::Result<PathBuf> {
+pub(crate) fn resolve_cwd_with_sandbox(
+    sandbox: &SandboxPath,
+    subpath: Option<&str>,
+) -> io::Result<PathBuf> {
     let relative = subpath.unwrap_or(".");
     if sandbox.is_unrestricted() {
         if relative.is_empty() || relative.contains('\0') {
@@ -138,7 +187,14 @@ fn build_command(command: &str, shell: Shell) -> io::Result<Command> {
             Ok(invocation)
         }
         Shell::Cmd => cmd_command(command),
+        Shell::Sh => sh_command(command),
     }
+}
+
+fn sh_command(command: &str) -> io::Result<Command> {
+    let mut invocation = Command::new("sh");
+    invocation.args(["-c", command]);
+    Ok(invocation)
 }
 
 fn powershell_script(command: &str) -> String {
@@ -298,9 +354,10 @@ mod tests {
             serde_json::from_str::<Shell>("\"cmd\"").unwrap(),
             Shell::Cmd
         );
-        assert!(serde_json::from_str::<Shell>("\"sh\"").is_err());
+        assert_eq!(serde_json::from_str::<Shell>("\"sh\"").unwrap(), Shell::Sh);
+        assert!(serde_json::from_str::<Shell>("\"bash\"").is_err());
         let schema = serde_json::to_string(&schemars::schema_for!(Shell)).unwrap();
-        assert!(schema.contains("powershell") && schema.contains("cmd"));
+        assert!(schema.contains("powershell") && schema.contains("cmd") && schema.contains("sh"));
     }
 
     #[cfg(not(windows))]

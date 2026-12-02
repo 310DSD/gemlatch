@@ -15,13 +15,18 @@ use axum::{Json, Router};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use gemlatch::delegate::{
-    DelegateOptions, OutputFormat, run_delegate, run_probe_cdp, run_task_cancel, run_task_status,
-    run_task_submit, run_workspace_get, run_workspace_set,
+    BatchCliOptions, DelegateError, DelegateErrorKind, DelegateOptions, MAX_COMPACT_REPORT_BYTES,
+    OutputFormat, emit_error_json, parse_web_model_candidates, run_delegate, run_delegate_batch,
+    run_probe_cdp, run_task_cancel, run_task_status, run_task_submit, run_workspace_get,
+    run_workspace_set,
 };
 use gemlatch::exec::AllowlistExecutor;
 use gemlatch::guard::ExecutionGuard;
 use gemlatch::sandbox::strip_verbatim_prefix;
-use gemlatch::task_bus::{CancelTaskRequest, FinalizeTaskRequest, SubmitTaskRequest, TaskBusError};
+use gemlatch::task_bus::{
+    CancelTaskRequest, DEFAULT_ACCEPTANCE_TIMEOUT_SEC, DEFAULT_MAX_ACCEPTANCE_RETRIES,
+    FinalizeTaskRequest, SubmitTaskRequest, TaskBusError, TaskTemplate,
+};
 use gemlatch::tools::{AgentTools, McpServer, ToolOptions, tool_definitions_with_options};
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
@@ -73,7 +78,9 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Delegate a task to Gemini Web via local Chrome CDP and block until completion.
-    Delegate(DelegateArgs),
+    Delegate(Box<DelegateArgs>),
+    /// Execute a sequential batch queue of delegated tasks from a JSON manifest.
+    DelegateBatch(DelegateBatchArgs),
     /// Manage delegated tasks or probe Chrome CDP connectivity.
     Task {
         #[command(subcommand)]
@@ -118,9 +125,24 @@ struct DelegateArgs {
     /// Repeatable task constraint.
     #[arg(long = "constraint")]
     constraints: Vec<String>,
-    /// Repeatable acceptance criterion.
+    /// Repeatable server-side acceptance command (executed on report_task_done; supports preset:<name>).
     #[arg(long = "acceptance")]
+    acceptance_commands: Vec<String>,
+    /// Repeatable plain-text acceptance note (passed to Web as acceptance_criteria).
+    #[arg(long = "acceptance-note")]
     acceptance_criteria: Vec<String>,
+    /// Working directory for acceptance commands (relative to workspace root, or absolute in unrestricted mode).
+    #[arg(long)]
+    acceptance_cwd: Option<String>,
+    /// Per-command timeout in seconds for acceptance commands (default 180, max 600).
+    #[arg(long, default_value_t = DEFAULT_ACCEPTANCE_TIMEOUT_SEC)]
+    acceptance_timeout_sec: u64,
+    /// Maximum report_task_done attempts before acceptance gate marks task failed (default 3, range 1..=10).
+    #[arg(long, default_value_t = DEFAULT_MAX_ACCEPTANCE_RETRIES)]
+    max_acceptance_retries: u32,
+    /// Task template injecting standardized instructions into get_pending_task.
+    #[arg(long, value_enum)]
+    template: Option<TaskTemplate>,
     /// Repeatable workspace-relative context file hint.
     #[arg(long = "context-file")]
     context_files: Vec<String>,
@@ -139,9 +161,9 @@ struct DelegateArgs {
     /// Required Gemini Web UI mode (e.g. "task" or "chat"; or GEMLATCH_UI_MODE env). Fails closed if unmet.
     #[arg(long)]
     ui_mode: Option<String>,
-    /// Required Gemini Web model name (e.g. "Hydrogen"; or GEMLATCH_WEB_MODEL env). Fails closed if unmet.
-    #[arg(long)]
-    web_model: Option<String>,
+    /// Required Gemini Web model name(s), comma-separated or repeatable (e.g. "Hydrogen,Pro"; or GEMLATCH_WEB_MODEL env). Fails closed if none match.
+    #[arg(long = "web-model")]
+    web_models: Vec<String>,
     /// Start a fresh Gemini Web chat (default).
     #[arg(long, conflicts_with = "continue_chat")]
     new_chat: bool,
@@ -169,6 +191,61 @@ struct DelegateArgs {
     /// Optional target workspace directory; auto-switches gateway before delegating if different.
     #[arg(long)]
     workspace: Option<PathBuf>,
+    /// Optional path overriding full report JSON output (defaults to .mcp-trash/reports/<task_id>.json).
+    #[arg(long)]
+    report_path: Option<PathBuf>,
+    /// Maximum UTF-8 bytes for compact stdout report (default 3072).
+    #[arg(long, default_value_t = MAX_COMPACT_REPORT_BYTES)]
+    max_stdout_bytes: usize,
+    /// Run a second independent read-only Gemini Web session to cross-review changes.
+    #[arg(long)]
+    cross_review: bool,
+    /// Candidate model(s) for cross-review session (defaults to --web-model).
+    #[arg(long = "review-model")]
+    review_models: Vec<String>,
+    /// Timeout in seconds for cross-review session (default 300).
+    #[arg(long, default_value_t = 300)]
+    review_timeout_sec: u64,
+    /// Exit with code 14 if cross-review finds BLOCKER or CHANGES_REQUESTED.
+    #[arg(long)]
+    fail_on_review_blocker: bool,
+}
+
+#[derive(Args)]
+struct DelegateBatchArgs {
+    /// Path to JSON batch manifest file.
+    #[arg(long)]
+    batch_file: PathBuf,
+    /// Local gemlatch gateway port.
+    #[arg(long, default_value_t = 3006)]
+    port: u16,
+    /// Local Chrome DevTools Protocol (CDP) port.
+    #[arg(long, default_value_t = 9222)]
+    cdp_port: u16,
+    /// Custom MCP App name to @-mention in a new Gemini Web chat (or GEMLATCH_MENTION env).
+    #[arg(long)]
+    mention: Option<String>,
+    /// Default Gemini Web UI mode (or GEMLATCH_UI_MODE env).
+    #[arg(long)]
+    ui_mode: Option<String>,
+    /// Default candidate Gemini Web model(s), comma-separated or repeatable (or GEMLATCH_WEB_MODEL env).
+    #[arg(long = "web-model")]
+    web_models: Vec<String>,
+    /// Stop queue on general task failure (blocking errors always abort).
+    #[arg(long)]
+    stop_on_error: bool,
+    /// Maximum UTF-8 bytes for compact stdout report (default 3072).
+    #[arg(long, default_value_t = MAX_COMPACT_REPORT_BYTES)]
+    max_stdout_bytes: usize,
+    /// Optional path overriding full batch report JSON output.
+    #[arg(long)]
+    report_path: Option<PathBuf>,
+    /// Output format on stdout.
+    #[arg(long, value_enum, default_value_t = CliFormat::Json)]
+    format: CliFormat,
+    /// Optional TOML file overriding built-in Gemini Web DOM selectors.
+    #[arg(long)]
+    selectors: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -205,7 +282,17 @@ enum TaskAction {
         #[arg(long = "constraint")]
         constraints: Vec<String>,
         #[arg(long = "acceptance")]
+        acceptance_commands: Vec<String>,
+        #[arg(long = "acceptance-note")]
         acceptance_criteria: Vec<String>,
+        #[arg(long)]
+        acceptance_cwd: Option<String>,
+        #[arg(long, default_value_t = DEFAULT_ACCEPTANCE_TIMEOUT_SEC)]
+        acceptance_timeout_sec: u64,
+        #[arg(long, default_value_t = DEFAULT_MAX_ACCEPTANCE_RETRIES)]
+        max_acceptance_retries: u32,
+        #[arg(long, value_enum)]
+        template: Option<TaskTemplate>,
         #[arg(long = "context-file")]
         context_files: Vec<String>,
         #[arg(long)]
@@ -869,10 +956,19 @@ async fn main() {
     let cli = Cli::parse();
     match cli.command {
         Some(Commands::Delegate(args)) => {
+            let args = *args;
+            let format = match args.format {
+                CliFormat::Json => OutputFormat::Json,
+                CliFormat::Markdown => OutputFormat::Markdown,
+            };
             let prompt = match resolve_prompt(args.task_file, args.prompt) {
                 Ok(p) => p,
                 Err(error) => {
-                    eprintln!("gemlatch delegate: {error}");
+                    let err = DelegateError::new(DelegateErrorKind::LocalError, error.to_string());
+                    eprintln!("gemlatch delegate: {}", err.message);
+                    if format == OutputFormat::Json {
+                        println!("{}", emit_error_json(&err));
+                    }
                     std::process::exit(1);
                 }
             };
@@ -884,33 +980,83 @@ async fn main() {
                 .or_else(|| std::env::var("GEMLATCH_UI_MODE").ok())
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty());
-            let web_model = args
-                .web_model
-                .or_else(|| std::env::var("GEMLATCH_WEB_MODEL").ok())
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty());
+            let web_model_candidates = if !args.web_models.is_empty() {
+                parse_web_model_candidates(&args.web_models)
+            } else if let Ok(env_val) = std::env::var("GEMLATCH_WEB_MODEL") {
+                parse_web_model_candidates(&[env_val])
+            } else {
+                Vec::new()
+            };
+            let review_model_candidates = parse_web_model_candidates(&args.review_models);
             let code = run_delegate(DelegateOptions {
                 prompt,
                 constraints: args.constraints,
                 acceptance_criteria: args.acceptance_criteria,
+                acceptance_commands: args.acceptance_commands,
+                acceptance_cwd: args.acceptance_cwd,
+                acceptance_timeout_sec: args.acceptance_timeout_sec,
+                max_acceptance_retries: args.max_acceptance_retries,
+                template: args.template,
                 context_files: args.context_files,
                 review_feedback: args.review_feedback,
                 port: args.port,
                 cdp_port: args.cdp_port,
                 mention,
                 ui_mode,
-                web_model,
+                web_model_candidates,
                 continue_chat: args.continue_chat,
                 force: args.force,
                 timeout_sec: args.timeout_sec,
                 approval_timeout_sec: args.approval_timeout_sec,
                 nudge_once: !args.no_nudge,
-                format: match args.format {
-                    CliFormat::Json => OutputFormat::Json,
-                    CliFormat::Markdown => OutputFormat::Markdown,
-                },
+                format,
                 selectors_path: args.selectors,
                 workspace: args.workspace,
+                report_path: args.report_path,
+                max_stdout_bytes: args.max_stdout_bytes,
+                cross_review: args.cross_review,
+                review_model_candidates,
+                review_timeout_sec: args.review_timeout_sec,
+                fail_on_review_blocker: args.fail_on_review_blocker,
+                persist_session: true,
+                batch_id: None,
+                batch_index: None,
+            })
+            .await;
+            std::process::exit(code);
+        }
+        Some(Commands::DelegateBatch(args)) => {
+            let format = match args.format {
+                CliFormat::Json => OutputFormat::Json,
+                CliFormat::Markdown => OutputFormat::Markdown,
+            };
+            let mention = args
+                .mention
+                .or_else(|| std::env::var("GEMLATCH_MENTION").ok());
+            let ui_mode = args
+                .ui_mode
+                .or_else(|| std::env::var("GEMLATCH_UI_MODE").ok())
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let web_model_candidates = if !args.web_models.is_empty() {
+                parse_web_model_candidates(&args.web_models)
+            } else if let Ok(env_val) = std::env::var("GEMLATCH_WEB_MODEL") {
+                parse_web_model_candidates(&[env_val])
+            } else {
+                Vec::new()
+            };
+            let code = run_delegate_batch(BatchCliOptions {
+                batch_file: args.batch_file,
+                port: args.port,
+                cdp_port: args.cdp_port,
+                mention,
+                ui_mode,
+                web_model_candidates,
+                stop_on_error: args.stop_on_error,
+                max_stdout_bytes: args.max_stdout_bytes,
+                report_path: args.report_path,
+                format,
+                selectors_path: args.selectors,
             })
             .await;
             std::process::exit(code);
@@ -941,7 +1087,12 @@ async fn main() {
                     task_file,
                     prompt,
                     constraints,
+                    acceptance_commands,
                     acceptance_criteria,
+                    acceptance_cwd,
+                    acceptance_timeout_sec,
+                    max_acceptance_retries,
+                    template,
                     context_files,
                     review_feedback,
                     force,
@@ -952,6 +1103,11 @@ async fn main() {
                             &p,
                             constraints,
                             acceptance_criteria,
+                            acceptance_commands,
+                            acceptance_cwd,
+                            acceptance_timeout_sec,
+                            max_acceptance_retries,
+                            template,
                             context_files,
                             review_feedback,
                             force,

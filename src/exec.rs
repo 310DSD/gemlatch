@@ -260,11 +260,43 @@ impl AllowlistExecutor {
         timeout_ms: Option<u64>,
         cancel_token: CancellationToken,
     ) -> Result<ExecResult, ExecError> {
-        let (preset, final_args) = self.prepare(name, args)?;
         let workdir = self.sandbox.resolve_existing(".")?;
         let timeout_ms = timeout_ms
             .unwrap_or(self.max_timeout_ms)
             .min(self.max_timeout_ms);
+        self.execute_inner(name, args, &workdir, timeout_ms, cancel_token)
+            .await
+    }
+
+    pub async fn execute_with_override(
+        &self,
+        name: &str,
+        args: &[String],
+        workdir_override: Option<&Path>,
+        timeout_ms_override: u64,
+        cancel_token: CancellationToken,
+    ) -> Result<ExecResult, ExecError> {
+        let default_workdir;
+        let workdir = match workdir_override {
+            Some(dir) => dir,
+            None => {
+                default_workdir = self.sandbox.resolve_existing(".")?;
+                &default_workdir
+            }
+        };
+        self.execute_inner(name, args, workdir, timeout_ms_override, cancel_token)
+            .await
+    }
+
+    async fn execute_inner(
+        &self,
+        name: &str,
+        args: &[String],
+        workdir: &Path,
+        timeout_ms: u64,
+        cancel_token: CancellationToken,
+    ) -> Result<ExecResult, ExecError> {
+        let (preset, final_args) = self.prepare(name, args)?;
         if timeout_ms == 0 {
             return Err(ExecError::Rejected("timeout_ms must be positive".into()));
         }
@@ -876,5 +908,63 @@ mod tests {
         assert!(output.starts_with(&"A".repeat(HEAD_BYTES)));
         assert!(output.contains("output truncated"));
         assert!(output.ends_with(&"Z".repeat(TAIL_BYTES)));
+    }
+
+    #[test]
+    fn bundled_allowlist_examples_load_cleanly() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        fs::create_dir(&root).unwrap();
+
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            (
+                "allowlist.toml",
+                &["cargo_check", "git_readonly"],
+                &["cargo_test"],
+            ),
+            (
+                "examples/allowlist.writable.toml",
+                &[],
+                &["cargo_any", "git_any"],
+            ),
+            (
+                "examples/allowlist.python.toml",
+                &["ruff_check", "mypy_check", "git_readonly"],
+                &["pytest_run"],
+            ),
+            (
+                "examples/allowlist.node.toml",
+                &["tsc_check", "eslint_check", "git_readonly"],
+                &["vitest_run", "npm_test"],
+            ),
+            (
+                "examples/allowlist.go.toml",
+                &["go_vet", "git_readonly"],
+                &["go_test"],
+            ),
+        ];
+
+        for (rel_path, readonly_presets, writable_presets) in cases {
+            let allowlist_path = manifest_dir.join(rel_path);
+            let executor = AllowlistExecutor::load(&root, &allowlist_path)
+                .unwrap_or_else(|err| panic!("failed to load {rel_path}: {err}"));
+            for preset in *readonly_presets {
+                assert!(
+                    executor.validate_verify(preset).is_ok(),
+                    "{rel_path}: expected {preset} to be valid verify target"
+                );
+            }
+            for preset in *writable_presets {
+                assert!(
+                    executor.validate_verify(preset).is_err(),
+                    "{rel_path}: expected {preset} to be rejected as verify target"
+                );
+                assert!(
+                    executor.validate(preset, &[]).is_ok(),
+                    "{rel_path}: expected {preset} default invocation to validate"
+                );
+            }
+        }
     }
 }

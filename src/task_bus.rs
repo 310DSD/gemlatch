@@ -19,6 +19,18 @@ const MAX_TASK_HISTORY: usize = 20;
 const MAX_RECENT_TOOLS: usize = 16;
 const MAX_REPORT_SUMMARY_BYTES: usize = 8 * 1024;
 const MAX_PROMPT_BYTES: usize = 64 * 1024;
+pub const DEFAULT_ACCEPTANCE_TIMEOUT_SEC: u64 = 180;
+pub const MAX_ACCEPTANCE_TIMEOUT_SEC: u64 = 600;
+pub const DEFAULT_MAX_ACCEPTANCE_RETRIES: u32 = 3;
+pub const MAX_ACCEPTANCE_RETRIES_LIMIT: u32 = 10;
+
+fn default_acceptance_timeout_sec() -> u64 {
+    DEFAULT_ACCEPTANCE_TIMEOUT_SEC
+}
+
+fn default_max_acceptance_retries() -> u32 {
+    DEFAULT_MAX_ACCEPTANCE_RETRIES
+}
 
 #[derive(Debug, Error)]
 pub enum TaskBusError {
@@ -77,6 +89,53 @@ impl From<ReportStatus> for TaskStatus {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskTemplate {
+    Recon,
+    Build,
+    Test,
+    Review,
+}
+
+impl TaskTemplate {
+    pub fn instructions(self) -> &'static str {
+        match self {
+            Self::Recon => {
+                "TEMPLATE [recon]: Strictly read-only (do NOT write files or run mutating commands; avoid Allow prompts). Return exact file_path:line_number references, key symbol signatures, call chains, and risk points."
+            }
+            Self::Build => {
+                "TEMPLATE [build]: Read all relevant files first, then batch edits into minimal (1-2) multi-file safe_patch calls. Stay strictly within directory boundaries; do NOT run git commit/push. Ensure acceptance commands pass before submitting and populate risk_points."
+            }
+            Self::Test => {
+                "TEMPLATE [test]: Focus on test coverage, edge cases, and deterministic tests. Batch test file writes; do NOT weaken assertions or alter unrelated production logic."
+            }
+            Self::Review => {
+                "TEMPLATE [review]: Strictly read-only review using git_diff/batch_read/code_search. Categorize findings as BLOCKER / WARNING / NIT and conclude with APPROVE or CHANGES_REQUESTED."
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AcceptanceCommandResult {
+    pub command: String,
+    pub passed: bool,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub duration_ms: u64,
+    pub output_tail: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AcceptanceAttempt {
+    pub attempt: u32,
+    pub timestamp: String,
+    pub passed: bool,
+    pub total_duration_ms: u64,
+    pub results: Vec<AcceptanceCommandResult>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TaskReport {
     pub status: ReportStatus,
@@ -88,6 +147,10 @@ pub struct TaskReport {
     pub blockers: Vec<String>,
     #[serde(default)]
     pub questions: Vec<String>,
+    #[serde(default)]
+    pub risk_points: Vec<String>,
+    #[serde(default)]
+    pub acceptance_passed: Option<bool>,
     pub reported_at: String,
 }
 
@@ -102,9 +165,27 @@ pub struct TaskRecord {
     #[serde(default)]
     pub acceptance_criteria: Vec<String>,
     #[serde(default)]
+    pub acceptance_commands: Vec<String>,
+    #[serde(default)]
+    pub acceptance_cwd: Option<String>,
+    #[serde(default = "default_acceptance_timeout_sec")]
+    pub acceptance_timeout_sec: u64,
+    #[serde(default = "default_max_acceptance_retries")]
+    pub max_acceptance_retries: u32,
+    #[serde(default)]
+    pub acceptance_attempts: u32,
+    #[serde(default)]
+    pub acceptance_history: Vec<AcceptanceAttempt>,
+    #[serde(default)]
+    pub template: Option<TaskTemplate>,
+    #[serde(default)]
     pub context_files: Vec<String>,
     pub review_feedback: Option<String>,
     pub base_head: Option<String>,
+    #[serde(default)]
+    pub batch_id: Option<String>,
+    #[serde(default)]
+    pub batch_index: Option<usize>,
     pub created_at: String,
     pub claimed_at: Option<String>,
     pub updated_at: String,
@@ -125,11 +206,25 @@ pub struct SubmitTaskRequest {
     #[serde(default)]
     pub acceptance_criteria: Vec<String>,
     #[serde(default)]
+    pub acceptance_commands: Vec<String>,
+    #[serde(default)]
+    pub acceptance_cwd: Option<String>,
+    #[serde(default)]
+    pub acceptance_timeout_sec: Option<u64>,
+    #[serde(default)]
+    pub max_acceptance_retries: Option<u32>,
+    #[serde(default)]
+    pub template: Option<TaskTemplate>,
+    #[serde(default)]
     pub context_files: Vec<String>,
     #[serde(default)]
     pub review_feedback: Option<String>,
     #[serde(default)]
     pub base_head: Option<String>,
+    #[serde(default)]
+    pub batch_id: Option<String>,
+    #[serde(default)]
+    pub batch_index: Option<usize>,
     #[serde(default)]
     pub force: bool,
 }
@@ -155,6 +250,8 @@ pub struct FinalizeTaskRequest {
     pub blockers: Vec<String>,
     #[serde(default)]
     pub questions: Vec<String>,
+    #[serde(default)]
+    pub risk_points: Vec<String>,
     #[serde(default)]
     pub abort_inflight: bool,
 }
@@ -225,12 +322,47 @@ impl TaskBus {
         })
     }
 
+    pub fn with_unrestricted(mut self, enabled: bool) -> Self {
+        self.sandbox = self.sandbox.clone().with_unrestricted(enabled);
+        self
+    }
+
     pub fn submit_task(&self, req: SubmitTaskRequest) -> Result<TaskRecord, TaskBusError> {
         if req.prompt.trim().is_empty() {
             return Err(TaskBusError::InvalidInput(
                 "prompt must not be empty".into(),
             ));
         }
+        for cmd in &req.acceptance_commands {
+            if cmd.trim().is_empty() || cmd.contains('\0') {
+                return Err(TaskBusError::InvalidInput(
+                    "acceptance_commands must not be empty or contain NUL".into(),
+                ));
+            }
+        }
+        if let Some(ref cwd) = req.acceptance_cwd {
+            crate::shell::resolve_cwd_with_sandbox(&self.sandbox, Some(cwd)).map_err(|err| {
+                TaskBusError::InvalidInput(format!("invalid acceptance_cwd '{cwd}': {err}"))
+            })?;
+        }
+        let acceptance_timeout_sec = match req.acceptance_timeout_sec {
+            Some(0) => {
+                return Err(TaskBusError::InvalidInput(
+                    "acceptance_timeout_sec must be between 1 and 600".into(),
+                ));
+            }
+            Some(sec) => sec.min(MAX_ACCEPTANCE_TIMEOUT_SEC),
+            None => DEFAULT_ACCEPTANCE_TIMEOUT_SEC,
+        };
+        let max_acceptance_retries = match req.max_acceptance_retries {
+            Some(n) if !(1..=MAX_ACCEPTANCE_RETRIES_LIMIT).contains(&n) => {
+                return Err(TaskBusError::InvalidInput(format!(
+                    "max_acceptance_retries must be between 1 and {MAX_ACCEPTANCE_RETRIES_LIMIT}"
+                )));
+            }
+            Some(n) => n,
+            None => DEFAULT_MAX_ACCEPTANCE_RETRIES,
+        };
         let mode = match req.mode.as_deref().unwrap_or("new") {
             "new" => "new".to_owned(),
             "continue" => "continue".to_owned(),
@@ -270,9 +402,18 @@ impl TaskBus {
             prompt: truncate_utf8(&req.prompt, MAX_PROMPT_BYTES, "\n[prompt truncated]"),
             constraints: req.constraints,
             acceptance_criteria: req.acceptance_criteria,
+            acceptance_commands: req.acceptance_commands,
+            acceptance_cwd: req.acceptance_cwd,
+            acceptance_timeout_sec,
+            max_acceptance_retries,
+            acceptance_attempts: 0,
+            acceptance_history: Vec::new(),
+            template: req.template,
             context_files: req.context_files,
             review_feedback: req.review_feedback,
             base_head: req.base_head,
+            batch_id: req.batch_id,
+            batch_index: req.batch_index,
             created_at: timestamp.clone(),
             claimed_at: None,
             updated_at: timestamp,
@@ -345,6 +486,8 @@ impl TaskBus {
         verification: Option<String>,
         blockers: Vec<String>,
         questions: Vec<String>,
+        risk_points: Vec<String>,
+        acceptance_passed: Option<bool>,
     ) -> Result<TaskRecord, TaskBusError> {
         let mut guard = self.state.lock().expect("task bus mutex poisoned");
         let mut next_data = guard.data.clone();
@@ -377,6 +520,8 @@ impl TaskBus {
             verification,
             blockers,
             questions,
+            risk_points,
+            acceptance_passed,
             reported_at: timestamp,
         });
         let record = task.clone();
@@ -385,6 +530,151 @@ impl TaskBus {
         guard.seq = next_seq;
         let _ = self.notify_tx.send(next_seq);
         Ok(record)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_acceptance_pass_and_complete(
+        &self,
+        task_id: &str,
+        total_duration_ms: u64,
+        results: Vec<AcceptanceCommandResult>,
+        summary: String,
+        changed_files: Vec<String>,
+        verification: Option<String>,
+        blockers: Vec<String>,
+        questions: Vec<String>,
+        risk_points: Vec<String>,
+    ) -> Result<TaskRecord, TaskBusError> {
+        let mut guard = self.state.lock().expect("task bus mutex poisoned");
+        let mut next_data = guard.data.clone();
+        let index = next_data
+            .tasks
+            .iter()
+            .rposition(|task| task.task_id == task_id)
+            .ok_or_else(|| TaskBusError::NotFound(task_id.to_owned()))?;
+        let current = next_data.tasks[index].status;
+        if current == TaskStatus::Completed {
+            return Ok(next_data.tasks[index].clone());
+        }
+        if current.is_terminal() {
+            return Err(TaskBusError::Conflict(format!(
+                "task {task_id} is already finalized with status {current:?}"
+            )));
+        }
+        let timestamp = now();
+        let next_seq = guard.seq.saturating_add(1);
+        let task = &mut next_data.tasks[index];
+        task.acceptance_attempts = task.acceptance_attempts.saturating_add(1);
+        task.acceptance_history.push(AcceptanceAttempt {
+            attempt: task.acceptance_attempts,
+            timestamp: timestamp.clone(),
+            passed: true,
+            total_duration_ms,
+            results,
+        });
+        task.status = TaskStatus::Completed;
+        task.updated_at = timestamp.clone();
+        task.completed_at = Some(timestamp.clone());
+        task.seq = next_seq;
+        task.report = Some(TaskReport {
+            status: ReportStatus::Completed,
+            summary: truncate_utf8(&summary, MAX_REPORT_SUMMARY_BYTES, "\n[summary truncated]"),
+            changed_files,
+            verification,
+            blockers,
+            questions,
+            risk_points,
+            acceptance_passed: Some(true),
+            reported_at: timestamp,
+        });
+        let record = task.clone();
+        persist_store(&self.sandbox, &next_data)?;
+        guard.data = next_data;
+        guard.seq = next_seq;
+        let _ = self.notify_tx.send(next_seq);
+        Ok(record)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_acceptance_failure(
+        &self,
+        task_id: &str,
+        total_duration_ms: u64,
+        results: Vec<AcceptanceCommandResult>,
+        summary: String,
+        changed_files: Vec<String>,
+        verification: Option<String>,
+        mut blockers: Vec<String>,
+        questions: Vec<String>,
+        risk_points: Vec<String>,
+    ) -> Result<(TaskRecord, bool, u32), TaskBusError> {
+        let mut guard = self.state.lock().expect("task bus mutex poisoned");
+        let mut next_data = guard.data.clone();
+        let index = next_data
+            .tasks
+            .iter()
+            .rposition(|task| task.task_id == task_id)
+            .ok_or_else(|| TaskBusError::NotFound(task_id.to_owned()))?;
+        let current = next_data.tasks[index].status;
+        if current.is_terminal() {
+            return Err(TaskBusError::Conflict(format!(
+                "task {task_id} is already finalized with status {current:?}"
+            )));
+        }
+        let timestamp = now();
+        let next_seq = guard.seq.saturating_add(1);
+        let task = &mut next_data.tasks[index];
+        task.acceptance_attempts = task.acceptance_attempts.saturating_add(1);
+        let attempt_num = task.acceptance_attempts;
+        let exhausted = attempt_num >= task.max_acceptance_retries;
+        let failed_summary: Vec<String> = results
+            .iter()
+            .filter(|r| !r.passed)
+            .map(|r| {
+                if r.timed_out {
+                    format!("{} (timed out after {}ms)", r.command, r.duration_ms)
+                } else {
+                    format!("{} (exit={:?})", r.command, r.exit_code)
+                }
+            })
+            .collect();
+        task.acceptance_history.push(AcceptanceAttempt {
+            attempt: attempt_num,
+            timestamp: timestamp.clone(),
+            passed: false,
+            total_duration_ms,
+            results,
+        });
+        task.updated_at = timestamp.clone();
+        task.seq = next_seq;
+        if exhausted {
+            task.status = TaskStatus::Failed;
+            task.completed_at = Some(timestamp.clone());
+            blockers.push(format!(
+                "Acceptance gate failed {attempt_num}/{} times: {}",
+                task.max_acceptance_retries,
+                failed_summary.join("; ")
+            ));
+            task.report = Some(TaskReport {
+                status: ReportStatus::Failed,
+                summary: truncate_utf8(&summary, MAX_REPORT_SUMMARY_BYTES, "\n[summary truncated]"),
+                changed_files,
+                verification,
+                blockers,
+                questions,
+                risk_points,
+                acceptance_passed: Some(false),
+                reported_at: timestamp,
+            });
+        } else if task.status != TaskStatus::Running {
+            task.status = TaskStatus::Running;
+        }
+        let record = task.clone();
+        persist_store(&self.sandbox, &next_data)?;
+        guard.data = next_data;
+        guard.seq = next_seq;
+        let _ = self.notify_tx.send(next_seq);
+        Ok((record, exhausted, attempt_num))
     }
 
     pub fn cancel_task(&self, task_id: &str) -> Result<TaskRecord, TaskBusError> {
@@ -464,6 +754,8 @@ impl TaskBus {
                 verification: req.verification,
                 blockers: req.blockers,
                 questions: req.questions,
+                risk_points: req.risk_points,
+                acceptance_passed: None,
                 reported_at: timestamp,
             });
         }
@@ -654,9 +946,16 @@ mod tests {
             mode: None,
             constraints: vec!["no unwrap".into()],
             acceptance_criteria: vec!["cargo test passes".into()],
+            acceptance_commands: vec![],
+            acceptance_cwd: None,
+            acceptance_timeout_sec: None,
+            max_acceptance_retries: None,
+            template: None,
             context_files: vec!["src/main.rs".into()],
             review_feedback: None,
             base_head: Some("abc1234".into()),
+            batch_id: None,
+            batch_index: None,
             force,
         }
     }
@@ -700,6 +999,8 @@ mod tests {
             Some("cargo check ok".into()),
             vec![],
             vec![],
+            vec![],
+            None,
         )
         .unwrap();
 
@@ -755,5 +1056,92 @@ mod tests {
         let snap = bus.get_task(&task.task_id).unwrap();
         assert_eq!(snap.mcp_heartbeat.recent_tools.len(), 1);
         assert_eq!(snap.mcp_heartbeat.recent_tools[0].tool, "code_search");
+    }
+
+    #[test]
+    fn legacy_tasks_json_deserializes_with_serde_defaults() {
+        let temp = tempdir().unwrap();
+        fs::create_dir_all(temp.path().join(".mcp-trash")).unwrap();
+        let legacy = serde_json::json!({
+            "tasks": [{
+                "task_id": "task_legacy_1",
+                "mode": "new",
+                "status": "completed",
+                "prompt": "Legacy prompt",
+                "constraints": [],
+                "acceptance_criteria": ["old note"],
+                "context_files": [],
+                "review_feedback": null,
+                "base_head": null,
+                "created_at": "2026-01-01T00:00:00Z",
+                "claimed_at": null,
+                "updated_at": "2026-01-01T00:00:00Z",
+                "completed_at": "2026-01-01T00:01:00Z",
+                "report": {
+                    "status": "completed",
+                    "summary": "Done",
+                    "changed_files": [],
+                    "verification": null,
+                    "blockers": [],
+                    "questions": [],
+                    "reported_at": "2026-01-01T00:01:00Z"
+                },
+                "seq": 1
+            }]
+        });
+        fs::write(
+            temp.path().join(TASKS_PATH),
+            serde_json::to_string_pretty(&legacy).unwrap(),
+        )
+        .unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        let snap = bus.get_task("task_legacy_1").unwrap();
+        assert_eq!(
+            snap.task.acceptance_timeout_sec,
+            DEFAULT_ACCEPTANCE_TIMEOUT_SEC
+        );
+        assert_eq!(
+            snap.task.max_acceptance_retries,
+            DEFAULT_MAX_ACCEPTANCE_RETRIES
+        );
+        assert!(snap.task.acceptance_commands.is_empty());
+        assert!(snap.task.template.is_none());
+        let rep = snap.task.report.unwrap();
+        assert!(rep.risk_points.is_empty());
+        assert!(rep.acceptance_passed.is_none());
+    }
+
+    #[test]
+    fn acceptance_cwd_validation_enforces_sandbox_and_unrestricted_mode() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("root");
+        let sub = root.join("sub");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let sandbox_bus = TaskBus::load(&root).unwrap();
+        let mut bad_rel = sample_req("bad cwd", false);
+        bad_rel.acceptance_cwd = Some("../outside".into());
+        assert!(matches!(
+            sandbox_bus.submit_task(bad_rel),
+            Err(TaskBusError::InvalidInput(_))
+        ));
+
+        let mut missing = sample_req("missing cwd", false);
+        missing.acceptance_cwd = Some("nope".into());
+        assert!(matches!(
+            sandbox_bus.submit_task(missing),
+            Err(TaskBusError::InvalidInput(_))
+        ));
+
+        let mut good = sample_req("good cwd", true);
+        good.acceptance_cwd = Some("sub".into());
+        assert!(sandbox_bus.submit_task(good).is_ok());
+
+        let unrestricted_bus = TaskBus::load(&root).unwrap().with_unrestricted(true);
+        let mut abs = sample_req("abs cwd", true);
+        abs.acceptance_cwd = Some(outside.display().to_string());
+        assert!(unrestricted_bus.submit_task(abs).is_ok());
     }
 }
