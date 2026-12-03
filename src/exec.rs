@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use regex::Regex;
 use serde::Deserialize;
@@ -67,15 +67,39 @@ struct PresetConfig {
     #[serde(default)]
     allowed_subcommands: Vec<String>,
     allowed_arg_pattern: Option<String>,
+    /// Regex applied only to caller-supplied extra args (and default_args), leaving
+    /// `fixed_args` unchecked by this pattern.
+    #[serde(default)]
+    extra_arg_pattern: Option<String>,
+    /// Regex rejecting any dangerous flag/token inside `final_args`.
+    #[serde(default)]
+    disallowed_arg_pattern: Option<String>,
+    /// Exact forbidden flags/tokens rejected anywhere in `final_args`.
+    #[serde(default)]
+    disallowed_args: Vec<String>,
+    /// Short operator-authored hint surfaced to MCP clients for this preset.
+    #[serde(default)]
+    description: Option<String>,
     /// Operator assertion, not an OS-level sandbox. E.g. cargo check runs build.rs.
     #[serde(default)]
     read_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresetSummary {
+    pub name: String,
+    pub program: String,
+    pub read_only: bool,
+    pub allows_extra_args: bool,
+    pub description: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 struct Preset {
     config: PresetConfig,
     arg_pattern: Option<Regex>,
+    extra_arg_pattern: Option<Regex>,
+    disallowed_arg_pattern: Option<Regex>,
 }
 
 #[derive(Clone, Debug)]
@@ -175,21 +199,21 @@ impl AllowlistExecutor {
             {
                 validate_argument(argument)?;
             }
-            let arg_pattern = config
-                .allowed_arg_pattern
-                .as_ref()
-                .map(|pattern| {
-                    Regex::new(&format!(r"\A(?:{pattern})\z"))
-                        .map_err(|error| ExecError::InvalidConfig(format!("{name}: {error}")))
-                })
-                .transpose()?;
+            let arg_pattern = compile_arg_regex(&name, config.allowed_arg_pattern.as_deref())?;
+            let extra_arg_pattern = compile_arg_regex(&name, config.extra_arg_pattern.as_deref())?;
+            let disallowed_arg_pattern =
+                compile_arg_regex(&name, config.disallowed_arg_pattern.as_deref())?;
             let preset = Preset {
                 config,
                 arg_pattern,
+                extra_arg_pattern,
+                disallowed_arg_pattern,
             };
-            // Validate the complete default invocation through the same argument,
-            // subcommand and read-only restrictions as explicit calls. Presets
-            // without fixed/default args may still require caller arguments.
+            // Validate both extra_arg_pattern (when default_args are present) and
+            // the complete default invocation through the same rules as explicit calls.
+            if !preset.config.default_args.is_empty() {
+                validate_extra_args(&preset, &preset.config.default_args)?;
+            }
             if !preset.config.fixed_args.is_empty() || !preset.config.default_args.is_empty() {
                 let mut default_invocation = preset.config.fixed_args.clone();
                 default_invocation.extend_from_slice(&preset.config.default_args);
@@ -226,6 +250,47 @@ impl AllowlistExecutor {
     /// Whether unrestricted filesystem mode was enabled in allowlist.toml.
     pub fn allow_unrestricted_fs(&self) -> bool {
         self.allow_unrestricted_fs
+    }
+
+    /// Guard sensitive gateway files (such as `allowlist.toml`, `secret.key`, and
+    /// password files) against path arguments passed to preset executions.
+    pub fn with_protected_paths(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.sandbox = self.sandbox.with_protected_paths(paths);
+        self
+    }
+
+    /// True only when at least one preset is configured and every preset in
+    /// the loaded allowlist is explicitly marked `read_only = true`.
+    pub fn all_presets_readonly(&self) -> bool {
+        !self.presets.is_empty() && self.presets.values().all(|preset| preset.config.read_only)
+    }
+
+    pub fn is_readonly_preset(&self, name: &str) -> bool {
+        self.presets
+            .get(name)
+            .is_some_and(|preset| preset.config.read_only)
+    }
+
+    pub fn preset_program(&self, name: &str) -> Option<&str> {
+        self.presets
+            .get(name)
+            .map(|preset| preset.config.program.as_str())
+    }
+
+    pub fn preset_summaries(&self) -> Vec<PresetSummary> {
+        self.presets
+            .iter()
+            .map(|(name, preset)| PresetSummary {
+                name: name.clone(),
+                program: preset.config.program.clone(),
+                read_only: preset.config.read_only,
+                allows_extra_args: preset
+                    .config
+                    .allow_extra_args
+                    .unwrap_or(!preset.config.allowed_subcommands.is_empty()),
+                description: preset.config.description.clone(),
+            })
+            .collect()
     }
 
     pub fn validate(&self, preset: &str, args: &[String]) -> Result<(), ExecError> {
@@ -306,6 +371,13 @@ impl AllowlistExecutor {
                 elapsed_ms: 0,
             });
         }
+        #[cfg(target_os = "android")]
+        let mut command = {
+            let mut cmd = Command::new(crate::shell::android_resolve_program(&preset.program));
+            cmd.env("PATH", crate::shell::android_merged_path());
+            cmd
+        };
+        #[cfg(not(target_os = "android"))]
         let mut command = Command::new(&preset.program);
         command
             .args(&final_args)
@@ -365,6 +437,9 @@ impl AllowlistExecutor {
                 "preset {name} does not allow extra arguments"
             )));
         }
+        if !args.is_empty() {
+            validate_extra_args(preset, args)?;
+        }
         let mut final_args = preset.config.fixed_args.clone();
         if args.is_empty() {
             final_args.extend_from_slice(&preset.config.default_args);
@@ -372,6 +447,7 @@ impl AllowlistExecutor {
             final_args.extend_from_slice(args);
         }
         validate_final_args(preset, &final_args)?;
+        ensure_args_not_protected(&self.sandbox, &final_args)?;
         // Never invoke git's external diff/text conversion helpers.
         if program_name(&preset.config.program) == "git"
             && matches!(final_args.first().map(String::as_str), Some("diff" | "log"))
@@ -380,6 +456,28 @@ impl AllowlistExecutor {
         }
         Ok((&preset.config, final_args))
     }
+}
+
+fn compile_arg_regex(preset_name: &str, pattern: Option<&str>) -> Result<Option<Regex>, ExecError> {
+    pattern
+        .map(|raw| {
+            Regex::new(&format!(r"\A(?:{raw})\z"))
+                .map_err(|error| ExecError::InvalidConfig(format!("{preset_name}: {error}")))
+        })
+        .transpose()
+}
+
+fn validate_extra_args(preset: &Preset, extra_args: &[String]) -> Result<(), ExecError> {
+    if let Some(pattern) = preset.extra_arg_pattern.as_ref() {
+        for arg in extra_args {
+            if !pattern.is_match(arg) {
+                return Err(ExecError::Rejected(format!(
+                    "argument does not match extra_arg_pattern: {arg:?}"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn program_name(program: &str) -> String {
@@ -446,6 +544,25 @@ fn validate_final_args(preset: &Preset, args: &[String]) -> Result<(), ExecError
     for arg in args {
         validate_argument(arg)?;
         if preset
+            .config
+            .disallowed_args
+            .iter()
+            .any(|blocked| blocked == arg)
+        {
+            return Err(ExecError::Rejected(format!(
+                "argument is forbidden by disallowed_args: {arg:?}"
+            )));
+        }
+        if preset
+            .disallowed_arg_pattern
+            .as_ref()
+            .is_some_and(|pattern| pattern.is_match(arg))
+        {
+            return Err(ExecError::Rejected(format!(
+                "argument matches disallowed_arg_pattern: {arg:?}"
+            )));
+        }
+        if preset
             .arg_pattern
             .as_ref()
             .is_some_and(|pattern| !pattern.is_match(arg))
@@ -466,6 +583,42 @@ fn validate_final_args(preset: &Preset, args: &[String]) -> Result<(), ExecError
     }
     if program_name(&preset.config.program) == "git" && preset.config.read_only {
         validate_readonly_git(args)?;
+    }
+    Ok(())
+}
+
+fn ensure_args_not_protected(sandbox: &SandboxPath, args: &[String]) -> Result<(), ExecError> {
+    if !sandbox.has_protected_paths() {
+        return Ok(());
+    }
+    for arg in args {
+        let mut candidates = Vec::with_capacity(2);
+        if !arg.is_empty() && !arg.starts_with('-') {
+            candidates.push(arg.as_str());
+        }
+        if let Some((_, rhs)) = arg.split_once('=')
+            && !rhs.is_empty()
+        {
+            candidates.push(rhs);
+        }
+        for raw in candidates {
+            let path = Path::new(raw);
+            let candidate = if path.is_absolute() {
+                strip_verbatim_prefix(path)
+            } else {
+                strip_verbatim_prefix(sandbox.root()).join(path)
+            };
+            if sandbox.is_protected(&candidate) {
+                return Err(ExecError::Sandbox(SandboxError::ProtectedPath(candidate)));
+            }
+            if let Ok(canonical) = fs::canonicalize(&candidate)
+                && sandbox.is_protected(&canonical)
+            {
+                return Err(ExecError::Sandbox(SandboxError::ProtectedPath(
+                    strip_verbatim_prefix(&canonical),
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -966,5 +1119,181 @@ mod tests {
         assert!(res.passed(), "expected pass: {}", res.render());
         assert_eq!(res.exit_code, Some(0));
         assert!(res.output.contains("rustc"), "output: {}", res.output);
+    }
+
+    #[test]
+    fn android_module_allowlist_loads_rich_readonly_catalog_and_blocks_mutations() {
+        let (_temp, root, path) = config(include_str!("../android-module/allowlist.toml"));
+        let executor = AllowlistExecutor::load_with_unrestricted(&root, path, false).unwrap();
+        assert!(!executor.allow_shell_exec());
+        assert!(executor.allow_unrestricted_fs());
+        assert!(executor.all_presets_readonly());
+
+        let expected_presets = [
+            "id",
+            "uname",
+            "getenforce",
+            "uptime",
+            "date",
+            "hostname",
+            "getprop",
+            "dmesg",
+            "lsmod",
+            "sysctl",
+            "free",
+            "blkid",
+            "mount",
+            "df",
+            "du",
+            "ps",
+            "top",
+            "top_threads",
+            "pgrep",
+            "pidof",
+            "lsof",
+            "ls",
+            "stat",
+            "readlink",
+            "cat",
+            "head",
+            "tail",
+            "grep",
+            "find",
+            "sha256sum",
+            "wc",
+            "which",
+            "dumpsys",
+            "logcat",
+            "logcat_tail",
+            "pm_list",
+            "pm_path",
+            "pm_dump",
+            "settings_list",
+            "settings_get",
+            "service_list",
+            "am_get_user",
+            "am_get_config",
+            "wm_size",
+            "wm_density",
+            "ip_addr",
+            "ip_route",
+            "ip_link",
+            "ip_neigh",
+            "ip_rule",
+            "ss",
+            "netstat",
+            "ping",
+            "iptables_list",
+            "ip6tables_list",
+        ];
+        assert_eq!(executor.preset_summaries().len(), expected_presets.len());
+        for preset in expected_presets {
+            assert!(
+                executor.is_readonly_preset(preset),
+                "missing or non-readonly preset: {preset}"
+            );
+        }
+
+        // Positive validation checks
+        let valid_cases: &[(&str, &[&str])] = &[
+            ("id", &[]),
+            ("getprop", &["ro.build.version.release"]),
+            ("sysctl", &["vm.swappiness"]),
+            ("ps", &["-efZ"]),
+            ("ls", &["-laZ", "/data/adb/modules"]),
+            (
+                "tail",
+                &["-n", "50", "/data/adb/gemlatch/logs/gemlatch.log"],
+            ),
+            (
+                "grep",
+                &["-in", "error", "/data/adb/gemlatch/logs/supervisor.log"],
+            ),
+            ("find", &["/data/adb", "-maxdepth", "2", "-name", "*.sh"]),
+            ("dumpsys", &["deviceidle"]),
+            (
+                "logcat",
+                &["-b", "events", "-t", "100", "ActivityManager:I", "*:S"],
+            ),
+            ("pm_list", &["packages", "-3"]),
+            ("settings_get", &["global", "device_name"]),
+            ("ip_route", &["table", "all"]),
+            ("ping", &["1.1.1.1"]),
+            ("iptables_list", &["-S"]),
+        ];
+        for (preset, args) in valid_cases {
+            let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+            assert!(
+                executor.validate(preset, &owned).is_ok(),
+                "{preset} rejected valid args {args:?}"
+            );
+        }
+
+        // Security / mutation / hang rejection checks
+        let invalid_cases: &[(&str, &[&str])] = &[
+            ("dmesg", &["-c"]),
+            ("date", &["01010101"]),
+            ("hostname", &["evil"]),
+            ("mount", &["-o", "remount,rw", "/system"]),
+            ("sysctl", &["-w", "vm.swappiness=10"]),
+            ("sysctl", &["vm.swappiness=10"]),
+            ("tail", &["-f", "/data/adb/gemlatch/logs/gemlatch.log"]),
+            ("tail", &["-F", "/data/adb/gemlatch/logs/gemlatch.log"]),
+            (
+                "tail",
+                &["--follow", "/data/adb/gemlatch/logs/gemlatch.log"],
+            ),
+            ("logcat", &["-c"]),
+            ("logcat", &["-f", "/data/local/tmp/out.log"]),
+            ("logcat", &["-G", "4M"]),
+            ("dumpsys", &["deviceidle", "step"]),
+            ("dumpsys", &["gfxinfo", "com.example", "reset"]),
+            ("dumpsys", &["batterystats", "--reset"]),
+            ("find", &["/data", "-exec", "/system/bin/sh"]),
+            ("find", &["/data", "-delete"]),
+            ("find", &["/data", "-fprint", "/data/local/tmp/pwn"]),
+            ("grep", &["-r", "secret", "/data/adb/gemlatch"]),
+            ("grep", &["-f", "/data/adb/gemlatch/password.txt", "foo"]),
+            ("ping", &["-f", "1.1.1.1"]),
+            ("ping", &["-c", "999", "1.1.1.1"]),
+            ("iptables_list", &["-F"]),
+            ("iptables_list", &["-A", "INPUT"]),
+            ("ip6tables_list", &["-D", "INPUT"]),
+            ("settings_list", &["put"]),
+        ];
+        for (preset, args) in invalid_cases {
+            let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+            assert!(
+                executor.validate(preset, &owned).is_err(),
+                "{preset} unexpectedly accepted dangerous args {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn protected_paths_are_rejected_by_scoped_exec() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        fs::create_dir(&root).unwrap();
+        let allowlist = temp.path().join("allowlist.toml");
+        let pw_file = temp.path().join("password.txt");
+        fs::write(&allowlist, include_str!("../android-module/allowlist.toml")).unwrap();
+        fs::write(&pw_file, "super-secret-password\n").unwrap();
+
+        let executor = AllowlistExecutor::load_with_unrestricted(&root, &allowlist, true)
+            .unwrap()
+            .with_protected_paths([allowlist.clone(), pw_file.clone()]);
+
+        for target in [
+            pw_file.to_string_lossy().replace('\\', "/"),
+            allowlist.to_string_lossy().replace('\\', "/"),
+            "../password.txt".to_owned(),
+        ] {
+            let err = executor.validate("cat", &[target.clone()]).unwrap_err();
+            assert!(
+                matches!(err, ExecError::Sandbox(SandboxError::ProtectedPath(_))),
+                "expected ProtectedPath error for {target}, got {err:?}"
+            );
+        }
     }
 }

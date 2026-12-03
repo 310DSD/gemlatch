@@ -66,6 +66,10 @@ impl SandboxPath {
         self.unrestricted
     }
 
+    pub fn has_protected_paths(&self) -> bool {
+        !self.protected_paths.is_empty()
+    }
+
     pub fn is_protected(&self, resolved: &Path) -> bool {
         if self.protected_paths.is_empty() {
             return false;

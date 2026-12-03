@@ -10,6 +10,8 @@ use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+const DEFAULT_MAX_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
+
 #[derive(Debug, Error)]
 pub enum LocalHttpError {
     #[error("non-loopback host is forbidden: {0}")]
@@ -18,6 +20,8 @@ pub enum LocalHttpError {
     Io(#[from] io::Error),
     #[error("request timed out after {0} ms")]
     Timeout(u64),
+    #[error("HTTP response body exceeds the configured {limit} byte limit")]
+    ResponseTooLarge { limit: usize },
     #[error("malformed HTTP response: {0}")]
     Protocol(String),
     #[error("HTTP {status}: {body}")]
@@ -47,6 +51,25 @@ pub async fn request_raw(
     body: Option<&str>,
     timeout: Duration,
 ) -> Result<LocalHttpResponse, LocalHttpError> {
+    request_raw_with_limit(
+        port,
+        method,
+        path,
+        body,
+        timeout,
+        DEFAULT_MAX_RESPONSE_BODY_BYTES,
+    )
+    .await
+}
+
+pub async fn request_raw_with_limit(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    timeout: Duration,
+    max_response_body_bytes: usize,
+) -> Result<LocalHttpResponse, LocalHttpError> {
     let timeout_ms = timeout.as_millis() as u64;
     let fut = async move {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
@@ -64,14 +87,17 @@ pub async fn request_raw(
         stream.write_all(raw_req.as_bytes()).await?;
         stream.flush().await?;
 
-        read_http_response(&mut stream).await
+        read_http_response(&mut stream, max_response_body_bytes).await
     };
     tokio::time::timeout(timeout, fut)
         .await
         .map_err(|_| LocalHttpError::Timeout(timeout_ms))?
 }
 
-async fn read_http_response(stream: &mut TcpStream) -> Result<LocalHttpResponse, LocalHttpError> {
+async fn read_http_response(
+    stream: &mut TcpStream,
+    max_response_body_bytes: usize,
+) -> Result<LocalHttpResponse, LocalHttpError> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
 
@@ -117,6 +143,11 @@ async fn read_http_response(stream: &mut TcpStream) -> Result<LocalHttpResponse,
 
     let body_start = header_end + 4;
     if let Some(len) = content_length {
+        if len > max_response_body_bytes {
+            return Err(LocalHttpError::ResponseTooLarge {
+                limit: max_response_body_bytes,
+            });
+        }
         let target = body_start.saturating_add(len);
         while buf.len() < target {
             let n = stream.read(&mut tmp).await?;
@@ -134,7 +165,8 @@ async fn read_http_response(stream: &mut TcpStream) -> Result<LocalHttpResponse,
 
     if is_chunked {
         loop {
-            if let Ok(Some(decoded)) = try_decode_chunked(&buf[body_start..]) {
+            if let Some(decoded) = try_decode_chunked(&buf[body_start..], max_response_body_bytes)?
+            {
                 return Ok(LocalHttpResponse {
                     status,
                     body: decoded,
@@ -144,18 +176,35 @@ async fn read_http_response(stream: &mut TcpStream) -> Result<LocalHttpResponse,
             if n == 0 {
                 break;
             }
+            if buf.len().saturating_sub(body_start).saturating_add(n)
+                > max_response_body_bytes.saturating_add(64 * 1024)
+            {
+                return Err(LocalHttpError::ResponseTooLarge {
+                    limit: max_response_body_bytes,
+                });
+            }
             buf.extend_from_slice(&tmp[..n]);
         }
-        let body = try_decode_chunked(&buf[body_start..])?
+        let body = try_decode_chunked(&buf[body_start..], max_response_body_bytes)?
             .ok_or_else(|| LocalHttpError::Protocol("truncated chunked response".into()))?;
         return Ok(LocalHttpResponse { status, body });
     }
 
     // Fallback: read until peer closes connection.
+    if buf.len().saturating_sub(body_start) > max_response_body_bytes {
+        return Err(LocalHttpError::ResponseTooLarge {
+            limit: max_response_body_bytes,
+        });
+    }
     loop {
         let n = stream.read(&mut tmp).await?;
         if n == 0 {
             break;
+        }
+        if buf.len().saturating_sub(body_start).saturating_add(n) > max_response_body_bytes {
+            return Err(LocalHttpError::ResponseTooLarge {
+                limit: max_response_body_bytes,
+            });
         }
         buf.extend_from_slice(&tmp[..n]);
     }
@@ -212,7 +261,10 @@ pub async fn put_json<T: DeserializeOwned>(
     Ok(serde_json::from_str(&resp.body)?)
 }
 
-fn try_decode_chunked(mut input: &[u8]) -> Result<Option<String>, LocalHttpError> {
+fn try_decode_chunked(
+    mut input: &[u8],
+    max_response_body_bytes: usize,
+) -> Result<Option<String>, LocalHttpError> {
     let mut out = Vec::new();
     while let Some(pos) = input.windows(2).position(|w| w == b"\r\n") {
         let size_str = std::str::from_utf8(&input[..pos])
@@ -230,7 +282,13 @@ fn try_decode_chunked(mut input: &[u8]) -> Result<Option<String>, LocalHttpError
             }
             return Ok(None);
         }
-        if input.len() < size + 2 {
+        if out.len().saturating_add(size) > max_response_body_bytes {
+            return Err(LocalHttpError::ResponseTooLarge {
+                limit: max_response_body_bytes,
+            });
+        }
+        let framed_size = size.saturating_add(2);
+        if input.len() < framed_size {
             return Ok(None);
         }
         out.extend_from_slice(&input[..size]);
@@ -243,6 +301,14 @@ fn try_decode_chunked(mut input: &[u8]) -> Result<Option<String>, LocalHttpError
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn chunked_response_limit_is_enforced() {
+        assert!(matches!(
+            try_decode_chunked(b"4\r\ndata\r\n0\r\n\r\n", 3),
+            Err(LocalHttpError::ResponseTooLarge { limit: 3 })
+        ));
+    }
 
     #[tokio::test]
     async fn content_length_response_does_not_wait_for_keepalive_close() {

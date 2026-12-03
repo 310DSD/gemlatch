@@ -1,0 +1,654 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>GemLatch4Root</title>
+<style>
+  :root {
+    --bg: #0f1218;
+    --card: #171c26;
+    --card-2: #1f2634;
+    --border: #2c3547;
+    --text: #edf2f7;
+    --muted: #9aa7bd;
+    --accent: #4f9cf9;
+    --accent-2: #2563eb;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --err: #ef4444;
+    --radius: 14px;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 14px 14px 48px;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 14px;
+    line-height: 1.5;
+  }
+  h1 { font-size: 20px; margin: 0 0 4px; display: flex; align-items: center; gap: 8px; }
+  .subtitle { color: var(--muted); font-size: 12px; margin-bottom: 14px; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px;
+    margin-bottom: 12px;
+  }
+  .card-title {
+    font-size: 14px;
+    font-weight: 700;
+    margin: 0 0 10px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .badge {
+    display: inline-block;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    background: var(--card-2);
+    color: var(--muted);
+    border: 1px solid var(--border);
+  }
+  .badge.ok { color: #86efac; border-color: #166534; background: #052e16; }
+  .badge.warn { color: #fde68a; border-color: #92400e; background: #451a03; }
+  .badge.err { color: #fca5a5; border-color: #991b1b; background: #450a0a; }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .kv { background: var(--card-2); border-radius: 10px; padding: 8px 10px; }
+  .kv .k { font-size: 11px; color: var(--muted); }
+  .kv .v { font-size: 13px; font-weight: 600; word-break: break-all; font-family: var(--mono); }
+  .url-box {
+    background: #0b0e14;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px;
+    margin-top: 8px;
+    font-family: var(--mono);
+    font-size: 12px;
+    word-break: break-all;
+  }
+  .btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  button {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--card-2);
+    color: var(--text);
+    border-radius: 10px;
+    padding: 9px 13px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button.primary { background: var(--accent-2); border-color: var(--accent); color: #fff; }
+  button.danger { background: #7f1d1d; border-color: #b91c1c; color: #fee2e2; }
+  button.sm { padding: 6px 10px; font-size: 12px; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  label.field { display: block; margin-bottom: 10px; }
+  label.field > span { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; font-weight: 600; }
+  input[type="text"], input[type="password"], input[type="number"], select, textarea {
+    width: 100%;
+    background: #0b0e14;
+    border: 1px solid var(--border);
+    color: var(--text);
+    border-radius: 10px;
+    padding: 9px 11px;
+    font-size: 13px;
+    font-family: var(--mono);
+  }
+  .inline-input { display: flex; gap: 6px; align-items: center; }
+  .inline-input > input { flex: 1; }
+  .tabs { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
+  .tab {
+    padding: 6px 12px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--card-2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .tab.active { background: var(--accent-2); border-color: var(--accent); color: #fff; }
+  .check-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 8px 0;
+    font-size: 13px;
+  }
+  .check-row input { width: 17px; height: 17px; accent-color: var(--accent); }
+  .hint { font-size: 11px; color: var(--muted); margin-top: 4px; }
+  pre.log {
+    background: #0b0e14;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px;
+    font-family: var(--mono);
+    font-size: 11px;
+    white-space: pre-wrap;
+    word-break: break-all;
+    max-height: 260px;
+    overflow: auto;
+    margin: 0;
+  }
+  .hidden { display: none; }
+  .toast {
+    position: fixed;
+    left: 50%;
+    bottom: 16px;
+    transform: translateX(-50%);
+    background: #111827;
+    border: 1px solid var(--accent);
+    color: #fff;
+    padding: 8px 14px;
+    border-radius: 999px;
+    font-size: 12px;
+    z-index: 999;
+    display: none;
+  }
+</style>
+</head>
+<body>
+  <h1>GemLatch4Root <span id="stateBadge" class="badge">加载中</span></h1>
+  <div class="subtitle" id="deviceLine">正在读取设备与服务状态...</div>
+
+  <div id="noBridgeWarn" class="card hidden" style="border-color: var(--err);">
+    <strong>未检测到 KernelSU / WebUI X JS Bridge (window.ksu)</strong>
+    <div class="hint">请在 KernelSU Manager（或支持 WebUI 的 Magisk/APatch 管理器）中打开本模块页面。</div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">
+      <span>运行状态与连接端点</span>
+      <button class="sm" onclick="refreshState()">刷新</button>
+    </div>
+    <div class="grid-2">
+      <div class="kv"><div class="k">状态详情</div><div class="v" id="stMsg">-</div></div>
+      <div class="kv"><div class="k">Gateway / Tunnel PID</div><div class="v" id="stPids">-</div></div>
+      <div class="kv"><div class="k">隧道模式 / 端口</div><div class="v" id="stMode">-</div></div>
+      <div class="kv"><div class="k">执行身份 (UID)</div><div class="v" id="stUid">-</div></div>
+    </div>
+
+    <div class="url-box">
+      <div style="color: var(--muted); font-size: 11px; margin-bottom: 4px;">Gemini Custom MCP URL (Streamable HTTP)</div>
+      <div id="mcpUrlDisplay">暂无（隧道未连接）</div>
+    </div>
+    <div class="hint">若通过 URL 鉴权，直接复制上方地址填入 Gemini Custom MCP Apps；若使用 Header 鉴权，URL 填 <code>&lt;公网域名&gt;/mcp</code> 并附加 <code>Authorization: Bearer &lt;密码&gt;</code>。</div>
+
+    <div class="btn-row">
+      <button class="sm" onclick="toggleRevealUrl()" id="btnRevealUrl">显示完整地址</button>
+      <button class="sm primary" onclick="copyMcpUrl()">复制 MCP 地址</button>
+      <button class="sm" onclick="copyBaseMcpUrl()">复制 /mcp + 密码</button>
+    </div>
+
+    <div class="btn-row">
+      <button class="primary" onclick="ctlAction('start')">启动</button>
+      <button onclick="ctlAction('restart')">重启</button>
+      <button class="danger" onclick="ctlAction('stop')">停止</button>
+      <button onclick="runSelfTest()">本地 MCP 自检</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title"><span>鉴权配置（自定义密码）</span></div>
+    <label class="field">
+      <span>鉴权方式</span>
+      <select id="AUTH_MODE" onchange="onAuthModeChange()">
+        <option value="password">自定义密码 (password.txt · 支持路径与 Bearer)</option>
+        <option value="key256">256-bit 随机密钥 (secret.key · 43位 Base64URL)</option>
+      </select>
+    </label>
+    <div id="passwordGroup">
+      <label class="field">
+        <span>自定义访问密码</span>
+        <div class="inline-input">
+          <input type="password" id="PASSWORD" placeholder="输入你的自定义密码（支持任意字符）">
+          <button class="sm" type="button" onclick="togglePwVis()">显/隐</button>
+          <button class="sm" type="button" onclick="genRandomPw()">随机</button>
+        </div>
+        <div class="hint">保存后将写入 <code>/data/adb/gemlatch/password.txt</code>（权限 0600），支持 <code>/mcp/&lt;密码&gt;</code>（自动 URL 编码）或 <code>Authorization: Bearer &lt;密码&gt;</code> / <code>X-Gemlatch-Password</code>。</div>
+      </label>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title"><span>公网隧道配置</span></div>
+    <div class="tabs">
+      <div class="tab" data-tunnel="ngrok" onclick="selectTunnel('ngrok')">ngrok</div>
+      <div class="tab" data-tunnel="cf" onclick="selectTunnel('cf')">Cloudflare (cf)</div>
+      <div class="tab" data-tunnel="custom" onclick="selectTunnel('custom')">自定义服务器</div>
+      <div class="tab" data-tunnel="none" onclick="selectTunnel('none')">仅本地</div>
+    </div>
+
+    <div id="sec-ngrok" class="hidden">
+      <label class="field">
+        <span>NGROK_AUTHTOKEN（必填）</span>
+        <input type="password" id="NGROK_AUTHTOKEN" placeholder="从 dashboard.ngrok.com 复制 Authtoken">
+      </label>
+      <label class="field">
+        <span>固定域名（可选，ngrok 免费静态域名）</span>
+        <input type="text" id="NGROK_DOMAIN" placeholder="例如：xxxx.ngrok-free.dev">
+      </label>
+      <div class="hint" id="ngrokBinHint"></div>
+    </div>
+
+    <div id="sec-cf" class="hidden">
+      <label class="field">
+        <span>Cloudflare 模式</span>
+        <select id="CF_MODE" onchange="onCfModeChange()">
+          <option value="quick">Quick Tunnel（免配置临时 *.trycloudflare.com）</option>
+          <option value="named">Named Tunnel（固定域名 · 需 Tunnel Token）</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>传输协议</span>
+        <select id="CF_PROTOCOL">
+          <option value="http2">http2（推荐，移动端/代理下最稳）</option>
+          <option value="auto">auto</option>
+          <option value="quic">quic</option>
+        </select>
+      </label>
+      <div id="cfNamedFields" class="hidden">
+        <label class="field">
+          <span>CF_TUNNEL_TOKEN</span>
+          <input type="password" id="CF_TUNNEL_TOKEN" placeholder="eyJhIjoi...">
+        </label>
+        <label class="field">
+          <span>CF_PUBLIC_URL（你在 Cloudflare Zero Trust 绑定的域名）</span>
+          <input type="text" id="CF_PUBLIC_URL" placeholder="https://mcp.yourdomain.com">
+        </label>
+      </div>
+      <div class="hint" id="cfBinHint"></div>
+    </div>
+
+    <div id="sec-custom" class="hidden">
+      <label class="field">
+        <span>自定义公网入口 URL（例如 frp / 反代 / Tailscale Funnel 地址）</span>
+        <input type="text" id="CUSTOM_PUBLIC_URL" placeholder="https://phone-mcp.example.com">
+      </label>
+      <label class="field">
+        <span>可选随服务启动的隧道命令（留空则仅运行本地网关）</span>
+        <input type="text" id="CUSTOM_TUNNEL_CMD" placeholder="例如：/data/adb/bin/frpc -c /data/adb/frpc.toml">
+        <div class="hint">命令运行环境变量将注入 <code>GEMLATCH_PORT</code> 与 <code>GEMLATCH_HOST=127.0.0.1</code>。</div>
+      </label>
+    </div>
+
+    <div id="sec-none" class="hidden">
+      <div class="hint">仅监听 <code>127.0.0.1:&lt;PORT&gt;</code>，不启动任何公网隧道（注意 Gemini App/Web 无法直连 localhost）。</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title"><span>网关与 Root 权限设置</span></div>
+    <div class="grid-2">
+      <label class="field">
+        <span>监听端口</span>
+        <input type="number" id="PORT" value="3006" min="1024" max="65535">
+      </label>
+      <label class="field">
+        <span>默认工作区（.mcp-trash 存放处）</span>
+        <input type="text" id="WORKSPACE" value="/data/adb/gemlatch/workspace">
+      </label>
+    </div>
+    <label class="field">
+      <span>备用 DNS（自动优先读取安卓 net.dns1..4，再附加以下 DNS）</span>
+      <input type="text" id="DNS_SERVERS" value="1.1.1.1 8.8.8.8 223.5.5.5">
+    </label>
+    <label class="field">
+      <span>手机 Doze 休眠联动</span>
+      <select id="DOZE_MODE">
+        <option value="deep">Deep Doze 时休眠（推荐：停止隧道并 SIGSTOP 冻结网关，唤醒后自动重连）</option>
+        <option value="light">Light + Deep Doze 均休眠（更省电，轻度休眠即暂停）</option>
+        <option value="off">保持常驻（Doze 时不暂停）</option>
+      </select>
+    </label>
+    <label class="check-row"><input type="checkbox" id="ENABLED" checked> <span>开机自启与守护启用 (ENABLED)</span></label>
+    <label class="check-row"><input type="checkbox" id="ALLOW_SHELL_EXEC" checked> <span>开放全能 Root Shell (<code>shell_exec</code>, uid=0；关闭则仅开放只读查询 <code>scoped_exec</code> 等工具)</span></label>
+    <label class="check-row"><input type="checkbox" id="UNRESTRICTED_FS" checked> <span>启用全盘自由读写 (<code>--unrestricted-fs</code>)</span></label>
+    <label class="check-row"><input type="checkbox" id="ENABLE_DELEGATE"> <span>启用 Delegate 任务总线工具</span></label>
+
+    <div class="btn-row">
+      <button class="primary" style="width: 100%;" onclick="saveAndRestart()">保存配置并重启服务</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">
+      <span>运行日志与自检输出</span>
+      <button class="sm" onclick="loadLog(currentLog)">刷新日志</button>
+    </div>
+    <div class="tabs">
+      <div class="tab active" data-log="supervisor" onclick="loadLog('supervisor')">Supervisor</div>
+      <div class="tab" data-log="gateway" onclick="loadLog('gateway')">GemLatch</div>
+      <div class="tab" data-log="tunnel" onclick="loadLog('tunnel')">Tunnel</div>
+      <div class="tab" data-log="selftest" onclick="showSelfTestLog()">自检结果</div>
+    </div>
+    <pre class="log" id="logBox">等待加载日志...</pre>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+<script>
+const CTL_FIND = 'CTL="/data/adb/modules/gemlatch4root/scripts/gemlatchctl.sh"; [ -x "$CTL" ] || CTL="/data/adb/modules_update/gemlatch4root/scripts/gemlatchctl.sh"';
+let currentState = null;
+let revealUrl = false;
+let currentTunnel = 'ngrok';
+let currentLog = 'supervisor';
+let lastSelfTestOut = '尚未执行自检';
+
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.display = 'block';
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => { el.style.display = 'none'; }, 2400);
+  if (window.ksu && typeof window.ksu.toast === 'function') {
+    try { window.ksu.toast(msg); } catch (_) {}
+  }
+}
+
+function ksuExec(command) {
+  return new Promise((resolve, reject) => {
+    if (!window.ksu || typeof window.ksu.exec !== 'function') {
+      document.getElementById('noBridgeWarn').classList.remove('hidden');
+      reject(new Error('window.ksu.exec unavailable'));
+      return;
+    }
+    const cb = '_ksu_cb_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+    window[cb] = (errno, stdout, stderr) => {
+      try { delete window[cb]; } catch (_) { window[cb] = undefined; }
+      resolve({ errno: Number(errno), stdout: stdout || '', stderr: stderr || '' });
+    };
+    try {
+      window.ksu.exec(command, '{}', cb);
+    } catch (e) {
+      try { delete window[cb]; } catch (_) {}
+      reject(e);
+    }
+  });
+}
+
+function toPosixPrintfOctal(str) {
+  const bytes = new TextEncoder().encode(str);
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    out += '\\0' + bytes[i].toString(8).padStart(3, '0');
+  }
+  return out;
+}
+
+function shellSingleQuote(v) {
+  return "'" + String(v).replace(/'/g, "'\\''") + "'";
+}
+
+function selectTunnel(mode) {
+  currentTunnel = mode;
+  document.querySelectorAll('.tab[data-tunnel]').forEach(t => {
+    t.classList.toggle('active', t.dataset.tunnel === mode);
+  });
+  ['ngrok', 'cf', 'custom', 'none'].forEach(m => {
+    document.getElementById('sec-' + m).classList.toggle('hidden', m !== mode);
+  });
+}
+
+function onAuthModeChange() {
+  const mode = document.getElementById('AUTH_MODE').value;
+  document.getElementById('passwordGroup').classList.toggle('hidden', mode !== 'password');
+}
+
+function onCfModeChange() {
+  const mode = document.getElementById('CF_MODE').value;
+  document.getElementById('cfNamedFields').classList.toggle('hidden', mode !== 'named');
+}
+
+function togglePwVis() {
+  const inp = document.getElementById('PASSWORD');
+  inp.type = inp.type === 'password' ? 'text' : 'password';
+}
+
+function genRandomPw() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789-_';
+  const arr = new Uint8Array(24);
+  if (window.crypto && window.crypto.getRandomValues) {
+    window.crypto.getRandomValues(arr);
+  } else {
+    for (let i = 0; i < arr.length; i++) arr[i] = Math.floor(Math.random() * 256);
+  }
+  let out = '';
+  for (let i = 0; i < arr.length; i++) out += chars[arr[i] % chars.length];
+  document.getElementById('PASSWORD').value = out;
+  document.getElementById('PASSWORD').type = 'text';
+  showToast('已生成随机密码（记得点保存并重启）');
+}
+
+function maskMcpUrl(url) {
+  if (!url) return '暂无（隧道未连接）';
+  const idx = url.indexOf('/mcp/');
+  if (idx === -1) return url;
+  return url.slice(0, idx + 5) + '••••••••••••';
+}
+
+function renderState(data) {
+  currentState = data;
+  const st = data.status || {};
+  const cfg = data.config || {};
+  const dev = data.device || {};
+
+  const badge = document.getElementById('stateBadge');
+  badge.textContent = st.state || 'unknown';
+  badge.className = 'badge ' + (
+    st.state === 'running' ? 'ok' :
+    (st.state === 'connecting' || st.state === 'retrying' || st.state === 'waiting-config' || st.state === 'doze-paused') ? 'warn' :
+    (st.state === 'error' || st.state === 'rate-limited') ? 'err' : ''
+  );
+
+  document.getElementById('deviceLine').textContent =
+    `${dev.model || 'Android'} · Android ${dev.android || '?'} (SDK ${dev.sdk || '?'}) · ${dev.abi || 'arm64-v8a'}`;
+  document.getElementById('stMsg').textContent = st.message || '-';
+  document.getElementById('stPids').textContent =
+    `gw:${st.gateway_running ? (st.gateway_pid || 'on') : 'off'} / tun:${st.tunnel_running ? (st.tunnel_pid || 'on') : 'off'}`;
+  document.getElementById('stMode').textContent = `${st.tunnel_mode || cfg.TUNNEL_MODE || '-'} : ${st.port || cfg.PORT || 3006}`;
+  document.getElementById('stUid').textContent = dev.id || '-';
+
+  const mcpUrl = st.mcp_url || '';
+  document.getElementById('mcpUrlDisplay').textContent = revealUrl ? (mcpUrl || '暂无（隧道未连接）') : maskMcpUrl(mcpUrl);
+  document.getElementById('btnRevealUrl').textContent = revealUrl ? '隐藏完整地址' : '显示完整地址';
+
+  document.getElementById('ngrokBinHint').textContent = dev.has_ngrok_bin ? '已内置 arm64 ngrok 二进制。' : '警告：模块缺少 bin/ngrok！';
+  document.getElementById('cfBinHint').textContent = dev.has_cf_bin ? '已内置 arm64 cloudflared 二进制。' : '警告：模块缺少 bin/cloudflared！';
+
+  document.getElementById('AUTH_MODE').value = cfg.AUTH_MODE || 'password';
+  document.getElementById('PASSWORD').value = cfg.PASSWORD || '';
+  onAuthModeChange();
+
+  selectTunnel(cfg.TUNNEL_MODE || 'ngrok');
+  document.getElementById('NGROK_AUTHTOKEN').value = cfg.NGROK_AUTHTOKEN || '';
+  document.getElementById('NGROK_DOMAIN').value = cfg.NGROK_DOMAIN || '';
+  document.getElementById('CF_MODE').value = cfg.CF_MODE || 'quick';
+  document.getElementById('CF_PROTOCOL').value = cfg.CF_PROTOCOL || 'http2';
+  document.getElementById('CF_TUNNEL_TOKEN').value = cfg.CF_TUNNEL_TOKEN || '';
+  document.getElementById('CF_PUBLIC_URL').value = cfg.CF_PUBLIC_URL || '';
+  onCfModeChange();
+
+  document.getElementById('CUSTOM_PUBLIC_URL').value = cfg.CUSTOM_PUBLIC_URL || '';
+  document.getElementById('CUSTOM_TUNNEL_CMD').value = cfg.CUSTOM_TUNNEL_CMD || '';
+  document.getElementById('PORT').value = cfg.PORT || '3006';
+  document.getElementById('WORKSPACE').value = cfg.WORKSPACE || '/data/adb/gemlatch/workspace';
+  document.getElementById('DNS_SERVERS').value = cfg.DNS_SERVERS || '1.1.1.1 8.8.8.8 223.5.5.5';
+  document.getElementById('DOZE_MODE').value = cfg.DOZE_MODE || 'deep';
+  document.getElementById('ENABLED').checked = cfg.ENABLED !== '0';
+  document.getElementById('ALLOW_SHELL_EXEC').checked = cfg.ALLOW_SHELL_EXEC !== '0';
+  document.getElementById('UNRESTRICTED_FS').checked = cfg.UNRESTRICTED_FS !== '0';
+  document.getElementById('ENABLE_DELEGATE').checked = cfg.ENABLE_DELEGATE === '1';
+}
+
+async function refreshState() {
+  try {
+    const res = await ksuExec(`${CTL_FIND}; "$CTL" get-state`);
+    if (res.errno !== 0) {
+      showToast('读取状态失败: ' + (res.stderr || res.stdout));
+      return;
+    }
+    const parsed = JSON.parse(res.stdout);
+    renderState(parsed);
+  } catch (e) {
+    showToast('无法解析状态: ' + e.message);
+  }
+}
+
+function toggleRevealUrl() {
+  revealUrl = !revealUrl;
+  if (currentState) renderState(currentState);
+}
+
+function copyText(text, label) {
+  if (!text) {
+    showToast('暂无可复制的' + label);
+    return;
+  }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(() => showToast('已复制' + label)).catch(() => fallbackCopy(text, label));
+  } else {
+    fallbackCopy(text, label);
+  }
+}
+
+function fallbackCopy(text, label) {
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    document.execCommand('copy');
+    showToast('已复制' + label);
+  } catch (_) {
+    showToast('复制失败，请点“显示完整地址”手动复制');
+  }
+  document.body.removeChild(ta);
+}
+
+function copyMcpUrl() {
+  const url = currentState && currentState.status && currentState.status.mcp_url;
+  copyText(url, '完整 MCP 地址');
+}
+
+function copyBaseMcpUrl() {
+  const pub = currentState && currentState.status && currentState.status.public_url;
+  const pw = currentState && currentState.config && currentState.config.PASSWORD;
+  if (!pub) { showToast('暂无公网地址'); return; }
+  copyText(`${pub.replace(/\/+$/, '')}/mcp  (Bearer: ${pw || ''})`, '/mcp 与密码');
+}
+
+async function ctlAction(action) {
+  showToast('正在执行 ' + action + '...');
+  const res = await ksuExec(`${CTL_FIND}; "$CTL" ${action}`);
+  if (res.errno !== 0) {
+    showToast('执行失败: ' + (res.stderr || res.stdout));
+  } else {
+    showToast('已执行 ' + action);
+  }
+  setTimeout(refreshState, 1200);
+  setTimeout(() => loadLog(currentLog), 1200);
+}
+
+async function runSelfTest() {
+  showToast('正在进行本地 MCP + uid=0 自检...');
+  const res = await ksuExec(`${CTL_FIND}; "$CTL" self-test`);
+  lastSelfTestOut = (res.stdout || '') + (res.stderr ? '\n[stderr]\n' + res.stderr : '');
+  showSelfTestLog();
+  showToast(res.errno === 0 ? 'MCP 自检通过！' : 'MCP 自检失败');
+}
+
+function showSelfTestLog() {
+  currentLog = 'selftest';
+  document.querySelectorAll('.tab[data-log]').forEach(t => t.classList.toggle('active', t.dataset.log === 'selftest'));
+  document.getElementById('logBox').textContent = lastSelfTestOut;
+}
+
+async function loadLog(kind) {
+  if (kind === 'selftest') { showSelfTestLog(); return; }
+  currentLog = kind;
+  document.querySelectorAll('.tab[data-log]').forEach(t => t.classList.toggle('active', t.dataset.log === kind));
+  try {
+    const res = await ksuExec(`${CTL_FIND}; "$CTL" logs ${kind}`);
+    document.getElementById('logBox').textContent = res.stdout || '(日志为空)';
+  } catch (e) {
+    document.getElementById('logBox').textContent = '读取日志失败: ' + e.message;
+  }
+}
+
+async function saveAndRestart() {
+  const authMode = document.getElementById('AUTH_MODE').value;
+  const pw = document.getElementById('PASSWORD').value;
+  if (authMode === 'password' && !pw) {
+    showToast('自定义密码不能为空');
+    return;
+  }
+  const fields = {
+    ENABLED: document.getElementById('ENABLED').checked ? '1' : '0',
+    PORT: document.getElementById('PORT').value.trim() || '3006',
+    WORKSPACE: document.getElementById('WORKSPACE').value.trim() || '/data/adb/gemlatch/workspace',
+    AUTH_MODE: authMode,
+    TUNNEL_MODE: currentTunnel,
+    NGROK_AUTHTOKEN: document.getElementById('NGROK_AUTHTOKEN').value.trim(),
+    NGROK_DOMAIN: document.getElementById('NGROK_DOMAIN').value.trim(),
+    CF_MODE: document.getElementById('CF_MODE').value,
+    CF_TUNNEL_TOKEN: document.getElementById('CF_TUNNEL_TOKEN').value.trim(),
+    CF_PUBLIC_URL: document.getElementById('CF_PUBLIC_URL').value.trim(),
+    CF_PROTOCOL: document.getElementById('CF_PROTOCOL').value,
+    CUSTOM_PUBLIC_URL: document.getElementById('CUSTOM_PUBLIC_URL').value.trim(),
+    CUSTOM_TUNNEL_CMD: document.getElementById('CUSTOM_TUNNEL_CMD').value.trim(),
+    DNS_SERVERS: document.getElementById('DNS_SERVERS').value.trim() || '1.1.1.1 8.8.8.8 223.5.5.5',
+    DOZE_MODE: document.getElementById('DOZE_MODE').value || 'deep',
+    ALLOW_SHELL_EXEC: document.getElementById('ALLOW_SHELL_EXEC').checked ? '1' : '0',
+    UNRESTRICTED_FS: document.getElementById('UNRESTRICTED_FS').checked ? '1' : '0',
+    ENABLE_DELEGATE: document.getElementById('ENABLE_DELEGATE').checked ? '1' : '0'
+  };
+
+  let envText = '';
+  for (const [k, v] of Object.entries(fields)) {
+    envText += `${k}=${shellSingleQuote(v)}\n`;
+  }
+
+  let cmd = `mkdir -p /data/adb/gemlatch && chmod 0700 /data/adb/gemlatch && ` +
+    `printf '%b' '${toPosixPrintfOctal(envText)}' > /data/adb/gemlatch/config.env.tmp && ` +
+    `chmod 0600 /data/adb/gemlatch/config.env.tmp && ` +
+    `mv -f /data/adb/gemlatch/config.env.tmp /data/adb/gemlatch/config.env`;
+
+  if (authMode === 'password') {
+    cmd += ` && printf '%b' '${toPosixPrintfOctal(pw + '\n')}' > /data/adb/gemlatch/password.txt.tmp && ` +
+      `chmod 0600 /data/adb/gemlatch/password.txt.tmp && ` +
+      `mv -f /data/adb/gemlatch/password.txt.tmp /data/adb/gemlatch/password.txt`;
+  }
+
+  cmd += ` && ${CTL_FIND} && "$CTL" restart`;
+
+  showToast('正在保存配置并重启...');
+  const res = await ksuExec(cmd);
+  if (res.errno !== 0) {
+    showToast('保存失败: ' + (res.stderr || res.stdout));
+    return;
+  }
+  showToast('配置已保存，正在重启隧道...');
+  setTimeout(refreshState, 2000);
+  setTimeout(refreshState, 5000);
+  setTimeout(() => loadLog('supervisor'), 2500);
+}
+
+window.addEventListener('DOMContentLoaded', () => {
+  refreshState();
+  loadLog('supervisor');
+});
+</script>
+</body>
+</html>

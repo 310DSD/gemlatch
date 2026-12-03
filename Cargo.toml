@@ -27,6 +27,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 grep-regex = "0.1.15"
 grep-searcher = "0.1.18"
 ignore = "0.4.35"
+percent-encoding = "2.3.2"
 proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 quote = "1.0.47"
 rand = "0.10.4"
@@ -35,6 +36,7 @@ rmcp = { version = "3.12.0", features = ["server", "transport-streamable-http-se
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+sha2 = "0.11.2"
 similar = "3.2.1"
 subtle = "2.6.1"
 syn = { version = "3.0.10", features = ["full", "parsing"] }

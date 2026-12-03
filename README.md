@@ -22,7 +22,7 @@
 - **Slash Frontier Quota Burn (0 Tokens While Waiting)**: Antigravity, Claude Code, or Cursor dispatches heavy repo exploration and multi-file edits in one command, spending `0` host tokens while waiting and receiving only a compact `<= 3 KiB` JSON report (with full details persisted to `report_path`).
 - **Zero Plugins · 100% Official Native MCP · Compliance-First**: Connects directly to Google's official Developer Mode (Streamable HTTP MCP) with native function calling and official **Allow / Deny** confirmation cards—**zero private API reverse-engineering, zero cookie/token extraction, zero account pooling, and zero CAPTCHA/approval bypasses** ([see Compliance & Account Safety →](#compliance)).
 - **Any Codebase, Single Binary**: Compiled as a zero-runtime-dependency Rust binary, yet **not limited to Rust**—works with any codebase (Python, TypeScript/JS, Go, Rust, C++, etc.) with ready-to-use multi-language `allowlist` templates.
-- **Safe-by-Default & Zero-Restart Hot-Switch**: Exposes 8 sandboxed tools by default, applies two-phase atomic patches with `.mcp-trash/` one-click rollback, and hot-switches projects in milliseconds via `gemlatch workspace set <dir>` without restarting the gateway or tunnel.
+- **Safe-by-Default & Zero-Restart Hot-Switch**: Exposes 9 sandboxed tools by default, applies two-phase atomic patches with `.mcp-trash/` one-click rollback, and hot-switches projects in milliseconds via `gemlatch workspace set <dir>` without restarting the gateway or tunnel.
 
 | Dimension | Without GemLatch | With GemLatch |
 |---|---|---|
@@ -31,10 +31,10 @@
 | **Plugin Dependency / Ban Risk** | Reverse-engineered API proxies, cookie replay, or fragile DOM extensions break on UI updates and risk bans | 100% official Streamable HTTP MCP + native **Allow / Deny** cards; zero credential scraping or bypasses ([details](#compliance)) |
 | **Safety & Rollback** | Unbounded edits or external stdio servers with soft permission bypasses | Canonical path sandbox, shell-free `scoped_exec` allowlist, and `.mcp-trash/` atomic `rollback_last` |
 
-> **🔒 Safe-by-Default opt-in switches.** Out of the box, GemLatch exposes **8 tools** locked to a single `--root` sandbox; `shell_exec` and delegation tools are hidden and direct calls are rejected (`-32601`). Enable higher-privilege modes explicitly (`/health` reflects `tools`, `shell_exec`, `delegate`, `fs_mode`, and `unrestricted_fs`):
-> - `--enable-shell-exec` (or `allow_shell_exec = true`): exposes the 9th tool `shell_exec` (unrestricted OS shell, no rollback; approve each call).
+> **🔒 Safe-by-Default opt-in switches.** Out of the box, GemLatch exposes **9 tools** locked to a single `--root` sandbox; `shell_exec` and delegation tools are hidden and direct calls are rejected (`-32601`). Enable higher-privilege modes explicitly (`/health` reflects `tools`, `shell_exec`, `delegate`, `fs_mode`, and `unrestricted_fs`):
+> - `--enable-shell-exec` (or `allow_shell_exec = true`): exposes the 10th tool `shell_exec` (unrestricted OS shell, no rollback; approve each call).
 > - `--enable-delegate` (or `enable_delegate = true`): enables the local task bus and 2 delegation tools (`get_pending_task`, `report_task_done`) so Claude Code / Cursor / Antigravity can orchestrate Gemini Web as a closed-loop subagent via `gemlatch delegate`.
-> - `--unrestricted-fs` (or `allow_unrestricted_fs = true`): enables unrestricted filesystem mode so all 8 native tools and `shell_exec` accept absolute/cross-directory paths (including cross-directory snapshots & rollback), while still hard-blocking reads, searches, or writes to `allowlist.toml` and `secret.key`.
+> - `--unrestricted-fs` (or `allow_unrestricted_fs = true`): enables unrestricted filesystem mode so all 9 native tools and `shell_exec` accept absolute/cross-directory paths (including cross-directory snapshots & rollback), while still hard-blocking reads, searches, or writes to `allowlist.toml` and `secret.key`.
 
 ---
 
@@ -62,7 +62,7 @@ One gateway powers two first-class workflows — switch anytime without restarti
 
 | Flagship Mode | How you use it | What it solves |
 |---|---|---|
-| **① Turn Gemini Web into your Local Coding Agent** | Start in default safe mode (8 tools) + tunnel, then `@<AppName>` directly inside `gemini.google.com`; hot-switch repos with `workspace set` or opt into `--unrestricted-fs` | Zero browser extensions, zero extra API bills — turns your existing Gemini Web quota directly into a local Coding Agent with code outlines, atomic patches, verify-on-write (`cargo_check`, `ruff_check`, `tsc_check`, `go_vet`, etc.), and instant rollback |
+| **① Turn Gemini Web into your Local Coding Agent** | Start in default safe mode (9 tools) + tunnel, then `@<AppName>` directly inside `gemini.google.com`; hot-switch repos with `workspace set` or opt into `--unrestricted-fs` | Zero browser extensions, zero extra API bills — turns your existing Gemini Web quota directly into a local Coding Agent with code outlines, atomic patches, verify-on-write (`cargo_check`, `ruff_check`, `tsc_check`, `go_vet`, etc.), and instant rollback |
 | **② Turn Gemini Web into a Native Subagent** | Enable `--enable-delegate`, drop in the delegation rule template, and let **Claude Code**, **Cursor**, or **Antigravity** orchestrate Gemini Web via `gemlatch delegate` | **Host Agent** focuses on architecture, exact briefs, targeted `git diff` review, and tough edge cases (**`0` tokens while waiting**, `<= 3 KiB` JSON back); **Gemini Web (Subagent)** handles zero-popup read-only recon, multi-file edits, server-gated `--acceptance` fix loops, and `--cross-review` |
 
 ### End-to-End Dual-Mode Architecture (Standalone Coding Agent & Subagent Loop)
@@ -146,15 +146,15 @@ How GemLatch is engineered:
 
 - **Closed-Loop Subagent Delegation**: Combines a local task bus (`get_pending_task` / `report_task_done`) with a pure-Rust loopback Chrome CDP client so Gemini Web operates as an async worker subagent callable in one command — `0` host tokens while waiting, `<= 3 KiB` JSON report back (full report at `report_path`), `--template`, `--acceptance` gates, `delegate-batch`, `--cross-review`, fail-closed `--ui-mode` / `--web-model` gates, and `--workspace` zero-restart hot-switching.
 - **100% Official Protocol**: Implements MCP Streamable HTTP (`2025-11-25` and `2025-03-26`) via [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk), enabling native structured function calling, multi-step Tool Chaining, and Gemini's native **Allow / Deny** confirmation cards for mutating tools.
-- **8–11 Agent-Grade Composite Tools**: Compresses 40+ granular file operations into 8 safe-by-default (up to 11 opt-in) high-density tools, cutting round-trips while staying within bounded context budgets (read-only output defaults to configurable `96 KiB`; batch reads preserve complete lines and structured continuation ranges).
+- **9–12 Agent-Grade Composite Tools**: Compresses 40+ granular file operations into 9 safe-by-default (up to 12 opt-in) high-density tools, cutting round-trips while staying within bounded context budgets (read-only output defaults to configurable `96 KiB`; batch reads preserve complete lines and structured continuation ranges).
 - **Hard Filesystem Sandbox, Atomic Patch & Rollback**: Mandatory single `--root` by default, `fs::canonicalize` path validation, parent-traversal rejection, symlink-escape detection, and hard exclusion of `.git/`, `.mcp-trash/`, `target/`, and `node_modules/`. `safe_patch` preflights exact match counts in memory before touching disk, saves pre-write snapshots to `.mcp-trash/`, performs atomic temp-file renames with compensation on failure, optionally runs a `read_only` verifier in the same call, and supports one-click restoration via `rollback_last`.
 - **Shell-Free Command Allowlist & Private Tunnel Isolation**: `scoped_exec` spawns approved binaries directly via `Command::new` (no `cmd /c`, `powershell`, or `sh`), enforces an 18-second process timeout (`kill_on_drop`), and caps output to first `4 KiB` + last `12 KiB`. Constant-time comparison against a 43-char URL-safe base64 256-bit key (`/mcp/<key>`), `404` on unknown routes/keys, and `403` on `/health`, `/abort`, or `/local/*` whenever proxy/forwarding headers or non-loopback `Host` headers are present.
 
 ---
 
-## The Built-in Tools (8 by default, up to 11 opt-in)
+## The Built-in Tools (9 by default, up to 12 opt-in)
 
-On `initialize`, the server automatically injects `SERVER_INSTRUCTIONS` into the model context so you don't have to paste manual rules into every chat. The default safe mode registers the first 8 tools below; `shell_exec` appears only with `allow_shell_exec = true` or `--enable-shell-exec`; `get_pending_task` and `report_task_done` appear only with `enable_delegate = true` or `--enable-delegate`.
+On `initialize`, the server automatically injects `SERVER_INSTRUCTIONS` into the model context so you don't have to paste manual rules into every chat. The default safe mode registers the first 9 tools below; `shell_exec` appears only with `allow_shell_exec = true` or `--enable-shell-exec`; `get_pending_task` and `report_task_done` appear only with `enable_delegate = true` or `--enable-delegate`.
 
 | Tool | Annotation | Purpose & Guardrails |
 |---|---|---|
@@ -163,8 +163,9 @@ On `initialize`, the server automatically injects `SERVER_INSTRUCTIONS` into the
 | `code_search` | `readOnlyHint: true` | Embedded ripgrep engine (`grep-searcher` + `ignore`), skips binaries & `target/`, supports regex, optional `glob`, `subpath`, and line `context` (`context` defaults to 2 lines, `max_hits` to 60). |
 | `batch_read` | `readOnlyHint: true` | Reads up to 8 file fragments with 1-based inclusive `[start_line, end_line]` ranges (`L{n}:` prefixes and total line count), default cap `96 KiB`; truncates at complete lines with JSON continuation ranges for every unfinished file. |
 | `git_diff` | `readOnlyHint: true` | Unified diffs for literal workspace `paths`, optional `staged`, `base_ref`, `context_lines`, `subpath`, `max_bytes` (default 96 KiB). Disables external diff/textconv; reports truncated file/hunk location and an untracked-file notice. |
+| `loopback_http_probe` | `readOnlyHint: true` | Sends a fixed `GET` to `127.0.0.1` using only a TCP port and origin-relative path; 5s timeout and 16 KiB body cap. No URL or hostname is accepted. |
 | `safe_patch` | `destructiveHint: true` | Two-phase atomic multi-file patch: verifies every `old_str` occurrence count strictly matches `expect` (default `1`) before writing anything → creates `.mcp-trash/` snapshot → atomic rename → returns `similar` unified diff. Optional `verify` runs any `read_only = true` preset (e.g., `"cargo_check"`, `"ruff_check"`, `"tsc_check"`, `"go_vet"`, `"git_readonly"`) in the same turn. |
-| `scoped_exec` | `destructiveHint: true` | Executes a preset from `allowlist.toml` directly without a shell; rejects disallowed subcommands/metacharacters; 18s timeout. Ships with `cargo_check`, `cargo_test`, `git_readonly`; multi-language and writable presets are opt-in — see [Configuration](#configuration-allowlisttoml). |
+| `scoped_exec` | dynamic read-only annotation | Executes a preset from `allowlist.toml` directly without a shell; rejects disallowed subcommands/metacharacters; 18s timeout. Lists configured preset names in its description and schema enum; the annotation reflects whether every configured preset is read-only. Ships with `cargo_check`, `cargo_test`, `git_readonly`; multi-language and writable presets are opt-in — see [Configuration](#configuration-allowlisttoml). |
 | `rollback_last` | `destructiveHint: true` | Atomically restores the latest or specified `snapshot_id` from `.mcp-trash/`, including deleting files newly created in that snapshot (supports cross-directory rollback in unrestricted mode with protected-path checks). |
 | `shell_exec` | `destructiveHint: true` | **Opt-in (`--enable-shell-exec`).** Unrestricted PowerShell (default)/CMD with `subpath` (cross-directory in unrestricted mode), 60s default/300s maximum timeout, UTF-8, process-tree termination, head/tail capture per stream and JSON results. Command, duration and exit code are logged locally; no OS sandbox or rollback. |
 | `get_pending_task` | `readOnlyHint: true` | **Opt-in (`--enable-delegate`).** Lets Gemini Web fetch the active pending delegated task payload and constraints from the local task bus (read-only, zero approval cards). |
@@ -220,10 +221,10 @@ All Windows helper scripts live under `scripts/` and store runtime state (`.runt
 **Start gateway + Cloudflare Quick Tunnel:**
 
 ```powershell
-# Default safe mode (8 tools)
+# Default safe mode (9 tools)
 .\scripts\start.ps1 -Workspace "D:\path\to\your\project"
 
-# Enable subagent delegation mode (10 tools; add -EnableShellExec for 11)
+# Enable subagent delegation mode (11 tools; add -EnableShellExec for 12)
 .\scripts\start.ps1 -Workspace "D:\path\to\your\project" -EnableDelegate
 ```
 
@@ -311,7 +312,7 @@ Inside Developer Mode, create a new Custom MCP App and fill in:
 
 #### Step 4 · Confirm the tools are discovered
 
-After saving, the panel should list **8 tools** by default (safe mode), **9** with `--enable-shell-exec`, **10** with `--enable-delegate`, or **11** with both enabled. A different count usually means the tunnel is not reachable, the key does not match, or the mode differs — run `.\scripts\verify-public.ps1 -FullSmoke` to diagnose.
+After saving, the panel should list **9 tools** by default (safe mode), **10** with `--enable-shell-exec`, **11** with `--enable-delegate`, or **12** with both enabled. A different count usually means the tunnel is not reachable, the key does not match, or the mode differs — run `.\scripts\verify-public.ps1 -FullSmoke` to diagnose.
 
 #### Step 5 · Start chatting (or wire up your host agent below)
 
@@ -372,7 +373,7 @@ Writable presets are not shipped in the default `allowlist.toml`. Copy them into
 
 Shell executables (`cmd`, `powershell`, `pwsh`, `sh`, `bash`, `.bat`, `.cmd`, `.ps1`, `.sh`, etc.) and shell metacharacters remain rejected in **`scoped_exec` allowlist presets only**, at startup and runtime. This does not restrict the separate `shell_exec` tool.
 
-The top-level `allow_shell_exec` switch (default `false`) controls whether `shell_exec` is exposed: the shipped [`allowlist.toml`](allowlist.toml) keeps `allow_shell_exec = false`, so only 8 tools appear by default; set it to `true` or start with `--enable-shell-exec` to expose the 9th tool. The `scoped_exec` allowlist and `shell_exec` are independent: enabling `shell_exec` never widens the allowlist, and the allowlist cannot constrain `shell_exec`.
+The top-level `allow_shell_exec` switch (default `false`) controls whether `shell_exec` is exposed: the shipped [`allowlist.toml`](allowlist.toml) keeps `allow_shell_exec = false`, so 9 tools appear by default; set it to `true` or start with `--enable-shell-exec` to expose the 10th tool. The `scoped_exec` allowlist and `shell_exec` are independent: enabling `shell_exec` never widens the allowlist, and the allowlist cannot constrain `shell_exec`.
 
 ---
 
@@ -396,13 +397,17 @@ The byte setting applies to final `workspace_snapshot`, `code_outline`, `code_se
 
 Resume with each remaining range as `start_line`/`end_line`. Not-started files use `last_output_line=null`. A single oversized line is not partially returned: increase the configured limit. A budget too small for complete metadata returns an explicit error, never broken continuation JSON.
 
+### `loopback_http_probe`
+
+This read-only tool accepts only `port` and an origin-relative `path` (for example `{"port":9222,"path":"/json/version"}`). It always connects to the local machine and sends `GET`; scheme, hostname, fragments, and request-line control characters are rejected. The request times out after 5 seconds and limits the response body to 16 KiB, making it suitable for local health checks and DevTools discovery without placing a loopback URL in a shell command.
+
 ### `shell_exec`
 
 ```json
 {"command":"cargo test --workspace","subpath":"backend","shell":"powershell","timeout_ms":120000}
 ```
 
-`command` is required; `subpath` defaults to `.` and must be a workspace-relative directory without traversal or symlink escape. `shell` is `powershell` (default) or `cmd`. `timeout_ms` defaults to `60000`, is capped at `300000`, and rejects zero. Windows uses system PowerShell/CMD with UTF-8; elsewhere PowerShell requires `pwsh` and CMD is unsupported. Ordinary tools keep the 20s request guard; shell calls use their own timeout plus 5s cleanup grace.
+`command` is required; `subpath` defaults to `.` and must be a workspace-relative directory without traversal or symlink escape. `shell` is `powershell` (default) or `cmd`. `timeout_ms` defaults to `60000`, is capped at `300000`, and rejects zero. Windows prefers `pwsh` and falls back to Windows PowerShell; it starts without profiles in noninteractive mode, suppresses progress noise, sets UTF-8 defaults, and widens the console buffer to reduce table truncation. Elsewhere PowerShell requires `pwsh` and CMD is unsupported. Ordinary tools keep the 20s request guard; shell calls use their own timeout plus 5s cleanup grace.
 
 Returns JSON `exit_code` (possibly null on termination), `stdout`, `stderr`, `duration_ms`, `timed_out`, `cancelled`, and per-stream truncation/total/omitted byte counts. Each stream retains the first 8 KiB and last 56 KiB (64 KiB raw bytes plus a small omission marker), preserving diagnostic tails and valid UTF-8 boundaries. Windows Job Objects / Unix process groups terminate the whole tree on timeout, cancellation or dropped calls; pipe draining shares the same deadline. Windows preserves a console for CMD encoding; the OS may create a console window if no parent console exists.
 

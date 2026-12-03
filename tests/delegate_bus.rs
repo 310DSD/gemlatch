@@ -169,13 +169,37 @@ fn delegate_flag_controls_tool_count_and_rejects_when_disabled() {
     let safe = TestServer::spawn(false, false);
     let (_, health_body) = http_request(safe.port, "GET", "/health", &[], None).unwrap();
     let health: Value = serde_json::from_str(&health_body).unwrap();
-    assert_eq!(health["tools"], 8);
+    assert_eq!(health["tools"], 9);
     assert_eq!(health["delegate"], false);
     let tools = safe.rpc("tools/list", None)["result"]["tools"]
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 9);
+    let scoped = tools
+        .iter()
+        .find(|tool| tool["name"] == "scoped_exec")
+        .unwrap();
+    assert_eq!(
+        scoped["inputSchema"]["properties"]["preset"]["enum"],
+        json!(["cargo_check", "cargo_test", "git_readonly"])
+    );
+
+    let probe = safe.rpc(
+        "tools/call",
+        Some(json!({
+            "name": "loopback_http_probe",
+            "arguments": {"port": safe.port, "path": "/health"}
+        })),
+    );
+    assert_eq!(probe["result"]["isError"], false);
+    let probe_text = probe["result"]["content"][0]["text"].as_str().unwrap();
+    let probe_result: Value = serde_json::from_str(probe_text).unwrap();
+    assert_eq!(probe_result["status"], 200);
+    let probed_health: Value =
+        serde_json::from_str(probe_result["body"].as_str().unwrap()).unwrap();
+    assert_eq!(probed_health["status"], "ok");
+
     let denied = safe.rpc(
         "tools/call",
         Some(json!({"name": "get_pending_task", "arguments": {}})),
@@ -185,13 +209,13 @@ fn delegate_flag_controls_tool_count_and_rejects_when_disabled() {
     let full_delegate = TestServer::spawn(true, true);
     let (_, health_body) = http_request(full_delegate.port, "GET", "/health", &[], None).unwrap();
     let health: Value = serde_json::from_str(&health_body).unwrap();
-    assert_eq!(health["tools"], 11);
+    assert_eq!(health["tools"], 12);
     assert_eq!(health["delegate"], true);
     let tools = full_delegate.rpc("tools/list", None)["result"]["tools"]
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 12);
     let get_tool = tools
         .iter()
         .find(|t| t["name"] == "get_pending_task")
@@ -424,7 +448,7 @@ fn local_tasks_are_rejected_when_delegate_disabled_and_finalize_prevents_overwri
 }
 
 #[test]
-fn allowlist_enable_delegate_true_exposes_ten_tools() {
+fn allowlist_enable_delegate_true_exposes_eleven_tools() {
     let dir = tempdir().unwrap();
     let root = dir.path().join("root");
     fs::create_dir(&root).unwrap();
@@ -438,7 +462,7 @@ fn allowlist_enable_delegate_true_exposes_ten_tools() {
         allow_shell_exec: false,
         enable_delegate: tools.enable_delegate(),
     });
-    assert_eq!(defs.len(), 10);
+    assert_eq!(defs.len(), 11);
 }
 
 #[test]

@@ -169,12 +169,7 @@ fn validate_relative_subpath(subpath: &str) -> io::Result<()> {
 fn build_command(command: &str, shell: Shell) -> io::Result<Command> {
     match shell {
         Shell::PowerShell => {
-            let program = if cfg!(windows) {
-                "powershell.exe"
-            } else {
-                "pwsh"
-            };
-            let mut invocation = Command::new(program);
+            let mut invocation = Command::new(powershell_program());
             let script = powershell_script(command);
             let utf16le: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
             invocation.args([
@@ -192,19 +187,165 @@ fn build_command(command: &str, shell: Shell) -> io::Result<Command> {
 }
 
 fn sh_command(command: &str) -> io::Result<Command> {
-    let mut invocation = Command::new("sh");
-    invocation.args(["-c", command]);
+    #[cfg(target_os = "android")]
+    {
+        return android_root_sh_command(command);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let mut invocation = Command::new("sh");
+        invocation.args(["-c", command]);
+        Ok(invocation)
+    }
+}
+
+#[cfg(target_os = "android")]
+fn android_root_sh_command(command: &str) -> io::Result<Command> {
+    let euid = unsafe { libc::geteuid() };
+    let mut invocation = if euid == 0 {
+        let sh = if Path::new("/system/bin/sh").exists() {
+            "/system/bin/sh"
+        } else {
+            "sh"
+        };
+        let mut cmd = Command::new(sh);
+        cmd.args(["-c", command]);
+        cmd
+    } else {
+        let su = [
+            "/data/adb/ksu/bin/su",
+            "/data/adb/ap/bin/su",
+            "/data/adb/magisk/su",
+            "/system/bin/su",
+            "/system/xbin/su",
+            "/debug_ramdisk/su",
+            "/sbin/su",
+        ]
+        .into_iter()
+        .find(|candidate| Path::new(candidate).exists())
+        .unwrap_or("su");
+        let mut cmd = Command::new(su);
+        cmd.args(["-c", command]);
+        cmd
+    };
+
+    invocation.env("PATH", android_merged_path());
+    if std::env::var_os("TMPDIR").is_none_or(|v| v.is_empty() || v == "/")
+        && Path::new("/data/local/tmp").is_dir()
+    {
+        invocation.env("TMPDIR", "/data/local/tmp");
+    }
+    if std::env::var_os("HOME").is_none_or(|v| v.is_empty() || v == "/") {
+        if Path::new("/data/adb/gemlatch").is_dir() {
+            invocation.env("HOME", "/data/adb/gemlatch");
+        } else if Path::new("/data/local/tmp").is_dir() {
+            invocation.env("HOME", "/data/local/tmp");
+        }
+    }
     Ok(invocation)
 }
 
+#[cfg(target_os = "android")]
+pub(crate) fn android_merged_path() -> std::ffi::OsString {
+    let preferred = [
+        "/data/adb/ksu/bin",
+        "/data/adb/ap/bin",
+        "/data/adb/magisk",
+        "/sbin",
+        "/system/bin",
+        "/system/xbin",
+        "/vendor/bin",
+        "/product/bin",
+        "/system_ext/bin",
+        "/apex/com.android.runtime/bin",
+        "/apex/com.android.art/bin",
+    ];
+    let mut parts: Vec<PathBuf> = preferred.iter().map(PathBuf::from).collect();
+    if let Some(existing) = std::env::var_os("PATH") {
+        for segment in std::env::split_paths(&existing) {
+            if !segment.as_os_str().is_empty() && !parts.iter().any(|p| p == &segment) {
+                parts.push(segment);
+            }
+        }
+    }
+    std::env::join_paths(parts).unwrap_or_else(|_| std::ffi::OsString::from(preferred.join(":")))
+}
+
+/// Resolve an allowlisted binary name against stock Android system paths before
+/// falling back to root-manager overlay directories or inherited `PATH`.
+#[cfg(target_os = "android")]
+pub(crate) fn android_resolve_program(program: &str) -> std::ffi::OsString {
+    let candidate_path = Path::new(program);
+    if candidate_path.components().count() > 1 {
+        return std::ffi::OsString::from(program);
+    }
+    let system_first = [
+        "/system/bin",
+        "/system/xbin",
+        "/vendor/bin",
+        "/product/bin",
+        "/system_ext/bin",
+        "/apex/com.android.runtime/bin",
+        "/apex/com.android.art/bin",
+        "/sbin",
+        "/data/adb/ksu/bin",
+        "/data/adb/ap/bin",
+        "/data/adb/magisk",
+    ];
+    for dir in system_first {
+        let full = Path::new(dir).join(program);
+        if full.exists() {
+            return full.into_os_string();
+        }
+    }
+    if let Some(existing) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&existing) {
+            let full = dir.join(program);
+            if full.exists() {
+                return full.into_os_string();
+            }
+        }
+    }
+    std::ffi::OsString::from(program)
+}
+
 fn powershell_script(command: &str) -> String {
-    let encoding = "$OutputEncoding = [Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);\n";
+    let encoding = concat!(
+        "$ProgressPreference = 'SilentlyContinue';\n",
+        "$PSDefaultParameterValues['*:Encoding'] = 'utf8';\n",
+        "$OutputEncoding = [Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);\n",
+        "try {\n",
+        "  $ui = $Host.UI.RawUI;\n",
+        "  $buffer = $ui.BufferSize;\n",
+        "  if ($buffer.Width -lt 4096) {\n",
+        "    $ui.BufferSize = [Management.Automation.Host.Size]::new(4096, $buffer.Height)\n",
+        "  }\n",
+        "} catch { }\n",
+    );
     let code_page = if cfg!(windows) {
         "chcp 65001 > $null;\n"
     } else {
         ""
     };
     format!("{encoding}{code_page}{command}")
+}
+
+#[cfg(windows)]
+fn powershell_program() -> PathBuf {
+    find_program_in_path("pwsh.exe", std::env::var_os("PATH").as_deref())
+        .unwrap_or_else(|| PathBuf::from("powershell.exe"))
+}
+
+#[cfg(not(windows))]
+fn powershell_program() -> PathBuf {
+    PathBuf::from("pwsh")
+}
+
+fn find_program_in_path(program: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let path = path?;
+    std::env::split_paths(path)
+        .map(|directory| directory.join(program))
+        .find(|candidate| candidate.is_file())
 }
 
 #[cfg(windows)]
@@ -339,8 +480,58 @@ mod tests {
         let decoded = String::from_utf16(&units).unwrap();
         assert!(decoded.contains("[Console]::InputEncoding = [Console]::OutputEncoding"));
         assert!(decoded.contains("$OutputEncoding"));
+        assert!(decoded.contains("$ProgressPreference = 'SilentlyContinue'"));
+        assert!(decoded.contains("$PSDefaultParameterValues['*:Encoding'] = 'utf8'"));
+        assert!(decoded.contains("$ui.BufferSize"));
+        assert!(decoded.contains("[Management.Automation.Host.Size]::new(4096"));
         assert!(decoded.ends_with("Write-Output '中文🙂'"));
         assert_eq!(decoded.contains("chcp 65001"), cfg!(windows));
+    }
+
+    #[test]
+    fn powershell_search_prefers_pwsh_and_falls_back_to_windows_powershell() {
+        let directory = tempfile::tempdir().unwrap();
+        let pwsh = directory.path().join("pwsh.exe");
+        std::fs::write(&pwsh, b"test").unwrap();
+        let path = std::env::join_paths([directory.path()]).unwrap();
+        assert_eq!(find_program_in_path("pwsh.exe", Some(&path)), Some(pwsh));
+
+        let empty = tempfile::tempdir().unwrap();
+        let path = std::env::join_paths([empty.path()]).unwrap();
+        assert_eq!(find_program_in_path("pwsh.exe", Some(&path)), None);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn powershell_suppresses_progress_keeps_wide_tables_and_writes_utf8() {
+        let root = tempfile::tempdir().unwrap();
+        let long_name = format!("C:\\long\\{}", "x".repeat(240));
+        let file = root.path().join("powershell-utf8.txt");
+        let command = format!(
+            "Write-Progress -Activity 'startup' -Status 'Preparing modules for first use'; [pscustomobject]@{{Path='{long_name}';Value=1}} | Format-Table -AutoSize; Set-Content -LiteralPath 'powershell-utf8.txt' -Value '中文'; [IO.File]::ReadAllText('powershell-utf8.txt')"
+        );
+        let result = execute(
+            root.path(),
+            &command,
+            None,
+            Shell::PowerShell,
+            Some(20_000),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.exit_code, Some(0), "{}", result.stderr);
+        assert!(
+            result.stderr.is_empty(),
+            "unexpected stderr: {}",
+            result.stderr
+        );
+        assert!(result.stdout.contains(&long_name), "{}", result.stdout);
+        assert!(result.stdout.contains("中文"), "{}", result.stdout);
+        let written = std::fs::read(&file).unwrap();
+        assert!(std::str::from_utf8(&written).is_ok());
+        assert!(String::from_utf8_lossy(&written).contains("中文"));
     }
 
     #[test]

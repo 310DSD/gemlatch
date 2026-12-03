@@ -12,3 +12,7 @@ LICENSE text eol=lf
 .gitattributes text eol=lf
 *.ps1 text eol=crlf
 *.bat text eol=crlf
+*.html text eol=lf
+*.prop text eol=lf
+android-module/META-INF/com/google/android/update-binary text eol=lf
+android-module/META-INF/com/google/android/updater-script text eol=lf

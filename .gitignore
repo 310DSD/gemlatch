@@ -1,4 +1,7 @@
 /target/
+/dist/
+/build/
+/vendor-bin/
 .runtime/
 *.key
 secret.key
@@ -8,3 +11,4 @@ current-mcp-url.txt
 .claude/
 .DS_Store
 Thumbs.db
+__pycache__/

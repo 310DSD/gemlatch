@@ -1,0 +1,6 @@
+id=gemlatch4root
+name=GemLatch4Root
+version=v0.4.1-root.1
+versionCode=100
+author=GemLatch4Root
+description=Android root MCP gateway (arm64-v8a) for Gemini App/Web with root shell_exec, ngrok/Cloudflare/custom tunnel support, and custom password auth.

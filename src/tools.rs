@@ -5,6 +5,7 @@ use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 use grep_regex::RegexMatcher;
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
@@ -29,6 +30,7 @@ use crate::state::{CommandRecord, WorkspaceLedger};
 use crate::task_bus::{AcceptanceCommandResult, ReportStatus, TaskBus, TaskStatus};
 
 pub const TOOL_RESPONSE_BYTES: usize = 96 * 1024;
+const LOOPBACK_PROBE_MAX_BODY_BYTES: usize = 16 * 1024;
 const MUTATION_RESPONSE_BYTES: usize = 32 * 1024;
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const TRUNCATED: &str =
@@ -37,7 +39,11 @@ const EXCLUDED: &[&str] = &[".git", ".mcp-trash", "target", "node_modules"];
 type ToolError = Box<dyn std::error::Error + Send + Sync>;
 type ToolResult<T> = Result<T, ToolError>;
 
-pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for a local Rust/TypeScript workspace. Start with workspace_snapshot or code_outline, then code_search and batch_read. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation; read-only output defaults to 96 KiB (configurable). Use git_diff for full per-file working-tree/staged/base-ref patches. Combine edits into safe_patch with verify='cargo_check' for Rust; rollback_last only undoes snapshotted patches, NOT commands. scoped_exec remains a no-shell allowlist. shell_exec is unrestricted OS shell access (PowerShell default, cmd optional), not a sandbox: obtain approval, avoid secrets in commands (logged locally), and inspect exit_code/timed_out/cancelled and the retained output tail.";
+#[cfg(target_os = "android")]
+pub const SERVER_INSTRUCTIONS: &str = "This MCP server (GemLatch4Root) runs on a rooted Android arm64-v8a device as a KernelSU/Magisk/APatch daemon. Command execution is split by safety: use `scoped_exec` (no-shell allowlist, marked read-only when all configured presets are read_only=true) for Android inspection/diagnostics (`getprop`, `dumpsys`, `logcat`, `ps`, `top`, `ip_*`, `pm_*`, `settings_*`, `ls`, `cat`, `tail`, `find`, etc.), and reserve `shell_exec` (/system/bin/sh running as uid=0; su fallback if non-root; destructiveHint=true) for mutations or unrestricted shell tasks. When unrestricted_fs is enabled, batch_read, code_search, workspace_snapshot, safe_patch, and shell_exec subpath can operate across Android paths (/data, /sdcard, /system, /vendor, etc.) while protected gateway config/auth files remain guarded. Inspect exit_code/timed_out/cancelled and retained output tails; rollback_last only undoes snapshotted safe_patch edits, NOT shell commands.";
+
+#[cfg(not(target_os = "android"))]
+pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for a local Rust/TypeScript workspace. Start with workspace_snapshot or code_outline, then code_search and batch_read. Use loopback_http_probe for local HTTP endpoints by port and path, without putting a URL in shell_exec. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation; read-only output defaults to 96 KiB (configurable). Use git_diff for full per-file working-tree/staged/base-ref patches. Combine edits into safe_patch with verify='cargo_check' for Rust; rollback_last only undoes snapshotted patches, NOT commands. scoped_exec remains a no-shell allowlist. shell_exec is unrestricted OS shell access (PowerShell prefers pwsh when installed, cmd optional), not a sandbox: obtain approval, avoid secrets in commands (logged locally), and inspect exit_code/timed_out/cancelled and the retained output tail.";
 
 pub const DELEGATE_INSTRUCTIONS: &str = " Delegation mode is enabled: call get_pending_task to read the active delegated specification, explore with read-only tools first, batch edits into minimal safe_patch calls with verification, and call report_task_done when finished (or include a final line `GEMLATCH_DONE: {\"status\":\"completed\",\"summary\":\"...\"}` if report_task_done is unavailable).";
 
@@ -102,6 +108,11 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
                 "Read a unified Git diff filtered by literal workspace-relative paths. staged defaults false; optional base_ref commit, context_lines default 3, max_bytes defaults to configured 96 KiB. Includes truncation file/hunk location and an untracked-file notice; no external diff/textconv.",
                 true,
             ),
+            definition::<LoopbackHttpProbeArgs>(
+                "loopback_http_probe",
+                "GET a local HTTP endpoint using only a port and an origin-relative path (never pass a URL). The server connects directly to the local machine; 5-second timeout and 16 KiB response-body limit. Read-only.",
+                true,
+            ),
             definition::<SafePatchArgs>(
                 "safe_patch",
                 "Apply exact-match edits with a recovery snapshot and unified diff; use verify='cargo_check' after Rust edits. A failed verification keeps edits for rollback_last.",
@@ -114,7 +125,11 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
             ),
             definition::<ShellExecArgs>(
                 "shell_exec",
-                "Execute an unrestricted shell command (NOT an OS sandbox, no rollback). command required; optional workspace-relative subpath; shell powershell (default) or cmd; timeout_ms default 60000, maximum 300000. Windows UTF-8; entire process tree terminated on timeout/cancel. Returns JSON exit_code/stdout/stderr/duration_ms/timed_out/cancelled. Each stream keeps 8 KiB head + 56 KiB tail and marks omitted bytes; command/result recorded in workspace ledger.",
+                if cfg!(target_os = "android") {
+                    "Execute an unrestricted Android root shell command (/system/bin/sh running as uid=0, su fallback if non-root; NOT an OS sandbox, no rollback). command required; optional subpath (or absolute directory in unrestricted_fs mode); shell sh (default on Android); timeout_ms default 60000, maximum 300000. Entire process group terminated on timeout/cancel. Returns JSON exit_code/stdout/stderr/duration_ms/timed_out/cancelled. Each stream keeps 8 KiB head + 56 KiB tail and marks omitted bytes."
+                } else {
+                    "Execute an unrestricted shell command (NOT an OS sandbox, no rollback). command required; optional workspace-relative subpath; shell powershell (default) or cmd; timeout_ms default 60000, maximum 300000. Windows UTF-8; entire process tree terminated on timeout/cancel. Returns JSON exit_code/stdout/stderr/duration_ms/timed_out/cancelled. Each stream keeps 8 KiB head + 56 KiB tail and marks omitted bytes; command/result recorded in workspace ledger."
+                },
                 false,
             ),
             definition::<RollbackLastArgs>(
@@ -151,6 +166,88 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
         tools.extend(DELEGATE_DEFINITIONS.iter().cloned());
     }
     tools
+}
+
+pub fn tool_definitions_for_executor(
+    options: ToolOptions,
+    executor: Option<&AllowlistExecutor>,
+) -> Vec<Tool> {
+    let mut tools = tool_definitions_with_options(options);
+    let Some(executor) = executor else {
+        return tools;
+    };
+    let all_readonly = executor.all_presets_readonly();
+    let summaries = executor.preset_summaries();
+    if let Some(slot) = tools.iter_mut().find(|tool| tool.name == "scoped_exec") {
+        let description = format_scoped_exec_description(all_readonly, &summaries);
+        let mut input_schema = slot.input_schema.as_ref().clone();
+        {
+            let preset_names = summaries
+                .iter()
+                .map(|preset| preset.name.as_str())
+                .collect::<Vec<_>>();
+            if let Some(preset_schema) = input_schema
+                .get_mut("properties")
+                .and_then(serde_json::Value::as_object_mut)
+                .and_then(|properties| properties.get_mut("preset"))
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                preset_schema.insert("enum".to_owned(), serde_json::json!(preset_names));
+            }
+        }
+        *slot = Tool::new("scoped_exec", description, input_schema).with_annotations(
+            ToolAnnotations::new()
+                .read_only(all_readonly)
+                .destructive(!all_readonly),
+        );
+    }
+    tools
+}
+
+fn format_scoped_exec_description(
+    all_readonly: bool,
+    summaries: &[crate::exec::PresetSummary],
+) -> String {
+    use std::fmt::Write;
+    let mut out = if all_readonly {
+        format!(
+            "Run a read-only allowlist preset without a shell ({} read-only presets loaded; 18s cap, 16 KiB head/tail output). Protected gateway files cannot be read.",
+            summaries.len()
+        )
+    } else {
+        format!(
+            "Run a configured allowlist preset without a shell ({} presets loaded; accepts only permitted arguments and bounded execution/output).",
+            summaries.len()
+        )
+    };
+    if !summaries.is_empty() {
+        out.push_str("\nAvailable presets:");
+        for preset in summaries {
+            let arg_note = if preset.allows_extra_args {
+                "args allowed"
+            } else {
+                "no extra args"
+            };
+            let ro_note = if preset.read_only { "" } else { ", writable" };
+            match preset.description.as_deref().map(str::trim) {
+                Some(desc) if !desc.is_empty() => {
+                    let _ = write!(
+                        out,
+                        "\n- {} ({}, {}{}): {}",
+                        preset.name, preset.program, arg_note, ro_note, desc
+                    );
+                }
+                _ => {
+                    let _ = write!(
+                        out,
+                        "\n- {} ({}, {}{})",
+                        preset.name, preset.program, arg_note, ro_note
+                    );
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Every stateless HTTP request shares the same workspace, mutation lock and guard.
@@ -260,6 +357,15 @@ impl McpServer {
         self.allow_shell_exec
     }
 
+    pub fn all_presets_readonly(&self) -> bool {
+        self.core().all_presets_readonly()
+    }
+
+    pub fn tool_definitions(&self) -> Vec<Tool> {
+        self.core()
+            .tool_definitions_for_options(self.tool_options())
+    }
+
     /// Whether this server advertises and permits delegation task bus tools.
     pub fn enable_delegate(&self) -> bool {
         self.enable_delegate
@@ -307,7 +413,9 @@ impl McpServer {
                 None,
             ));
         }
-        if !tool_definitions_with_options(self.tool_options())
+        if !self
+            .core()
+            .tool_definitions_for_options(self.tool_options())
             .iter()
             .any(|tool| tool.name == request.name)
         {
@@ -420,6 +528,52 @@ fn arguments<A: DeserializeOwned>(arguments: Option<JsonObject>) -> Result<A, Mc
         .map_err(|error| McpError::invalid_params(error.to_string(), None))
 }
 
+fn validate_loopback_probe_path(path: &str) -> Result<(), &'static str> {
+    if path.len() > 2048 {
+        return Err("path exceeds the 2048-byte limit");
+    }
+    if !path.starts_with('/') || path.starts_with("//") {
+        return Err("path must begin with one slash and must not contain a scheme or host");
+    }
+    if path.contains("://")
+        || path
+            .bytes()
+            .any(|byte| !byte.is_ascii_graphic() || matches!(byte, b'\\' | b'#'))
+    {
+        return Err("path must contain only visible ASCII characters, without a URL or fragment");
+    }
+    Ok(())
+}
+
+async fn loopback_http_probe(args: LoopbackHttpProbeArgs, cancel: CancellationToken) -> String {
+    if args.port == 0 {
+        return "[ERROR] port must be between 1 and 65535".to_owned();
+    }
+    if let Err(error) = validate_loopback_probe_path(&args.path) {
+        return format!("[ERROR] {error}");
+    }
+    let request = crate::local_http::request_raw_with_limit(
+        args.port,
+        "GET",
+        &args.path,
+        None,
+        Duration::from_secs(5),
+        LOOPBACK_PROBE_MAX_BODY_BYTES,
+    );
+    let response = tokio::select! {
+        _ = cancel.cancelled() => return "[ERROR] loopback HTTP probe was cancelled".to_owned(),
+        result = request => result,
+    };
+    match response {
+        Ok(response) => serde_json::json!({
+            "status": response.status,
+            "body": response.body,
+        })
+        .to_string(),
+        Err(error) => format!("[ERROR] loopback HTTP probe failed: {error}"),
+    }
+}
+
 async fn dispatch_tool(
     core: Arc<AgentTools>,
     request: CallToolRequestParams,
@@ -435,6 +589,7 @@ async fn dispatch_tool(
         "code_search" => core.bounded_read(core.code_search_inner(arguments(args)?, &cancel)),
         "batch_read" => core.bounded_read(core.batch_read_inner(arguments(args)?, &cancel)),
         "git_diff" => core.git_diff(arguments(args)?, cancel).await,
+        "loopback_http_probe" => loopback_http_probe(arguments(args)?, cancel).await,
         "shell_exec" => core.shell_exec(arguments(args)?, cancel).await,
         "safe_patch" => core.safe_patch(arguments(args)?, cancel).await,
         "scoped_exec" => core.scoped_exec(arguments(args)?, cancel).await,
@@ -453,15 +608,19 @@ async fn dispatch_tool(
 
 impl ServerHandler for McpServer {
     fn get_info(&self) -> ServerConfig {
+        let core = self.core();
         let mut instructions = if self.allow_shell_exec {
             format!("{SERVER_INSTRUCTIONS} [full mode: shell_exec enabled]")
         } else {
             format!("{SERVER_INSTRUCTIONS} [safe mode: shell_exec disabled]")
         };
+        if core.all_presets_readonly() {
+            instructions.push_str(" [scoped_exec: readOnlyHint=true]");
+        }
         if self.enable_delegate {
             instructions.push_str(DELEGATE_INSTRUCTIONS);
         }
-        if self.core().is_unrestricted() {
+        if core.is_unrestricted() {
             instructions.push_str(
                 " [unrestricted_fs enabled: absolute and cross-directory paths are allowed; allowlist.toml and secret.key remain protected]",
             );
@@ -485,12 +644,14 @@ impl ServerHandler for McpServer {
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         Ok(ListToolsResult::with_all_items(
-            tool_definitions_with_options(self.tool_options()),
+            self.core()
+                .tool_definitions_for_options(self.tool_options()),
         ))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        tool_definitions_with_options(self.tool_options())
+        self.core()
+            .tool_definitions_for_options(self.tool_options())
             .into_iter()
             .find(|tool| tool.name == name)
     }
@@ -569,12 +730,21 @@ pub struct ScopedExecArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct LoopbackHttpProbeArgs {
+    /// TCP port on the same machine as the GemLatch gateway.
+    pub port: u16,
+    /// Origin-relative path such as `/health` or `/json/version`; do not include a scheme or host.
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ShellExecArgs {
     /// Unrestricted shell code, not confined to the workspace by the OS.
     pub command: String,
-    /// Relative working directory, default workspace root.
+    /// Relative working directory (or absolute path when unrestricted_fs is enabled), default workspace root.
     pub subpath: Option<String>,
-    /// powershell (default) or cmd.
+    /// sh (default on Android/Unix), powershell (default on Windows), or cmd.
     pub shell: Option<Shell>,
     /// Default 60000; values above 300000 are capped; zero is rejected.
     pub timeout_ms: Option<u64>,
@@ -643,7 +813,8 @@ impl AgentTools {
         let root = root.as_ref();
         // Fail closed before the caller can expose any tool endpoint.
         let executor =
-            AllowlistExecutor::load_with_unrestricted(root, allowlist, cli_unrestricted_fs)?;
+            AllowlistExecutor::load_with_unrestricted(root, allowlist, cli_unrestricted_fs)?
+                .with_protected_paths(protected_paths.clone());
         let unrestricted = cli_unrestricted_fs || executor.allow_unrestricted_fs();
         let sandbox = SandboxPath::new(root)?
             .with_unrestricted(unrestricted)
@@ -683,6 +854,21 @@ impl AgentTools {
 
     pub fn allow_shell_exec(&self) -> bool {
         self.allow_shell_exec
+    }
+
+    pub fn all_presets_readonly(&self) -> bool {
+        self.executor.all_presets_readonly()
+    }
+
+    pub fn tool_definitions_for_options(&self, options: ToolOptions) -> Vec<Tool> {
+        tool_definitions_for_executor(options, Some(&self.executor))
+    }
+
+    pub fn tool_definitions(&self) -> Vec<Tool> {
+        self.tool_definitions_for_options(ToolOptions {
+            allow_shell_exec: self.allow_shell_exec,
+            enable_delegate: self.enable_delegate,
+        })
     }
 
     pub fn with_shell_exec(mut self, enabled: bool) -> Self {
@@ -1587,7 +1773,14 @@ impl AgentTools {
         args: ScopedExecArgs,
         cancel: CancellationToken,
     ) -> ToolResult<String> {
-        let _operation = self.mutation.lock().await;
+        let needs_mutation_lock = args.preset == "cargo_check"
+            || !self.executor.is_readonly_preset(&args.preset)
+            || self.executor.preset_program(&args.preset) == Some("git");
+        let _operation = if needs_mutation_lock {
+            Some(self.mutation.lock().await)
+        } else {
+            None
+        };
         // Validation failures are rejected calls, not a failed cargo check.
         self.executor
             .validate(&args.preset, args.args.as_deref().unwrap_or(&[]))?;
@@ -1643,7 +1836,7 @@ impl AgentTools {
             _ = cancel.cancelled() => return Err(problem("execution was cancelled before starting")),
             operation = self.mutation.lock() => operation,
         };
-        let shell = args.shell.unwrap_or_default();
+        let shell = args.shell.unwrap_or_else(Shell::platform_default);
         let shell_name = match shell {
             Shell::PowerShell => "powershell",
             Shell::Cmd => "cmd",
@@ -1800,6 +1993,7 @@ fn reject_external_reserved(path: &Path) -> ToolResult<()> {
 
 fn walk(path: &Path, sandbox: &SandboxPath) -> WalkBuilder {
     let sandbox = sandbox.clone();
+    let walking_fs_root = cfg!(target_os = "android") && path == Path::new("/");
     let mut builder = WalkBuilder::new(path);
     builder
         .git_ignore(true)
@@ -1810,7 +2004,14 @@ fn walk(path: &Path, sandbox: &SandboxPath) -> WalkBuilder {
         .follow_links(false)
         .sort_by_file_name(|a, b| a.cmp(b))
         .filter_entry(move |entry| {
-            !entry.file_type().is_some_and(|kind| kind.is_symlink())
+            let skip_android_pseudo = walking_fs_root
+                && entry.depth() == 1
+                && matches!(
+                    entry.file_name().to_str(),
+                    Some("proc" | "sys" | "dev" | "acct" | "mnt" | "apex")
+                );
+            !skip_android_pseudo
+                && !entry.file_type().is_some_and(|kind| kind.is_symlink())
                 && !sandbox.is_protected(entry.path())
                 && (entry.depth() == 0
                     || !EXCLUDED.iter().any(|name| {
@@ -2140,7 +2341,7 @@ mod mcp_tests {
         );
         assert_eq!(safe.supported_protocol_versions().len(), 2);
         let safe_defs = tool_definitions(false);
-        assert_eq!(safe_defs.len(), 8);
+        assert_eq!(safe_defs.len(), 9);
         assert_eq!(
             safe_defs
                 .iter()
@@ -2152,6 +2353,7 @@ mod mcp_tests {
                 "code_search",
                 "batch_read",
                 "git_diff",
+                "loopback_http_probe",
                 "safe_patch",
                 "scoped_exec",
                 "rollback_last",
@@ -2169,7 +2371,7 @@ mod mcp_tests {
                 .contains("full mode")
         );
         let full_defs = tool_definitions(true);
-        assert_eq!(full_defs.len(), 9);
+        assert_eq!(full_defs.len(), 10);
         assert_eq!(
             full_defs
                 .iter()
@@ -2181,6 +2383,7 @@ mod mcp_tests {
                 "code_search",
                 "batch_read",
                 "git_diff",
+                "loopback_http_probe",
                 "safe_patch",
                 "scoped_exec",
                 "shell_exec",
@@ -2191,8 +2394,8 @@ mod mcp_tests {
 
         for (index, tool) in full_defs.iter().enumerate() {
             let wire = serde_json::to_value(tool).unwrap();
-            assert_eq!(wire["annotations"]["readOnlyHint"], index < 5);
-            assert_eq!(wire["annotations"]["destructiveHint"], index >= 5);
+            assert_eq!(wire["annotations"]["readOnlyHint"], index < 6);
+            assert_eq!(wire["annotations"]["destructiveHint"], index >= 6);
             assert_eq!(wire["inputSchema"]["type"], "object");
             assert_eq!(wire["inputSchema"]["additionalProperties"], false);
         }
@@ -2369,5 +2572,126 @@ mod mcp_tests {
             !output.contains("skip.txt"),
             "unexpected skip.txt in: {output}"
         );
+    }
+
+    #[test]
+    fn loopback_probe_rejects_full_urls_and_request_target_injection() {
+        for path in [
+            "http://127.0.0.1:3006/health",
+            "//127.0.0.1/health",
+            "/health\r\nHost: attacker.example",
+            "/health#fragment",
+            "health",
+        ] {
+            assert!(
+                validate_loopback_probe_path(path).is_err(),
+                "accepted {path:?}"
+            );
+        }
+        assert!(validate_loopback_probe_path("/json/version?full=true").is_ok());
+    }
+
+    #[tokio::test]
+    async fn loopback_probe_uses_fixed_local_host_and_returns_http_status_and_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let count = stream.read(&mut request).await.unwrap();
+            let request = String::from_utf8_lossy(&request[..count]);
+            assert!(request.starts_with(&format!(
+                "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+            )));
+            let body = r#"{"Browser":"Chrome/1.0"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let output = loopback_http_probe(
+            LoopbackHttpProbeArgs {
+                port,
+                path: "/json/version".into(),
+            },
+            CancellationToken::new(),
+        )
+        .await;
+        server.await.unwrap();
+        let response: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(response["status"], 200);
+        assert!(response["body"].as_str().unwrap().contains("Chrome/1.0"));
+    }
+
+    #[tokio::test]
+    async fn android_readonly_allowlist_marks_scoped_exec_readonly_and_toggles_shell_exec() {
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("workspace");
+        fs::create_dir_all(&root).unwrap();
+        let allowlist = directory.path().join("allowlist.toml");
+        let pw_file = directory.path().join("password.txt");
+        fs::write(&allowlist, include_str!("../android-module/allowlist.toml")).unwrap();
+        fs::write(&pw_file, "secret-token\n").unwrap();
+
+        let core_safe = AgentTools::new_with_options(
+            &root,
+            &allowlist,
+            true,
+            vec![allowlist.clone(), pw_file.clone()],
+        )
+        .unwrap();
+        assert!(core_safe.all_presets_readonly());
+        assert!(!core_safe.allow_shell_exec());
+
+        let safe_server = McpServer::new(core_safe, ExecutionGuard::new());
+        let safe_tools = safe_server.tool_definitions();
+        assert!(safe_tools.iter().all(|t| t.name != "shell_exec"));
+
+        let scoped_tool = safe_server.get_tool("scoped_exec").unwrap();
+        let wire = serde_json::to_value(&scoped_tool).unwrap();
+        assert_eq!(wire["annotations"]["readOnlyHint"], true);
+        assert_eq!(wire["annotations"]["destructiveHint"], false);
+        let desc = wire["description"].as_str().unwrap();
+        let preset_enum = wire["inputSchema"]["properties"]["preset"]["enum"]
+            .as_array()
+            .expect("configured preset names are available in the schema enum");
+        for expected in ["dumpsys", "getprop", "ps", "ip_addr", "pm_list", "logcat"] {
+            assert!(desc.contains(expected), "missing preset {expected} in desc");
+            assert!(preset_enum.iter().any(|name| name == expected));
+        }
+
+        // Protected gateway files remain inaccessible through scoped_exec.
+        let blocked = safe_server
+            .core()
+            .scoped_exec(
+                ScopedExecArgs {
+                    preset: "cat".into(),
+                    args: Some(vec![pw_file.to_string_lossy().replace('\\', "/")]),
+                    timeout_ms: None,
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(blocked.contains("protected"), "{blocked}");
+
+        // Enabling full mode exposes destructive shell_exec while keeping scoped_exec read-only.
+        let core_full =
+            AgentTools::new_with_options(&root, &allowlist, true, vec![allowlist.clone(), pw_file])
+                .unwrap()
+                .with_shell_exec(true);
+        let full_server = McpServer::new(core_full, ExecutionGuard::new());
+        let full_shell = full_server.get_tool("shell_exec").unwrap();
+        let shell_wire = serde_json::to_value(&full_shell).unwrap();
+        assert_eq!(shell_wire["annotations"]["readOnlyHint"], false);
+        assert_eq!(shell_wire["annotations"]["destructiveHint"], true);
+        let full_scoped = full_server.get_tool("scoped_exec").unwrap();
+        let full_scoped_wire = serde_json::to_value(&full_scoped).unwrap();
+        assert_eq!(full_scoped_wire["annotations"]["readOnlyHint"], true);
+        assert_eq!(full_scoped_wire["annotations"]["destructiveHint"], false);
     }
 }

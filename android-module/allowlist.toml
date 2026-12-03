@@ -1,0 +1,437 @@
+# GemLatch4Root Android allowlist (v2-readonly-rich)
+max_timeout_ms = 18000
+# Read-only tool response budget (bytes); scoped_exec caps per-call output at 16 KiB head/tail,
+# and shell_exec caps at 64 KiB per stream.
+max_response_bytes = 98304
+
+# Safe-by-default: keep false here so config.env ALLOW_SHELL_EXEC (via
+# --enable-shell-exec / --disable-shell-exec) controls whether shell_exec is exposed.
+allow_shell_exec = false
+enable_delegate = false
+allow_unrestricted_fs = true
+
+# ==============================================================================
+# Read-Only Android Inspection Presets (`scoped_exec`, readOnlyHint = true)
+# Every preset below is strictly read-only and invokes binaries directly without
+# a shell (`/system/bin/sh`). Mutating flags, subcommands, and files protected
+# by gateway guards (`allowlist.toml`, `secret.key`, password files) are blocked.
+# ==============================================================================
+
+# --- Identity, OS, SELinux & Properties ---
+
+[presets.id]
+read_only = true
+program = "id"
+allow_extra_args = false
+description = "Show current uid, gid, groups, and SELinux context"
+
+[presets.uname]
+read_only = true
+program = "uname"
+fixed_args = ["-a"]
+allow_extra_args = false
+description = "Show kernel name, release, build, and architecture"
+
+[presets.getenforce]
+read_only = true
+program = "getenforce"
+allow_extra_args = false
+description = "Show current SELinux mode (Enforcing/Permissive)"
+
+[presets.uptime]
+read_only = true
+program = "uptime"
+allow_extra_args = false
+description = "Show system uptime and 1/5/15m load averages"
+
+[presets.date]
+read_only = true
+program = "date"
+allow_extra_args = false
+description = "Show current system date and timezone"
+
+[presets.hostname]
+read_only = true
+program = "hostname"
+allow_extra_args = false
+description = "Show device hostname"
+
+[presets.getprop]
+read_only = true
+program = "getprop"
+allow_extra_args = true
+extra_arg_pattern = '^[a-zA-Z0-9_.:-]+$'
+description = "Read all Android system properties or one key (optional [prop_name])"
+
+# --- Kernel, Hardware, Memory & Storage ---
+
+[presets.dmesg]
+read_only = true
+program = "dmesg"
+allow_extra_args = false
+description = "Read kernel ring buffer messages"
+
+[presets.lsmod]
+read_only = true
+program = "lsmod"
+allow_extra_args = false
+description = "List loaded Linux kernel modules"
+
+[presets.sysctl]
+read_only = true
+program = "sysctl"
+default_args = ["-a"]
+allow_extra_args = true
+extra_arg_pattern = '^(?:-a|[a-zA-Z0-9][a-zA-Z0-9_./-]*)$'
+description = "Read kernel sysctl parameters (default -a, or one key; '=' writes rejected)"
+
+[presets.free]
+read_only = true
+program = "free"
+default_args = ["-m"]
+allow_extra_args = true
+extra_arg_pattern = '^-(?:b|k|m|g|h)$'
+description = "Show RAM and swap usage (optional -b/-k/-m/-g/-h)"
+
+[presets.blkid]
+read_only = true
+program = "blkid"
+allow_extra_args = false
+description = "Show block device partitions, labels, UUIDs, and filesystem types"
+
+[presets.mount]
+read_only = true
+program = "mount"
+allow_extra_args = false
+description = "List currently mounted filesystems and mount options"
+
+[presets.df]
+read_only = true
+program = "df"
+default_args = ["-h"]
+allow_extra_args = true
+extra_arg_pattern = '^(?:-[hkmPTai]+|[a-zA-Z0-9_./][a-zA-Z0-9_./+@~ -]*)$'
+description = "Show filesystem disk space usage (optional flags and paths)"
+
+[presets.du]
+read_only = true
+program = "du"
+default_args = ["-sh"]
+allow_extra_args = true
+extra_arg_pattern = '^(?:-[shakmcxL]+|-d|[0-9]+|[a-zA-Z0-9_./][a-zA-Z0-9_./+@~ -]*)$'
+description = "Estimate directory/file disk usage (e.g. ['-sh', '/data/adb'])"
+
+# --- Processes, Threads & Open FDs ---
+
+[presets.ps]
+read_only = true
+program = "ps"
+default_args = ["-A"]
+allow_extra_args = true
+extra_arg_pattern = '^(?:-[AeflTZpuoz]+|[a-zA-Z0-9_][a-zA-Z0-9_.,:+-]*)$'
+description = "List running processes (default -A; supports -ef, -AZ, -T, -o cols, -p pid)"
+
+[presets.top]
+read_only = true
+program = "top"
+fixed_args = ["-b", "-n", "1", "-m", "40"]
+allow_extra_args = false
+description = "One-shot non-interactive snapshot of top 40 CPU processes"
+
+[presets.top_threads]
+read_only = true
+program = "top"
+fixed_args = ["-b", "-n", "1", "-H", "-m", "40"]
+allow_extra_args = false
+description = "One-shot non-interactive snapshot of top 40 CPU threads"
+
+[presets.pgrep]
+read_only = true
+program = "pgrep"
+default_args = ["-l"]
+allow_extra_args = true
+extra_arg_pattern = '^(?:-[lafxu]+|[a-zA-Z0-9_][a-zA-Z0-9_.:/-]*)$'
+description = "Find process IDs by name/pattern (optional -l/-a/-f/-x, pattern)"
+
+[presets.pidof]
+read_only = true
+program = "pidof"
+allow_extra_args = true
+extra_arg_pattern = '^(?:-[sx]+|[a-zA-Z0-9_][a-zA-Z0-9_.:/-]*)$'
+description = "Find PID(s) of a running binary or app process"
+
+[presets.lsof]
+read_only = true
+program = "lsof"
+allow_extra_args = true
+extra_arg_pattern = '^(?:-p|[a-zA-Z0-9_./][a-zA-Z0-9_./+@~ -]*)$'
+description = "Inspect open file descriptors (optional ['-p', '<pid>'] or '<path>')"
+
+# --- Filesystem & Text/Log Inspection ---
+
+[presets.ls]
+read_only = true
+program = "ls"
+default_args = ["-la"]
+allow_extra_args = true
+extra_arg_pattern = '^(?:-[aAlhdRtSrinZ1]+|[a-zA-Z0-9_./][a-zA-Z0-9_./+@~ -]*)$'
+description = "List directory entries, permissions, sizes, and SELinux labels (-Z)"
+
+[presets.stat]
+read_only = true
+program = "stat"
+allow_extra_args = true
+extra_arg_pattern = '^(?:-[Lf]+|[a-zA-Z0-9_./][a-zA-Z0-9_./+@~ -]*)$'
+description = "Show file/symlink/filesystem metadata (size, uid/gid, mode, SELinux, mtime)"
+
+[presets.readlink]
+read_only = true
+program = "readlink"
+allow_extra_args = true
+extra_arg_pattern = '^(?:-[femqnv]+|[a-zA-Z0-9_./][a-zA-Z0-9_./+@~ -]*)$'
+description = "Resolve symlink target or canonical path (-f)"
+
+[presets.cat]
+read_only = true
+program = "cat"
+allow_extra_args = true
+extra_arg_pattern = '^(?:-[nbuvst]+|[a-zA-Z0-9_./][a-zA-Z0-9_./+@~ :-]*)$'
+description = "Print file or /proc /sys node contents (protected gateway files blocked)"
+
+[presets.head]
+read_only = true
+program = "head"
+allow_extra_args = true
+extra_arg_pattern = '^(?:-[nc]|[0-9]+|[a-zA-Z0-9_./][a-zA-Z0-9_./+@~ :-]*)$'
+description = "Read first N lines or bytes of a file (e.g. ['-n', '80', '<file>'])"
+
+[presets.tail]
+read_only = true
+program = "tail"
+allow_extra_args = true
+extra_arg_pattern = '^(?:-[nc]|\+?[0-9]+|[a-zA-Z0-9_./][a-zA-Z0-9_./+@~ :-]*)$'
+disallowed_args = ["-f", "-F", "--follow"]
+description = "Read last N lines of a file non-blocking (follow flags disallowed)"
+
+[presets.grep]
+read_only = true
+program = "grep"
+allow_extra_args = true
+disallowed_arg_pattern = '^-(?:[rRfde]|-recursive|-file|-regexp|-devices)'
+extra_arg_pattern = '^(?:-(?:[inEFwvcLHh]+|[ABC])|[0-9]+|[a-zA-Z0-9_./*^?()\[\]{},:=@+ ][a-zA-Z0-9_./*^?()\[\]{},:=@+ -]*)$'
+description = "Search lines in explicit file(s) (e.g. ['-in', 'error', '<file>'])"
+
+[presets.find]
+read_only = true
+program = "find"
+allow_extra_args = true
+disallowed_arg_pattern = '^-(?:exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)'
+extra_arg_pattern = '^(?:-(?:maxdepth|mindepth|type|name|iname|path|ipath|size|mtime|mmin|empty|readable|L|H|P|a|o|not|print)|!|[-+]?[0-9]+[ckMGbw]?|[*?a-zA-Z0-9_./][*?a-zA-Z0-9_./,=:@~ -]*)$'
+description = "Find files/dirs with safe read-only predicates (-exec/-delete forbidden)"
+
+[presets.sha256sum]
+read_only = true
+program = "sha256sum"
+allow_extra_args = true
+extra_arg_pattern = '^[a-zA-Z0-9_./][a-zA-Z0-9_./+@~ -]*$'
+description = "Compute SHA-256 checksum of file(s)"
+
+[presets.wc]
+read_only = true
+program = "wc"
+allow_extra_args = true
+extra_arg_pattern = '^(?:-[lwcm]+|[a-zA-Z0-9_./][a-zA-Z0-9_./+@~ -]*)$'
+description = "Count lines, words, bytes, or chars of file(s)"
+
+[presets.which]
+read_only = true
+program = "which"
+allow_extra_args = true
+extra_arg_pattern = '^(?:-a|[a-zA-Z0-9_.-]+)$'
+description = "Locate executable binary in PATH"
+
+# --- Android Framework, Logs & Packages ---
+
+[presets.dumpsys]
+read_only = true
+program = "dumpsys"
+default_args = ["-l"]
+allow_extra_args = true
+disallowed_args = ["reset", "--reset", "clear", "--clear", "step", "force-idle", "unforce", "enable", "disable", "--checkin"]
+extra_arg_pattern = '^(?:-l|-t|--proto|--priority|HIGH|CRITICAL|NORMAL|[0-9]+|[a-zA-Z][a-zA-Z0-9_.:/-]*)$'
+description = "Dump Android system services (default -l; e.g. battery, power, deviceidle, cpuinfo, meminfo, thermalservice, wifi, connectivity, activity, window, package)"
+
+[presets.logcat]
+read_only = true
+program = "logcat"
+fixed_args = ["-d"]
+default_args = ["-t", "200"]
+allow_extra_args = true
+extra_arg_pattern = '^(?:-[btvs]|--pid=[0-9]+|[a-zA-Z0-9_*][a-zA-Z0-9_.*:/-]*)$'
+description = "Dump recent logcat buffer non-blocking (supports -b events/crash/system, -t N, -v time, tag:level)"
+
+[presets.logcat_tail]
+read_only = true
+program = "logcat"
+fixed_args = ["-d", "-t", "120"]
+allow_extra_args = false
+description = "Quick alias: dump last 120 logcat lines"
+
+[presets.pm_list]
+read_only = true
+program = "pm"
+fixed_args = ["list"]
+default_args = ["packages"]
+allow_extra_args = true
+extra_arg_pattern = '^(?:packages|features|libraries|permissions|permission-groups|users|instrumentation|-[fd3seuiU]+|--user|[0-9]+|[a-zA-Z][a-zA-Z0-9_.-]*)$'
+description = "List packages/features/permissions/users (e.g. ['packages', '-3'], ['features'])"
+
+[presets.pm_path]
+read_only = true
+program = "pm"
+fixed_args = ["path"]
+allow_extra_args = true
+extra_arg_pattern = '^(?:--user|[0-9]+|[a-zA-Z][a-zA-Z0-9_.]*)$'
+description = "Show APK install path for a package"
+
+[presets.pm_dump]
+read_only = true
+program = "pm"
+fixed_args = ["dump"]
+allow_extra_args = true
+extra_arg_pattern = '^[a-zA-Z][a-zA-Z0-9_.]*$'
+description = "Dump package manifest, permissions, and install state"
+
+[presets.settings_list]
+read_only = true
+program = "settings"
+fixed_args = ["list"]
+default_args = ["global"]
+allow_extra_args = true
+extra_arg_pattern = '^(?:system|secure|global)$'
+description = "List Android settings in namespace (system, secure, or global)"
+
+[presets.settings_get]
+read_only = true
+program = "settings"
+fixed_args = ["get"]
+allow_extra_args = true
+extra_arg_pattern = '^[a-zA-Z0-9_.:-]+$'
+description = "Get one Android setting value: ['<system|secure|global>', '<key>']"
+
+[presets.service_list]
+read_only = true
+program = "service"
+fixed_args = ["list"]
+allow_extra_args = false
+description = "List active Android Binder services"
+
+[presets.am_get_user]
+read_only = true
+program = "am"
+fixed_args = ["get-current-user"]
+allow_extra_args = false
+description = "Show current foreground Android user ID"
+
+[presets.am_get_config]
+read_only = true
+program = "am"
+fixed_args = ["get-config"]
+allow_extra_args = false
+description = "Show active Android device Configuration string"
+
+[presets.wm_size]
+read_only = true
+program = "wm"
+fixed_args = ["size"]
+allow_extra_args = false
+description = "Show physical and override display resolution"
+
+[presets.wm_density]
+read_only = true
+program = "wm"
+fixed_args = ["density"]
+allow_extra_args = false
+description = "Show physical and override display density (DPI)"
+
+# --- Network & Firewall Diagnostics ---
+
+[presets.ip_addr]
+read_only = true
+program = "ip"
+fixed_args = ["addr", "show"]
+allow_extra_args = true
+extra_arg_pattern = '^(?:dev|[a-zA-Z0-9][a-zA-Z0-9_.:-]*)$'
+description = "Show IP addresses and interface states (optional iface)"
+
+[presets.ip_route]
+read_only = true
+program = "ip"
+fixed_args = ["route", "show"]
+allow_extra_args = true
+extra_arg_pattern = '^(?:table|main|local|all|default|[a-zA-Z0-9][a-zA-Z0-9_.:/-]*)$'
+description = "Show IP routing table (optional ['table', 'all'] or iface)"
+
+[presets.ip_link]
+read_only = true
+program = "ip"
+fixed_args = ["link", "show"]
+allow_extra_args = true
+extra_arg_pattern = '^(?:dev|[a-zA-Z0-9][a-zA-Z0-9_.:-]*)$'
+description = "Show network interface link state and MTU"
+
+[presets.ip_neigh]
+read_only = true
+program = "ip"
+fixed_args = ["neigh", "show"]
+allow_extra_args = false
+description = "Show ARP / NDP neighbor cache"
+
+[presets.ip_rule]
+read_only = true
+program = "ip"
+fixed_args = ["rule", "show"]
+allow_extra_args = false
+description = "Show policy routing rules"
+
+[presets.ss]
+read_only = true
+program = "ss"
+default_args = ["-tulnp"]
+allow_extra_args = true
+extra_arg_pattern = '^-[tulanpes46x]+$'
+description = "Inspect listening and active sockets (default -tulnp)"
+
+[presets.netstat]
+read_only = true
+program = "netstat"
+default_args = ["-tulnp"]
+allow_extra_args = true
+extra_arg_pattern = '^-[tulnapewrx46]+$'
+description = "Inspect sockets and interfaces (default -tulnp)"
+
+[presets.ping]
+read_only = true
+program = "ping"
+fixed_args = ["-c", "4", "-W", "2"]
+allow_extra_args = true
+extra_arg_pattern = '^[a-zA-Z0-9][a-zA-Z0-9_.:-]*$'
+description = "Send 4 bounded ICMP echo probes to host or IP"
+
+[presets.iptables_list]
+read_only = true
+program = "iptables"
+allowed_subcommands = ["-L", "-S"]
+default_args = ["-L", "-n", "-v"]
+allow_extra_args = true
+allowed_arg_pattern = '^(?:-L|-S|-n|-v|--line-numbers|-t|[a-zA-Z][a-zA-Z0-9_.-]*)$'
+description = "Inspect IPv4 netfilter rules (-L or -S, optional ['-t', 'nat'])"
+
+[presets.ip6tables_list]
+read_only = true
+program = "ip6tables"
+allowed_subcommands = ["-L", "-S"]
+default_args = ["-L", "-n", "-v"]
+allow_extra_args = true
+allowed_arg_pattern = '^(?:-L|-S|-n|-v|--line-numbers|-t|[a-zA-Z][a-zA-Z0-9_.-]*)$'
+description = "Inspect IPv6 netfilter rules (-L or -S, optional ['-t', 'nat'])"

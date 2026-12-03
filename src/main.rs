@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -14,6 +15,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use gemlatch::android;
 use gemlatch::delegate::{
     BatchCliOptions, DelegateError, DelegateErrorKind, DelegateOptions, MAX_COMPACT_REPORT_BYTES,
     OutputFormat, emit_error_json, parse_web_model_candidates, run_delegate, run_delegate_batch,
@@ -27,11 +29,12 @@ use gemlatch::task_bus::{
     CancelTaskRequest, DEFAULT_ACCEPTANCE_TIMEOUT_SEC, DEFAULT_MAX_ACCEPTANCE_RETRIES,
     FinalizeTaskRequest, SubmitTaskRequest, TaskBusError, TaskTemplate,
 };
-use gemlatch::tools::{AgentTools, McpServer, ToolOptions, tool_definitions_with_options};
+use gemlatch::tools::{AgentTools, McpServer, ToolOptions};
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tempfile::NamedTempFile;
 use tokio_util::sync::CancellationToken;
@@ -61,9 +64,18 @@ struct Cli {
     /// Required to be passed explicitly by local launch scripts.
     #[arg(long)]
     key_file: Option<PathBuf>,
+    /// Custom password for MCP auth (overrides --key-file; supports /mcp/<password> and Bearer header; or GEMLATCH_PASSWORD env).
+    #[arg(long, conflicts_with = "password_file")]
+    password: Option<String>,
+    /// File containing custom password for MCP auth (trimmed of trailing CR/LF; overrides --key-file; or GEMLATCH_PASSWORD_FILE env).
+    #[arg(long, conflicts_with = "password")]
+    password_file: Option<PathBuf>,
     /// Opt into unrestricted shell_exec. Off by default (safe-by-default).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "disable_shell_exec")]
     enable_shell_exec: bool,
+    /// Force-disable shell_exec even if allowlist.toml sets allow_shell_exec = true.
+    #[arg(long, conflicts_with = "enable_shell_exec")]
+    disable_shell_exec: bool,
     /// Opt into delegation task bus tools (get_pending_task, report_task_done).
     #[arg(long)]
     enable_delegate: bool,
@@ -90,6 +102,50 @@ enum Commands {
     Workspace {
         #[command(subcommand)]
         action: WorkspaceAction,
+    },
+    /// Check local gateway /health JSON without requiring curl.
+    HealthCheck {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+    },
+    /// Query ngrok local API (127.0.0.1:4040) for the active HTTPS tunnel URL.
+    NgrokUrl {
+        #[arg(long, default_value_t = 4040)]
+        api_port: u16,
+    },
+    /// Verify local MCP auth, initialize, tools/list, and optional shell_exec probe.
+    SelfTest {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        #[arg(long, conflicts_with = "password_file")]
+        password: Option<String>,
+        #[arg(long, conflicts_with = "password")]
+        password_file: Option<PathBuf>,
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+        #[arg(long)]
+        test_shell: bool,
+    },
+    /// Execute a command inside a private mount namespace with /etc/resolv.conf injected.
+    AndroidDnsExec {
+        #[arg(long)]
+        resolv_conf: PathBuf,
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<OsString>,
+    },
+    /// Percent-encode secret/password for safe use inside /mcp/<secret> URL paths.
+    EncodeSecret {
+        #[arg(long, conflicts_with = "password_file")]
+        password: Option<String>,
+        #[arg(long, conflicts_with = "password")]
+        password_file: Option<PathBuf>,
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+    },
+    /// Block passively while Android is in Doze (IDLE/IDLE_MAINTENANCE) until active.
+    DozeWait {
+        #[arg(long, default_value = "deep")]
+        mode: String,
     },
 }
 
@@ -308,6 +364,133 @@ fn parse_root(value: &str) -> Result<PathBuf, std::convert::Infallible> {
     Ok(PathBuf::from(value))
 }
 
+// Intentionally no Debug/Display: neither the key/password nor private URL is logged.
+enum AuthSecret {
+    Key256(SecretKey),
+    CustomPassword {
+        salt: [u8; 32],
+        digest: [u8; 32],
+        len: usize,
+    },
+}
+
+impl AuthSecret {
+    fn from_password(password: &str) -> AppResult<Self> {
+        if password.is_empty() || password.contains('\0') {
+            return Err(io::Error::other(
+                "custom password must be non-empty and must not contain NUL",
+            )
+            .into());
+        }
+        let mut salt = [0u8; 32];
+        rand::fill(&mut salt);
+        let digest = Self::hash_with_salt(&salt, password.as_bytes());
+        Ok(Self::CustomPassword {
+            salt,
+            digest,
+            len: password.len(),
+        })
+    }
+
+    fn hash_with_salt(salt: &[u8; 32], bytes: &[u8]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(salt);
+        hasher.update(bytes);
+        hasher.finalize().into()
+    }
+
+    fn matches(&self, candidate: &str) -> bool {
+        match self {
+            Self::Key256(key) => key.matches(candidate),
+            Self::CustomPassword { salt, digest, len } => {
+                let candidate_digest = Self::hash_with_salt(salt, candidate.as_bytes());
+                let digest_eq = candidate_digest.ct_eq(digest);
+                let len_eq = (candidate.len() as u64).ct_eq(&(*len as u64));
+                bool::from(digest_eq & len_eq)
+            }
+        }
+    }
+}
+
+fn load_password_file(path: &Path) -> AppResult<String> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() {
+        return Err(io::Error::other(
+            "password file must be a regular file, not a symlink or directory",
+        )
+        .into());
+    }
+    let text = fs::read_to_string(path)?;
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(io::Error::other(
+            "password file must contain a non-empty password without NUL",
+        )
+        .into());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn load_auth_secret(
+    password: Option<&str>,
+    password_file: Option<&Path>,
+    key_file: &Path,
+    rotate_key: bool,
+) -> AppResult<AuthSecret> {
+    if let Some(raw) = password {
+        return AuthSecret::from_password(raw);
+    }
+    if let Some(path) = password_file {
+        let raw = load_password_file(path)?;
+        return AuthSecret::from_password(&raw);
+    }
+    Ok(AuthSecret::Key256(load_key(key_file, rotate_key)?))
+}
+
+fn resolve_password_args(
+    cli_password: Option<String>,
+    cli_password_file: Option<PathBuf>,
+) -> (Option<String>, Option<PathBuf>) {
+    if cli_password.is_some() || cli_password_file.is_some() {
+        return (cli_password, cli_password_file);
+    }
+    let env_pw = std::env::var("GEMLATCH_PASSWORD")
+        .ok()
+        .filter(|s| !s.is_empty());
+    if env_pw.is_some() {
+        return (env_pw, None);
+    }
+    let env_file = std::env::var_os("GEMLATCH_PASSWORD_FILE")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    (None, env_file)
+}
+
+fn resolve_client_secret(
+    password: Option<String>,
+    password_file: Option<&Path>,
+    key_file: Option<&Path>,
+) -> AppResult<String> {
+    if let Some(raw) = password {
+        if raw.is_empty() || raw.contains('\0') {
+            return Err(io::Error::other("password must be non-empty").into());
+        }
+        return Ok(raw);
+    }
+    if let Some(path) = password_file {
+        return load_password_file(path);
+    }
+    let key_path = match key_file {
+        Some(p) => p.to_path_buf(),
+        None => std::env::current_exe()?
+            .parent()
+            .ok_or_else(|| io::Error::other("executable has no parent directory"))?
+            .join("secret.key"),
+    };
+    let raw = fs::read_to_string(key_path)?;
+    Ok(raw.trim_end_matches(['\r', '\n']).to_owned())
+}
+
 // Intentionally no Debug/Display: neither the key nor the private URL is logged.
 struct SecretKey([u8; KEY_LENGTH]);
 
@@ -399,13 +582,55 @@ fn load_key(path: &Path, rotate: bool) -> AppResult<SecretKey> {
     Ok(key)
 }
 
+fn header_auth_token(headers: &HeaderMap) -> Option<&str> {
+    if let Some(value) = headers.get("x-gemlatch-password")
+        && let Ok(token) = value.to_str()
+        && !token.is_empty()
+    {
+        return Some(token);
+    }
+    if let Some(value) = headers.get(axum::http::header::AUTHORIZATION)
+        && let Ok(auth) = value.to_str()
+        && auth.len() > 7
+        && auth
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
+    {
+        let token = &auth[7..];
+        if !token.is_empty() {
+            return Some(token);
+        }
+    }
+    None
+}
+
 async fn authenticate_mcp(
-    State(key): State<Arc<SecretKey>>,
+    State(auth): State<Arc<AuthSecret>>,
     request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    let candidate = request.uri().path().strip_prefix("/mcp/").unwrap_or("");
-    if !key.matches(candidate) {
+    let path = request.uri().path();
+    let authorized = if let Some(raw_suffix) = path.strip_prefix("/mcp/")
+        && !raw_suffix.is_empty()
+    {
+        let Ok(decoded) = percent_encoding::percent_decode_str(raw_suffix).decode_utf8() else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        auth.matches(decoded.as_ref())
+    } else if matches!(path, "/mcp" | "/mcp/") {
+        if let Some(token) = header_auth_token(request.headers()) {
+            if auth.matches(token) {
+                true
+            } else {
+                return Err(StatusCode::UNAUTHORIZED);
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !authorized {
         return Err(StatusCode::NOT_FOUND);
     }
     if let Some(version) = request.headers().get("mcp-protocol-version")
@@ -492,6 +717,7 @@ struct WorkspaceManager {
     switch_lock: tokio::sync::Mutex<()>,
     allowlist_path: PathBuf,
     key_file_path: PathBuf,
+    password_file_path: Option<PathBuf>,
     allow_shell_exec: bool,
     enable_delegate: bool,
     unrestricted_fs: bool,
@@ -575,6 +801,18 @@ impl WorkspaceManager {
                     })),
                 ));
             }
+            if let Some(pw_path) = &self.password_file_path
+                && pw_path.exists()
+                && let Err(error) = AllowlistExecutor::ensure_outside_root(new_root, pw_path)
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": "password_file_inside_root",
+                        "message": format!("password file cannot reside inside --root in sandbox mode: {error}"),
+                    })),
+                ));
+            }
         }
 
         let previous_root = strip_verbatim_prefix(current.root()).display().to_string();
@@ -632,13 +870,14 @@ struct LocalAppState {
 fn app(
     server: McpServer,
     manager: Arc<WorkspaceManager>,
-    key: SecretKey,
+    auth: AuthSecret,
     port: u16,
     shutdown: CancellationToken,
 ) -> Router {
     let allow_shell_exec = server.allow_shell_exec();
     let enable_delegate = server.enable_delegate();
-    let tool_count = tool_definitions_with_options(server.tool_options()).len();
+    let tool_count = server.tool_definitions().len();
+    let scoped_exec_readonly = server.all_presets_readonly();
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_json_response(true)
@@ -661,9 +900,11 @@ fn app(
         config,
     );
     let mcp = Router::new()
+        .route_service("/mcp", service.clone())
+        .route_service("/mcp/", service.clone())
         .route_service("/mcp/{secret_key}", service)
         .route_layer(middleware::from_fn_with_state(
-            Arc::new(key),
+            Arc::new(auth),
             authenticate_mcp,
         ));
     let local = Router::new()
@@ -683,6 +924,7 @@ fn app(
                     "status": "ok",
                     "tools": tool_count,
                     "shell_exec": allow_shell_exec,
+                    "scoped_exec_readonly": scoped_exec_readonly,
                     "delegate": enable_delegate,
                     "root": root_display,
                     "fs_mode": fs_mode,
@@ -871,7 +1113,11 @@ async fn run(cli: Cli) -> AppResult<()> {
         Some(path) => path,
         None => exe_dir.join("secret.key"),
     };
-    let protected_paths = vec![allowlist.clone(), key_file.clone()];
+    let (password, password_file) = resolve_password_args(cli.password, cli.password_file);
+    let mut protected_paths = vec![allowlist.clone(), key_file.clone()];
+    if let Some(pw_path) = &password_file {
+        protected_paths.push(pw_path.clone());
+    }
     // Safe-by-default: shell_exec, delegate, and unrestricted_fs are on only when allowlist or CLI opts in.
     let tools = AgentTools::new_with_options(
         &root,
@@ -880,18 +1126,33 @@ async fn run(cli: Cli) -> AppResult<()> {
         protected_paths.clone(),
     )?;
     let unrestricted_fs = tools.is_unrestricted();
-    let allow_shell_exec = tools.allow_shell_exec() || cli.enable_shell_exec;
+    let allow_shell_exec =
+        !cli.disable_shell_exec && (tools.allow_shell_exec() || cli.enable_shell_exec);
     let enable_delegate = tools.enable_delegate() || cli.enable_delegate;
     let tools = tools
         .with_shell_exec(allow_shell_exec)
         .with_delegate(enable_delegate)?;
+    let tool_count = tools.tool_definitions().len();
+    let scoped_exec_readonly = tools.all_presets_readonly();
     let tool_options = ToolOptions {
         allow_shell_exec,
         enable_delegate,
     };
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, cli.port)).await?;
     let address = listener.local_addr()?;
-    let key = load_key(&key_file, cli.rotate_key)?;
+    if !unrestricted_fs && let Some(pw_path) = &password_file {
+        AllowlistExecutor::ensure_outside_root(&root, pw_path)?;
+    }
+    let auth = load_auth_secret(
+        password.as_deref(),
+        password_file.as_deref(),
+        &key_file,
+        cli.rotate_key,
+    )?;
+    let auth_mode = match &auth {
+        AuthSecret::Key256(_) => "key256",
+        AuthSecret::CustomPassword { .. } => "custom-password",
+    };
     let shutdown = CancellationToken::new();
     let guard = ExecutionGuard::new();
     let shared_tools = Arc::new(std::sync::RwLock::new(Arc::new(tools)));
@@ -900,21 +1161,27 @@ async fn run(cli: Cli) -> AppResult<()> {
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: allowlist,
         key_file_path: key_file,
+        password_file_path: password_file,
         allow_shell_exec,
         enable_delegate,
         unrestricted_fs,
         protected_paths,
     });
     let server = McpServer::from_shared(shared_tools, guard.clone(), tool_options);
-    let router = app(server, manager, key, address.port(), shutdown.clone());
+    let router = app(server, manager, auth, address.port(), shutdown.clone());
     if unrestricted_fs {
         eprintln!(
-            "WARNING: gemlatch --unrestricted-fs is ENABLED (absolute/cross-directory filesystem access; allowlist.toml and secret.key remain protected)"
+            "WARNING: gemlatch --unrestricted-fs is ENABLED (absolute/cross-directory filesystem access; allowlist.toml and auth files remain protected)"
         );
     }
     eprintln!(
-        "gemlatch listening on {address}; tools={}; shell_exec={}; delegate={}; fs_mode={}; stateless Streamable HTTP; private path redacted",
-        tool_definitions_with_options(tool_options).len(),
+        "gemlatch listening on {address}; tools={}; scoped_exec={}; shell_exec={}; delegate={}; fs_mode={}; auth={}; stateless Streamable HTTP; private path redacted",
+        tool_count,
+        if scoped_exec_readonly {
+            "readonly"
+        } else {
+            "mixed"
+        },
         if allow_shell_exec {
             "enabled"
         } else {
@@ -930,6 +1197,7 @@ async fn run(cli: Cli) -> AppResult<()> {
         } else {
             "sandbox"
         },
+        auth_mode,
     );
     axum::serve(
         listener,
@@ -1070,6 +1338,74 @@ async fn main() {
                 WorkspaceAction::Set { path, port } => run_workspace_set(port, &path).await,
             };
             std::process::exit(code);
+        }
+        Some(Commands::HealthCheck { port }) => {
+            std::process::exit(android::run_health_check(port).await);
+        }
+        Some(Commands::NgrokUrl { api_port }) => {
+            std::process::exit(android::run_ngrok_url(api_port).await);
+        }
+        Some(Commands::SelfTest {
+            port,
+            password,
+            password_file,
+            key_file,
+            test_shell,
+        }) => {
+            let (password, password_file) = resolve_password_args(password, password_file);
+            let secret = match resolve_client_secret(
+                password,
+                password_file.as_deref(),
+                key_file.as_deref(),
+            ) {
+                Ok(s) => s,
+                Err(error) => {
+                    eprintln!("gemlatch self-test: {error}");
+                    std::process::exit(1);
+                }
+            };
+            std::process::exit(android::run_self_test(port, &secret, test_shell).await);
+        }
+        Some(Commands::AndroidDnsExec {
+            resolv_conf,
+            command,
+        }) => {
+            let (program, args) = command
+                .split_first()
+                .expect("clap enforces non-empty command");
+            if let Err(error) = android::run_android_dns_exec(&resolv_conf, program, args) {
+                eprintln!("gemlatch android-dns-exec: {error}");
+                std::process::exit(1);
+            }
+        }
+        Some(Commands::EncodeSecret {
+            password,
+            password_file,
+            key_file,
+        }) => {
+            let (password, password_file) = resolve_password_args(password, password_file);
+            let secret = match resolve_client_secret(
+                password,
+                password_file.as_deref(),
+                key_file.as_deref(),
+            ) {
+                Ok(s) => s,
+                Err(error) => {
+                    eprintln!("gemlatch encode-secret: {error}");
+                    std::process::exit(1);
+                }
+            };
+            println!("{}", android::encode_mcp_path_secret(&secret));
+            std::process::exit(0);
+        }
+        Some(Commands::DozeWait { mode }) => {
+            let Some(parsed) = android::DozeMode::parse(&mode) else {
+                eprintln!(
+                    "gemlatch doze-wait: invalid --mode {mode:?} (expected deep, light, or off)"
+                );
+                std::process::exit(2);
+            };
+            std::process::exit(android::run_doze_wait(parsed).await);
         }
         Some(Commands::Task { action }) => {
             let code = match action {
@@ -1213,6 +1549,156 @@ mod tests {
         }
         headers.insert(HOST, "tunnel.example".parse().unwrap());
         assert!(!local_headers(&headers));
+    }
+
+    #[test]
+    fn custom_password_auth_supports_utf8_percent_encoding_and_rejects_mismatch() {
+        let dir = tempdir().unwrap();
+        let pw_file = dir.path().join("password.txt");
+        fs::write(&pw_file, "p@ss word/中文#1\n").unwrap();
+        let loaded = load_password_file(&pw_file).unwrap();
+        assert_eq!(loaded, "p@ss word/中文#1");
+        let auth = AuthSecret::from_password(&loaded).unwrap();
+        assert!(auth.matches("p@ss word/中文#1"));
+        assert!(!auth.matches("p@ss word/中文#2"));
+        assert!(!auth.matches("p@ss word/中文#10"));
+        assert!(!auth.matches(""));
+
+        let encoded = android::encode_mcp_path_secret(&loaded);
+        assert!(!encoded.contains(' ') && !encoded.contains('/'));
+        let decoded = percent_encoding::percent_decode_str(&encoded)
+            .decode_utf8()
+            .unwrap();
+        assert!(auth.matches(decoded.as_ref()));
+
+        assert!(AuthSecret::from_password("").is_err());
+        assert!(AuthSecret::from_password("bad\0pw").is_err());
+    }
+
+    #[tokio::test]
+    async fn custom_password_router_authenticates_path_and_bearer_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn send_init(port: u16, path: &str, extra_header: Option<(&str, &str)>) -> u16 {
+            let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#;
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let mut req = format!(
+                "POST {path} HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{port}\r\n\
+                 Connection: close\r\n\
+                 Content-Type: application/json\r\n\
+                 Accept: application/json, text/event-stream\r\n"
+            );
+            if let Some((k, v)) = extra_header {
+                req.push_str(&format!("{k}: {v}\r\n"));
+            }
+            req.push_str(&format!(
+                "Content-Length: {}\r\n\r\n{init_body}",
+                init_body.len()
+            ));
+            stream.write_all(req.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            let head = String::from_utf8_lossy(&buf);
+            head.lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap()
+        }
+
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let allowlist = dir.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../allowlist.toml")).unwrap();
+        let pw_file = dir.path().join("password.txt");
+        fs::write(&pw_file, "my-custom-root-pass!2026\n").unwrap();
+
+        let tools = AgentTools::new_with_options(
+            &root,
+            &allowlist,
+            true,
+            vec![allowlist.clone(), pw_file.clone()],
+        )
+        .unwrap()
+        .with_shell_exec(true);
+        let shared = Arc::new(std::sync::RwLock::new(Arc::new(tools)));
+        let guard = ExecutionGuard::new();
+        let manager = Arc::new(WorkspaceManager {
+            current: shared.clone(),
+            switch_lock: tokio::sync::Mutex::new(()),
+            allowlist_path: allowlist,
+            key_file_path: dir.path().join("secret.key"),
+            password_file_path: Some(pw_file.clone()),
+            allow_shell_exec: true,
+            enable_delegate: false,
+            unrestricted_fs: true,
+            protected_paths: vec![pw_file.clone()],
+        });
+        let server = McpServer::from_shared(
+            shared,
+            guard,
+            ToolOptions {
+                allow_shell_exec: true,
+                enable_delegate: false,
+            },
+        );
+        let auth =
+            load_auth_secret(None, Some(&pw_file), &dir.path().join("secret.key"), false).unwrap();
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let router = app(server, manager, auth, port, CancellationToken::new());
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        assert_eq!(send_init(port, "/mcp", None).await, 404);
+        assert_eq!(
+            send_init(
+                port,
+                "/mcp",
+                Some(("Authorization", "Bearer wrong-password"))
+            )
+            .await,
+            401
+        );
+        assert_eq!(
+            send_init(
+                port,
+                "/mcp",
+                Some(("Authorization", "Bearer my-custom-root-pass!2026"))
+            )
+            .await,
+            200
+        );
+        assert_eq!(
+            send_init(
+                port,
+                "/mcp",
+                Some(("X-Gemlatch-Password", "my-custom-root-pass!2026"))
+            )
+            .await,
+            200
+        );
+        assert_eq!(
+            send_init(port, "/mcp/my-custom-root-pass!2026", None).await,
+            200
+        );
+        assert_eq!(send_init(port, "/mcp/wrong-pass", None).await, 404);
+        task.abort();
     }
 
     #[test]

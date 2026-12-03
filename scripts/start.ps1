@@ -13,8 +13,8 @@ param(
     # Keep precheck verification enabled by default; set this only if one
     # region fails precheck while another edge connection is registered.
     [switch]$AllowPartialPrecheck,
-    # Opt into the unrestricted shell_exec tool (9 tools). Off by default:
-    # the gateway then runs in safe mode with 8 tools and rejects shell_exec.
+    # Opt into the unrestricted shell_exec tool (10 tools). Off by default:
+    # the gateway then runs in safe mode with 9 tools and rejects shell_exec.
     [switch]$EnableShellExec,
     # Opt into delegation task bus tools (get_pending_task, report_task_done).
     [switch]$EnableDelegate
