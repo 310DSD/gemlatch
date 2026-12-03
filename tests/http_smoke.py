@@ -3,7 +3,7 @@
 Start the gateway yourself (see README), then run this against it; private keys
 and URLs are never printed.
 
-    python tests/b3_smoke.py --port 3006 --key-file .runtime/secret.key \\
+    python tests/http_smoke.py --port 3006 --key-file .runtime/secret.key \\
         --exe target/release/gemlatch.exe --root . --log .runtime/smoke.log
 """
 import argparse

@@ -298,13 +298,9 @@ https://<your-domain>/mcp/<43-char-key>
 
 Open [Google account language settings](https://myaccount.google.com/language) and set **Preferred Language** to `English` / `United States`. The preference propagates to Gemini Web; if the page still shows another language, reload it once.
 
-<img src="docs/images/step-1-language-english.png" alt="Google account language settings with Preferred Language set to English, United States" width="620">
-
 #### Step 2 · Open Developer Mode from the Gemini sidebar
 
 Go back to [gemini.google.com](https://gemini.google.com), open the sidebar from the top-left menu, and click `</> Developer Mode` under the **Preferences** group. If the entry is missing, either the language from step 1 or the region requirement in [Prerequisites](#prerequisites) is not satisfied yet.
-
-<img src="docs/images/step-2-developer-mode.png" alt="Developer Mode entry under the Preferences group in the Gemini sidebar (circled in red)" width="260">
 
 #### Step 3 · Create a Custom MCP App
 
@@ -467,7 +463,7 @@ When the gateway + tunnel are running on Windows, run the 14-item end-to-end ver
 .\scripts\e2e-verify.ps1 -Workspace "D:\path\to\your\project"
 ```
 
-There is also a standalone Python local HTTP smoke script in [`tests/b3_smoke.py`](tests/b3_smoke.py) for testing a locally running instance without a tunnel.
+There is also a standalone Python local HTTP smoke script in [`tests/http_smoke.py`](tests/http_smoke.py) for testing a locally running instance without a tunnel.
 
 ---
 

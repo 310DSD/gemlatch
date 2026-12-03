@@ -292,19 +292,15 @@ https://<your-domain>/mcp/<43-char-key>
 
 ### 4. 在 Gemini 网页端绑定连接
 
-> 前置条件：请先确认已满足上方[使用前提](#prerequisites)的 4 项硬性要求。下面是把 **Developer Mode** 入口真正调出来的图文步骤。
+> 前置条件：请先确认已满足上方[使用前提](#prerequisites)的 4 项硬性要求。下面是把 **Developer Mode** 入口真正调出来的操作步骤。
 
 #### 第 1 步 · 把 Google 账号语言切换为 English (United States)
 
 打开 [Google 账号语言设置](https://myaccount.google.com/language)，将 **Preferred Language** 改为 `English` / `United States`。语言偏好会同步到 Gemini 网页端；改完若页面仍是中文，刷新一次即可。
 
-<img src="docs/images/step-1-language-english.png" alt="Google 账号语言设置：Preferred Language 为 English, United States" width="620">
-
 #### 第 2 步 · 在 Gemini 侧边栏打开 Developer Mode
 
 回到 [gemini.google.com](https://gemini.google.com)，点左上角菜单展开侧边栏，在 **Preferences** 分组下找到 `</> Developer Mode` 并点击。若该入口没有出现，说明第 1 步的语言或[使用前提](#prerequisites)中的地区条件尚未满足。
-
-<img src="docs/images/step-2-developer-mode.png" alt="Gemini 侧边栏 Preferences 分组下的 Developer Mode 入口（红圈标注）" width="260">
 
 #### 第 3 步 · 新建 Custom MCP App
 
@@ -348,7 +344,7 @@ https://<your-domain>/mcp/<43-char-key>
 gemlatch --unrestricted-fs --root "D:\projects" --allowlist ".\allowlist.toml"
 ```
 
-更多细节（退出码 `0–5`、`selectors.toml` 选择器覆写、Watchdog URL 自动回写及常见排障）请查阅 [docs/delegate-guide.md](docs/delegate-guide.md) 与 [docs/cdp-findings.md](docs/cdp-findings.md)。
+更多细节（退出码 `0–7`、`10–14`、`selectors.toml` 选择器覆写、Watchdog URL 自动回写及常见排障）请查阅 [docs/delegate-guide.md](docs/delegate-guide.md) 与 [docs/cdp-findings.md](docs/cdp-findings.md)。
 
 ---
 
@@ -462,7 +458,7 @@ cargo test --workspace
 .\scripts\e2e-verify.ps1 -Workspace "D:\path\to\your\rust-project"
 ```
 
-此外仓库还附带本地 HTTP 只读冒烟脚本 [`tests/b3_smoke.py`](tests/b3_smoke.py)。
+此外仓库还附带本地 HTTP 只读冒烟脚本 [`tests/http_smoke.py`](tests/http_smoke.py)。
 
 ---
 

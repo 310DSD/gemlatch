@@ -1,6 +1,6 @@
-# Phase 0: Chrome CDP & Gemini Web DOM Calibration Findings
+# Chrome CDP & Gemini Web DOM Reference
 
-> **Status**: Baseline DOM selectors & protocol contract established and **live-verified against Chrome CDP port `9222`** (see Section 5 below). All selectors are built on stable semantic DOM attributes (`role`, `aria-label`, `contenteditable`, Angular custom element tags), are **100% overridable via external TOML** (`--selectors path/to/selectors.toml`), and remain verifiable on any machine via `gemlatch task probe-cdp --cdp-port 9222`.
+> **Status**: Baseline DOM selectors & protocol contract for Chrome CDP (`--remote-debugging-port=9222`). All selectors rely on stable semantic DOM attributes (`role`, `aria-label`, `contenteditable`, Angular custom element tags), are **100% overridable via external TOML** (`--selectors path/to/selectors.toml`), and can be verified on any machine via `gemlatch task probe-cdp --cdp-port 9222`.
 
 ## 1. Chrome CDP Launch & Discovery
 
@@ -13,6 +13,7 @@ chrome.exe --remote-debugging-port=9222
 - Discovery endpoint: `GET http://127.0.0.1:9222/json/list`
 - New tab endpoint: `PUT http://127.0.0.1:9222/json/new?https://gemini.google.com/app` (with `GET` fallback for older Chrome builds)
 - Target WebSocket URL: `webSocketDebuggerUrl` (`ws://127.0.0.1:9222/devtools/page/<targetId>`)
+- **HTTP Keep-Alive Note**: Chrome's built-in CDP HTTP server ignores `Connection: close` and keeps TCP connections open after sending `Content-Length` bytes; `src/local_http.rs` terminates reads immediately upon receiving `Content-Length` bytes (or chunked EOF).
 
 ## 2. Gemini Web DOM Selectors (Default Table)
 
@@ -48,8 +49,3 @@ Run against a live Chrome session with Gemini Web open to verify all selectors i
 ```powershell
 gemlatch task probe-cdp --cdp-port 9222
 ```
-## 5. Live Verification Record (2026-12-02)
-
-- **Browser**: `Chrome/158.0.8127.37` (Windows, `--remote-debugging-port=9222 --user-data-dir="%LOCALAPPDATA%\Google\Chrome-GemLatch"`)
-- **HTTP Keep-Alive Discovery Gotcha**: Chrome's built-in CDP HTTP server ignores `Connection: close` and keeps TCP connections open after sending `Content-Length` bytes. `src/local_http.rs` terminates reads immediately upon receiving `Content-Length` bytes (or chunked EOF).
-- **`gemlatch task probe-cdp --cdp-port 9222` Result**: `ok: true`, `gemini_tab_found: true`, `url: https://gemini.google.com/app?pli=1`, `logged_in: true`, `input_ready: true`, `send_enabled: true`, `ready_state: "complete"`, `captcha_or_rate_limit: false`, `approval_card_visible: false`.
