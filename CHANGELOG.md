@@ -1,5 +1,19 @@
 # Changelog / 更新说明
 
+## 0.4.1 (2026-12-03)
+
+### 🐛 关键缺陷修复与跨平台加固
+
+- **Antigravity / Cursor 规则模板修复**：为 `examples/delegation-rule.md` 与 `examples/delegation-rule.en.md` 补齐 Antigravity 必需的 `trigger: always_on` YAML frontmatter（修复复制到 `~/.gemini/config/rules/` 被静默丢弃的问题），补充 Cursor `.mdc` 说明，将不存在的 `acceptance_results` 字段更正为 `acceptance_summary` / `acceptance_history`，并移除示例中硬编码的内部模型名 `Hydrogen`。
+- **PowerShell 5.1 崩溃与派单脚本修复**：`examples/dispatch-delegate.ps1` 改用 UTF-8 `System.Diagnostics.Process` 捕获子进程输出（修复 PS 5.1 下 `$ErrorActionPreference = 'Stop'` + `2>` 遇任意 stderr 即抛 `NativeCommandError` 崩溃的问题），为 `Invoke-WebRequest` fallback 补加 `-Proxy $null`；`dispatch-delegate.ps1` 与 `dispatch-delegate.sh` 移除默认强锁 `Hydrogen`（改为按 CLI 默认不强制），并在 `--batch-file` / `-BatchFile` 模式下补齐工作区自动热切（`workspace set`）。
+- **Rust 运行时、验收门与交叉审查修复**：
+  - `src/exec.rs`：`AllowlistExecutor` 剥离 Windows `\\?\` verbatim 工作目录前缀，并改为复用 `process::run_with_capture` 进程树监管（Windows Job Object / Unix 进程组），避免超时或 `/abort` 残留孙进程。
+  - `src/tools.rs`：`report_task_done` 的 `ExecutionGuard` 总超时上限随验收命令数放大至最高 `3600s`；修复 `--unrestricted-fs` 下 `code_search` 对工作区外路径/单文件传相对 `glob` 失效的问题。
+  - `src/gemini_dom.rs`：`--web-model` 菜单匹配改用 Unicode 分词（`/[^\p{L}\p{N}]+/u`）与两轮精确优先匹配；`parse_sentinel` 跳过围栏代码块并补充 `risk_points` 透传。
+  - `src/delegate.rs`：`parse_review_findings` 支持剥离 Markdown 修饰（如 `**VERDICT: APPROVE**`）、屏蔽否定语境误判，且仅统计行首 `[BLOCKER]`/`[WARNING]` 标签（修复 `"No [BLOCKER] or [WARNING] issues found."` 被误判为退出码 `14` 的缺陷）。
+  - `src/main.rs`：本地控制面 `local_headers` 补拦 `via`、`x-forwarded-host`、`true-client-ip`。
+- **运维脚本、行尾与文档同步**：`scripts/stop.ps1` 补齐便携版根目录 `gemlatch.exe` 匹配；`scripts/start.bat` 安全剥离尾随反斜杠；`examples/allowlist.node.toml` 补充 Windows `node` 入口示例；`.gitattributes` 补齐 `*.sh text eol=lf`；同步修正 `README.md`、`README.zh-CN.md`、`docs/delegate-guide.md` 与 `docs/cdp-findings.md` 的退出码、字节上限、参数名与临时 allowlist 路径；精简三平台 Release 归档体积并新增 README 演示 GIF。
+
 ## 0.4.0 (2026-12-02)
 
 ### ✨ 核心新增：服务端验收门、交叉审查、批量队列与精细退出码
