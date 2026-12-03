@@ -15,11 +15,9 @@
   <img src="docs/images/quota-comparison.png" alt="GemLatch: Main Agent Quota Savings & Dual-Mode Architecture" width="820">
 </p>
 
-<!-- Live Demos (uncomment after recording with demo-kit):
 | Mode 1: Gemini Web as Local Coding Agent (15s) | Mode 2: Split-Screen Subagent Delegation — 0 Tokens While Waiting (25s) |
 |---|---|
 | ![Demo 1: @gemlatch local coding agent & official Allow/Deny card](docs/images/demo-1-coding-agent.gif) | ![Demo 2: Antigravity/Claude Code dispatching to Gemini Web at 0 tokens](docs/images/demo-2-subagent-split.gif) |
--->
 
 - **Slash Frontier Quota Burn (0 Tokens While Waiting)**: Antigravity, Claude Code, or Cursor dispatches heavy repo exploration and multi-file edits in one command, spending `0` host tokens while waiting and receiving only a compact `<= 3 KiB` JSON report (with full details persisted to `report_path`).
 - **Zero Plugins · 100% Official Native MCP · Compliance-First**: Connects directly to Google's official Developer Mode (Streamable HTTP MCP) with native function calling and official **Allow / Deny** confirmation cards—**zero private API reverse-engineering, zero cookie/token extraction, zero account pooling, and zero CAPTCHA/approval bypasses** ([see Compliance & Account Safety →](#compliance)).

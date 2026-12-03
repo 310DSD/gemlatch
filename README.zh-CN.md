@@ -15,11 +15,9 @@
   <img src="docs/images/quota-comparison-zh.png" alt="GemLatch：主代理额度节省与双模式架构对比" width="820">
 </p>
 
-<!-- Live Demos (uncomment after recording with demo-kit):
-| Mode 1: Gemini Web as Local Coding Agent (15s) | Mode 2: Split-Screen Subagent Delegation — 0 Tokens While Waiting (25s) |
+| 模式 ①：Gemini 网页端直接作为本地 Coding Agent（15s） | 模式 ②：左右分屏闭环委派 — 主代理等待期 0 Token（25s） |
 |---|---|
-| ![Demo 1: @gemlatch local coding agent & official Allow/Deny card](docs/images/demo-1-coding-agent.gif) | ![Demo 2: Antigravity/Claude Code dispatching to Gemini Web at 0 tokens](docs/images/demo-2-subagent-split.gif) |
--->
+| ![Demo 1：@gemlatch 本地 Coding Agent 读码改码与自动验证](docs/images/demo-1-coding-agent.gif) | ![Demo 2：Antigravity / Claude Code 单命令派单，Gemini 网页端施工并回传精简 JSON](docs/images/demo-2-subagent-split.gif) |
 
 - **狠省主力高配额度（等待期 0 Token）**：Antigravity（反重力）/ Claude Code / Cursor 单命令外包大范围读码与跨文件施工，主代理等待期 `0` Token 消耗，完工仅收回 `<= 16 KiB` 紧凑 JSON 简报。
 - **零插件 · 100% 官方原生 MCP · 合规防封**：直连 Google 官方 Developer Mode（Streamable HTTP MCP），原生 Function Call + 官方 **Allow / Deny** 确认卡片；**不逆向私有 API、不碰 Cookie/Token、不做号池并发、不绕过人机验证**（[详见合规与账号安全说明 →](#compliance)）。
