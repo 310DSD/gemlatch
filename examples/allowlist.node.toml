@@ -2,9 +2,29 @@
 # `tsc_check`, `eslint_check`, and `git_readonly` are `read_only = true`.
 #
 # Windows note: `scoped_exec` forbids `.cmd` / `.bat` / `.ps1` / `.sh` suffixes and shell wrappers.
-# If `npm`, `tsc`, or `eslint` on Windows are installed only as `.cmd` shims, invoke `node` directly
-# (for example `program = "node"`, `fixed_args = ["./node_modules/typescript/bin/tsc", "--noEmit"]`)
-# or point `program` at a standalone binary rather than a `.cmd` shim.
+# On Windows, `npm`, `tsc`, `eslint`, and `vitest` are usually installed as `.cmd` shims and will be
+# rejected by default. Instead, invoke `node` directly against the JS entrypoint in `node_modules`, e.g.:
+#
+# [presets.tsc_check]
+# read_only = true
+# program = "node"
+# fixed_args = ["./node_modules/typescript/bin/tsc", "--noEmit"]
+# allow_extra_args = false
+#
+# [presets.eslint_check]
+# read_only = true
+# program = "node"
+# fixed_args = ["./node_modules/eslint/bin/eslint.js"]
+# default_args = ["."]
+# allow_extra_args = true
+# allowed_arg_pattern = "^[a-zA-Z0-9_./\\-]+$"
+#
+# [presets.vitest_run]
+# read_only = false
+# program = "node"
+# fixed_args = ["./node_modules/vitest/vitest.mjs", "run"]
+# allow_extra_args = true
+# allowed_arg_pattern = "^[a-zA-Z0-9_./\\-]+$"
 
 max_timeout_ms = 18000
 max_response_bytes = 98304

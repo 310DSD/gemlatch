@@ -1447,7 +1447,7 @@ async fn finish_with_fallback(
             sentinel.changed_files,
             sentinel.verification,
             git_stat,
-            Vec::new(),
+            sentinel.risk_points,
             sentinel.questions,
             sentinel.blockers,
             Some(reply_text.to_owned()),
@@ -1977,15 +1977,124 @@ fn has_workspace_git_diff(root: &Path) -> bool {
     })
 }
 
+fn contains_unnegated_verdict_keyword(upper: &str, keyword: &str) -> bool {
+    let bytes = upper.as_bytes();
+    let mut search_from = 0;
+    while let Some(rel_idx) = upper[search_from..].find(keyword) {
+        let start = search_from + rel_idx;
+        let end = start + keyword.len();
+        search_from = end;
+
+        let prev_ok = upper[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+        let next_ok = upper[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+        if !prev_ok || !next_ok {
+            continue;
+        }
+
+        let line_start = bytes[..start]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |idx| idx + 1);
+        let prefix = upper[line_start..start].trim_end_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '*' | '`' | '"' | '\'' | '(' | '[')
+        });
+        let prev_word = prefix
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+            .rfind(|w| !w.is_empty());
+        if matches!(
+            prev_word,
+            Some(
+                "NO" | "NOT"
+                    | "CANNOT"
+                    | "CAN'T"
+                    | "CANT"
+                    | "DON'T"
+                    | "DONT"
+                    | "DOESN'T"
+                    | "DOESNT"
+                    | "DIDN'T"
+                    | "DIDNT"
+                    | "WON'T"
+                    | "WONT"
+                    | "NEVER"
+                    | "WITHOUT"
+                    | "NEITHER"
+                    | "NOR"
+                    | "NONE"
+            )
+        ) {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+fn strip_finding_prefix(line: &str) -> &str {
+    let mut s = line.trim();
+    loop {
+        let before = s;
+        s = s.trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '-' | '*' | '+' | '>' | '#' | '`' | '•')
+        });
+        let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 {
+            let rest = &s[digits..];
+            if let Some(after_punct) = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')')) {
+                if after_punct.is_empty()
+                    || after_punct.chars().next().is_some_and(char::is_whitespace)
+                {
+                    s = after_punct.trim_start();
+                }
+            }
+        }
+        if s == before {
+            break;
+        }
+    }
+    s
+}
+
 pub fn parse_review_findings(text: &str) -> (Option<String>, usize, usize) {
     let upper = text.to_ascii_uppercase();
-    let blocker_count = upper.matches("[BLOCKER]").count();
-    let warning_count = upper.matches("[WARNING]").count();
-    let mut verdict = None;
-    for line in upper.lines().rev() {
+    let mut blocker_count = 0usize;
+    let mut warning_count = 0usize;
+    let mut unfenced_lines = Vec::new();
+    let mut in_fence = false;
+    for line in upper.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("VERDICT:") {
-            let token = rest.split_whitespace().next().unwrap_or("");
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        unfenced_lines.push(line);
+        let finding = strip_finding_prefix(line);
+        if finding.starts_with("[BLOCKER]") {
+            blocker_count += 1;
+        } else if finding.starts_with("[WARNING]") {
+            warning_count += 1;
+        }
+    }
+    let mut verdict = None;
+    for line in unfenced_lines.iter().rev() {
+        let stripped = line
+            .trim()
+            .trim_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '`' | '#' | '-' | '>'));
+        if let Some(rest) = stripped.strip_prefix("VERDICT:") {
+            let token = rest
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches(|c: char| matches!(c, '*' | '`' | ',' | '.' | ';'));
             if matches!(token, "APPROVE" | "CHANGES_REQUESTED" | "COMMENT") {
                 verdict = Some(token.to_owned());
                 break;
@@ -1993,11 +2102,12 @@ pub fn parse_review_findings(text: &str) -> (Option<String>, usize, usize) {
         }
     }
     if verdict.is_none() {
-        if upper.contains("CHANGES_REQUESTED") {
+        let unfenced = unfenced_lines.join("\n");
+        if contains_unnegated_verdict_keyword(&unfenced, "CHANGES_REQUESTED") {
             verdict = Some("CHANGES_REQUESTED".into());
-        } else if upper.contains("VERDICT: APPROVE") || upper.contains("APPROVE") {
+        } else if contains_unnegated_verdict_keyword(&unfenced, "APPROVE") {
             verdict = Some("APPROVE".into());
-        } else if upper.contains("COMMENT") {
+        } else if contains_unnegated_verdict_keyword(&unfenced, "COMMENT") {
             verdict = Some("COMMENT".into());
         }
     }
@@ -2894,6 +3004,33 @@ mod tests {
         assert_eq!(v2.as_deref(), Some("APPROVE"));
         assert_eq!(b2, 0);
         assert_eq!(w2, 0);
+
+        let (v3, _, _) = parse_review_findings("**VERDICT: APPROVE**");
+        assert_eq!(v3.as_deref(), Some("APPROVE"));
+
+        let (v4, _, _) = parse_review_findings("### VERDICT: CHANGES_REQUESTED");
+        assert_eq!(v4.as_deref(), Some("CHANGES_REQUESTED"));
+
+        let (v5, _, _) =
+            parse_review_findings("There are no CHANGES_REQUESTED and I cannot APPROVE yet.");
+        assert_eq!(v5, None);
+
+        let (v6, _, _) = parse_review_findings("Do not APPROVE; please address the nits.");
+        assert_eq!(v6, None);
+
+        let (v7, b7, w7) = parse_review_findings(
+            "Findings:\n- No [BLOCKER] or [WARNING] issues found.\n- [NIT] Minor wording.\n```\n[BLOCKER] inside code block\n```\nVERDICT: APPROVE",
+        );
+        assert_eq!(v7.as_deref(), Some("APPROVE"));
+        assert_eq!(b7, 0);
+        assert_eq!(w7, 0);
+
+        let (v8, b8, w8) = parse_review_findings(
+            "1. **[BLOCKER]** Real issue\n- [WARNING] Minor risk\nVERDICT: CHANGES_REQUESTED",
+        );
+        assert_eq!(v8.as_deref(), Some("CHANGES_REQUESTED"));
+        assert_eq!(b8, 1);
+        assert_eq!(w8, 1);
 
         assert_eq!(aggregate_batch_exit_code(&[0, 0]), 0);
         assert_eq!(aggregate_batch_exit_code(&[0, 2, 14, 13, 4]), 4);

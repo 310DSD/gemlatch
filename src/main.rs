@@ -421,7 +421,10 @@ fn local_headers(headers: &HeaderMap) -> bool {
     if [
         "cf-connecting-ip",
         "x-forwarded-for",
+        "x-forwarded-host",
         "x-real-ip",
+        "true-client-ip",
+        "via",
         "forwarded",
         "origin",
     ]
@@ -1194,7 +1197,10 @@ mod tests {
         for name in [
             "CF-Connecting-IP",
             "X-Forwarded-For",
+            "X-Forwarded-Host",
             "X-Real-IP",
+            "True-Client-IP",
+            "Via",
             "Forwarded",
             "Origin",
         ] {

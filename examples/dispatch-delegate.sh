@@ -22,7 +22,7 @@ BATCH_FILE=""
 STOP_ON_ERROR=0
 MENTION="${GEMLATCH_MENTION:-gemlatch}"
 UI_MODE="${GEMLATCH_UI_MODE:-}"
-WEB_MODEL="${GEMLATCH_WEB_MODEL:-Hydrogen}"
+WEB_MODEL="${GEMLATCH_WEB_MODEL:-}"
 GEMLATCH_BIN="${GEMLATCH_BIN:-}"
 TIMEOUT_SEC=600
 APPROVAL_TIMEOUT_SEC=180
@@ -215,6 +215,20 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
 fi
 
 if [[ "$IS_BATCH" -eq 1 ]]; then
+  if [[ "$WILL_SWITCH" -eq 1 && -n "$TARGET_REAL" ]]; then
+    if ! WS_ERR="$("$BIN_PATH" workspace set "$TARGET_REAL" --port "$PORT" 2>&1)"; then
+      python3 - "$TARGET_REAL" "$WS_ERR" <<'PY'
+import json, sys
+print(json.dumps({
+    "ok": False,
+    "exit_code": 11,
+    "error": "workspace_switch_failed",
+    "message": f"Failed to switch workspace to '{sys.argv[1]}': {sys.argv[2].strip()}",
+}))
+PY
+      exit 11
+    fi
+  fi
   CMD=(
     "$BIN_PATH" delegate-batch
     --batch-file "$BATCH_FILE"

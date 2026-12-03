@@ -353,13 +353,10 @@ impl McpServer {
                 && let Ok(snap) = bus.get_task(&args.task_id)
                 && !snap.task.acceptance_commands.is_empty()
             {
-                let secs = snap
-                    .task
-                    .acceptance_timeout_sec
-                    .saturating_mul(snap.task.acceptance_commands.len() as u64)
-                    .saturating_add(15)
-                    .min(600);
-                secs.saturating_mul(1000)
+                acceptance_guard_timeout_ms(
+                    snap.task.acceptance_timeout_sec,
+                    snap.task.acceptance_commands.len(),
+                )
             } else {
                 HARD_TIMEOUT_MS
             }
@@ -408,6 +405,14 @@ impl McpServer {
         };
         Ok(result.into())
     }
+}
+
+fn acceptance_guard_timeout_ms(acceptance_timeout_sec: u64, cmd_count: usize) -> u64 {
+    acceptance_timeout_sec
+        .saturating_mul(cmd_count as u64)
+        .saturating_add(30)
+        .min(3600)
+        .saturating_mul(1000)
 }
 
 fn arguments<A: DeserializeOwned>(arguments: Option<JsonObject>) -> Result<A, McpError> {
@@ -1231,7 +1236,17 @@ impl AgentTools {
             if glob.starts_with('!') || glob.is_empty() {
                 return Err(problem("glob must be a nonempty positive glob"));
             }
-            let mut builder = OverrideBuilder::new(self.sandbox.root());
+            let override_root =
+                if self.sandbox.is_unrestricted() && !path.starts_with(self.sandbox.root()) {
+                    if path.is_file() {
+                        path.parent().unwrap_or(path.as_path())
+                    } else {
+                        path.as_path()
+                    }
+                } else {
+                    self.sandbox.root()
+                };
+            let mut builder = OverrideBuilder::new(override_root);
             builder.add(glob)?;
             Some(builder.build()?)
         } else {
@@ -2311,5 +2326,48 @@ mod mcp_tests {
         );
         assert_eq!(server.guard.cancel_all(), 0);
         drop(lock);
+    }
+
+    #[test]
+    fn acceptance_guard_timeout_scales_across_multiple_commands_up_to_one_hour() {
+        assert_eq!(acceptance_guard_timeout_ms(180, 1), 210_000);
+        assert_eq!(acceptance_guard_timeout_ms(300, 3), 930_000);
+        assert_eq!(acceptance_guard_timeout_ms(600, 10), 3_600_000);
+    }
+
+    #[test]
+    fn code_search_unrestricted_applies_relative_glob_outside_sandbox_root() {
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("root");
+        let external = directory.path().join("external");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(external.join("nested")).unwrap();
+        fs::write(
+            external.join("nested/hit.rs"),
+            "const TARGET_TOKEN: i32 = 42;\n",
+        )
+        .unwrap();
+        fs::write(
+            external.join("nested/skip.txt"),
+            "const TARGET_TOKEN: i32 = 99;\n",
+        )
+        .unwrap();
+
+        let allowlist = directory.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../allowlist.toml")).unwrap();
+        let core = AgentTools::new_with_options(&root, allowlist, true, Vec::new()).unwrap();
+
+        let output = core.code_search(CodeSearchArgs {
+            pattern: "TARGET_TOKEN".into(),
+            subpath: Some(external.to_string_lossy().into_owned()),
+            glob: Some("*.rs".into()),
+            context: Some(0),
+            max_hits: Some(10),
+        });
+        assert!(output.contains("hit.rs"), "expected hit.rs in: {output}");
+        assert!(
+            !output.contains("skip.txt"),
+            "unexpected skip.txt in: {output}"
+        );
     }
 }

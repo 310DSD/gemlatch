@@ -48,38 +48,25 @@ gemlatch workspace set D:\path\to\another\project --port 3006
 gemlatch delegate --task-file .gemlatch/task.md --workspace D:\path\to\another\project --mention gemlatch --new-chat --format json
 
 # 7. v0.4 模板 + 服务端验收门 + 第二会话交叉审查 + 候选模型回退
-gemlatch delegate --task-file .gemlatch/build.md --template build --acceptance "preset:cargo_check" --acceptance "cargo test --locked" --cross-review --fail-on-review-blocker --web-model "Hydrogen,Pro" --format json
+gemlatch delegate --task-file .gemlatch/build.md --template build --acceptance "preset:cargo_check" --acceptance "cargo test --locked" --cross-review --fail-on-review-blocker --web-model "Pro,Thinking" --format json
 
 # 8. 顺序执行批量任务队列（全部完成后只唤醒一次）
-gemlatch delegate-batch --batch-file .gemlatch/batch.json --stop-on-error --web-model "Hydrogen,Pro" --format json
+gemlatch delegate-batch --batch-file .gemlatch/batch.json --stop-on-error --web-model "Pro,Thinking" --format json
 ```
-
-### 2.4 v0.4 核心特性速览
-
-- **任务书模板（`--template recon|build|test|review`）**：由服务端在 `get_pending_task` 中自动注入标准化工具约束与汇报规范。
-- **服务端验收门（`--acceptance` / `--acceptance-note` / `--acceptance-cwd` / `--acceptance-timeout-sec` / `--max-acceptance-retries`）**：`report_task_done` 触发服务端真实执行命令（支持 `preset:<name>`），失败则自动打回 Web 端修错直至通过或耗尽重试上限。
-- **两层汇报（`--max-stdout-bytes` 默认 `3072` + `--report-path`）**：stdout 严格控制在 `<= 3 KB` 内，完整报告自动落盘至 `.mcp-trash/reports/<task_id>.json` 按需读取。
-- **第二会话交叉审查（`--cross-review` / `--review-model` / `--review-timeout-sec` / `--fail-on-review-blocker`）**：任务完成后另开独立只读会话审查 `git diff`，不污染主任务会话；若发现 `BLOCKER` 或 `CHANGES_REQUESTED` 且开启 `--fail-on-review-blocker`，返回退出码 `14`。
-- **批量队列（`gemlatch delegate-batch --batch-file`）**：顺序执行 JSON 清单中的多个独立子任务，支持 `--stop-on-error` 与优先级退出码聚合。
-
-### 2.3 本机热切工作区与显式 `--unrestricted-fs` 自由模式
-
-- **本机热切工作区（默认安全模式可用）**：通过 `POST /local/workspace`、`gemlatch workspace set <PATH>` 或 `gemlatch delegate --workspace <DIR>`（以及派单脚本 `-AutoSwitchWorkspace` / `--auto-switch-workspace`），可在**无活跃任务且无飞行中写入**时原子切换网关 `--root`（忙碌返回 `409 Conflict`，安全模式下目标目录包含 `allowlist.toml` / `secret.key` 返回 `400`；接口受 `local_only` 中间件保护，经公网隧道访问一律 `403`）。
-- **显式 `--unrestricted-fs` 自由模式（Safe-by-Default）**：默认关闭；仅当启动时显式传入 `--unrestricted-fs` 或在 `allowlist.toml` 中设置 `allow_unrestricted_fs = true` 时启用。开启后允许工具使用绝对路径与 `..` 跨目录/跨盘读写，并支持省略 `--root`（默认当前目录）；但 **`allowlist.toml`、`secret.key`、`.git`、`.mcp-trash` 与 NTFS ADS (`:`) 仍强制受保护并拒绝访问**。
 
 ### 2.1 `--ui-mode` 与 `--web-model` 硬性门禁（Fail-Closed）
 
-`gemlatch delegate` 支持强制校验 Gemini Web 的 UI 模式与模型名称，未达标时**直接取消远端任务并以退出码 `1` 拒发**，避免误在普通对话或非目标模型上空耗额度：
+`gemlatch delegate` 支持强制校验 Gemini Web 的 UI 模式与模型名称，未达标时**直接取消远端任务并以退出码 `13`（`gate_mismatch`）拒发**，避免误在普通对话或非目标模型上空耗额度：
 
 - **参数优先级**：CLI 参数（`--ui-mode` / `--web-model`） > 环境变量（`GEMLATCH_UI_MODE` / `GEMLATCH_WEB_MODEL`） > 默认不强制（`None`，仅做空白裁剪）。
 - **匹配语义**：
   - `--ui-mode`：忽略大小写的精确匹配（如 `task` / `chat`）。
-  - `--web-model`：支持逗号分隔或重复传参的候选模型列表（如 `"Hydrogen,Pro"`），按优先级依次匹配；按非字母数字分词，要求期望的所有 token 均出现在当前模型选择器文本中。
+  - `--web-model`：支持逗号分隔或重复传参的候选模型列表（如 `"Pro,Thinking"`），按优先级依次匹配；按非字母数字分词，选择菜单项时优先精确匹配，再回退子集包含匹配。
 - **执行链路**：`ensure_ui_mode`（`--continue` 续接时若 DOM 切换栏不可见，可回退校验 `delegate-session.json` 中已保存的 `ui_mode`） → `ensure_web_model` → 发送前 `probe_page` 二次复核。
 
 ```powershell
 # 同时要求处于 task 模式且使用指定模型
-gemlatch delegate --task-file .gemlatch/task.md --mention gemlatch --ui-mode task --web-model Hydrogen --format json
+gemlatch delegate --task-file .gemlatch/task.md --mention gemlatch --ui-mode task --web-model Pro --format json
 ```
 
 ### 2.2 `probe-cdp` 与委派报告新增字段
@@ -96,7 +83,7 @@ gemlatch delegate --task-file .gemlatch/task.md --mention gemlatch --ui-mode tas
     "logged_in": true,
     "input_ready": true,
     "ui_mode": "task",
-    "web_model": "Hydrogen"
+    "web_model": "Pro"
   }
 }
 ```
@@ -108,10 +95,23 @@ gemlatch delegate --task-file .gemlatch/task.md --mention gemlatch --ui-mode tas
   "status": "completed",
   "chat_url": "https://gemini.google.com/app/9f3eb000901ad530",
   "ui_mode": "task",
-  "web_model": "Hydrogen",
+  "web_model": "Pro",
   "summary": "..."
 }
 ```
+
+### 2.3 本机热切工作区与显式 `--unrestricted-fs` 自由模式
+
+- **本机热切工作区（默认安全模式可用）**：通过 `POST /local/workspace`、`gemlatch workspace set <PATH>` 或 `gemlatch delegate --workspace <DIR>`（以及派单脚本 `-AutoSwitchWorkspace` / `--auto-switch-workspace`），可在**无活跃任务且无飞行中写入**时原子切换网关 `--root`（忙碌返回 `409 Conflict`，安全模式下目标目录包含 `allowlist.toml` / `secret.key` 返回 `400`；接口受 `local_only` 中间件保护，经公网隧道访问一律 `403`）。
+- **显式 `--unrestricted-fs` 自由模式（Safe-by-Default）**：默认关闭；仅当启动时显式传入 `--unrestricted-fs` 或在 `allowlist.toml` 中设置 `allow_unrestricted_fs = true` 时启用。开启后允许工具使用绝对路径与 `..` 跨目录/跨盘读写，并支持省略 `--root`（默认当前目录）；但 **`allowlist.toml`、`secret.key`、`.git`、`.mcp-trash` 与 NTFS ADS (`:`) 仍强制受保护并拒绝访问**。
+
+### 2.4 v0.4 核心特性速览
+
+- **任务书模板（`--template recon|build|test|review`）**：由服务端在 `get_pending_task` 中自动注入标准化工具约束与汇报规范。
+- **服务端验收门（`--acceptance` / `--acceptance-note` / `--acceptance-cwd` / `--acceptance-timeout-sec` / `--max-acceptance-retries`）**：`report_task_done` 触发服务端真实执行命令（支持 `preset:<name>`），失败则自动打回 Web 端修错直至通过或耗尽重试上限。
+- **两层汇报（`--max-stdout-bytes` 默认 `3072` + `--report-path`）**：stdout 严格控制在 `<= 3 KB` 内，完整报告自动落盘至 `.mcp-trash/reports/<task_id>.json` 按需读取。
+- **第二会话交叉审查（`--cross-review` / `--review-model` / `--review-timeout-sec` / `--fail-on-review-blocker`）**：任务完成后另开独立只读会话审查 `git diff`，不污染主任务会话；若发现 `BLOCKER` 或 `CHANGES_REQUESTED` 且开启 `--fail-on-review-blocker`，返回退出码 `14`。
+- **批量队列（`gemlatch delegate-batch --batch-file`）**：顺序执行 JSON 清单中的多个独立子任务，支持 `--stop-on-error` 与优先级退出码聚合。
 
 ## 3. 退出码规范
 
@@ -156,4 +156,4 @@ model_option = ['[role="menuitemradio"]', 'gem-menu-item', '[data-test-id^="bard
   - Windows PowerShell：[`examples/dispatch-delegate.ps1`](../examples/dispatch-delegate.ps1)
   - Linux / macOS Bash：[`examples/dispatch-delegate.sh`](../examples/dispatch-delegate.sh)
 
-脚本会自动绕过代理检查 `/health`（不可达返回退出码 `10`）、校验目标目录是否位于 `gateway_root` 内（越界返回退出码 `11`，位于子目录且传了 `-Acceptance` 时自动填充 `--acceptance-cwd`）、透传 `-Template` / `-TaskText` / `-Acceptance` / `-CrossReview` / `-BatchFile` / `--ui-mode` / `--web-model`（默认 `Hydrogen`），并在新对话冷启动超时（退出码 `1` 或 `12`）时自动重试 1 次。
+脚本会自动绕过代理检查 `/health`（不可达返回退出码 `10`）、校验目标目录是否位于 `gateway_root` 内（越界返回退出码 `11`，位于子目录且传了 `-Acceptance` 时自动填充 `--acceptance-cwd`；传入 `-AutoSwitchWorkspace` / `--auto-switch-workspace` 时支持普通派单与 `-BatchFile` / `--batch-file` 模式热切工作区）、透传 `-Template` / `-TaskText` / `-Acceptance` / `-CrossReview` / `-BatchFile` / `--ui-mode` / `--web-model`（默认不强制，可通过 `GEMLATCH_WEB_MODEL` 或传参指定），并在新对话冷启动超时（退出码 `1` 或 `12`）时自动重试 1 次。

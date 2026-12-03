@@ -1,6 +1,14 @@
+---
+trigger: always_on
+description: "Quota-first orchestration rule: reserve the host agent for planning, task specs, and lightweight acceptance while delegating heavy reading, multi-file edits, and build/test loops to Gemini Web via GemLatch v0.4."
+---
 # GemLatch v0.4 省额 5 法则 Delegation Rule 模板
 
-> **使用方式**：将本文件复制到你的上层 Agent 规则目录即可生效（Antigravity：`~/.gemini/config/rules/`；Claude Code：项目 `CLAUDE.md`；Cursor：`.cursor/rules/`），并按需微调派单脚本路径、`-Mention` 名称及 `--ui-mode` / `--web-model` 门禁参数。
+> **使用方式**：
+> - **Antigravity**：复制到 `~/.gemini/config/rules/` 时**必须保留顶部 YAML frontmatter**（缺省会被静默忽略）；或者直接放入免 frontmatter 的 `~/.gemini/config/GEMINI.md`。
+> - **Claude Code**：粘贴到项目 `CLAUDE.md` 时去掉顶部 YAML frontmatter。
+> - **Cursor**：保存为 `.cursor/rules/gemlatch-delegation.mdc` 并按 Cursor 格式调整 frontmatter（如 `alwaysApply: true`）。
+> 按需微调派单脚本路径、`-Mention` 名称及 `--ui-mode` / `--web-model` 门禁参数。
 
 ## 1. 回合阈值（何时自己做 vs 坚决外包）
 
@@ -20,18 +28,18 @@
 将编写任务书（或短任务直接用 `-TaskText`）与调用单回合派单脚本合并为**一条命令**（等待期间上层 Agent `0` Token）：
 
 ```powershell
-# Windows (PowerShell)：侦察 / 施工 + 验收门 + 交叉审查 + 候选模型回退
-./examples/dispatch-delegate.ps1 -TaskFile .gemlatch/task.md -TargetDir (Get-Location).Path -Mode new -Template recon -Mention gemlatch -UiMode task -WebModel "Hydrogen,Pro"
+# Windows (PowerShell)：侦察 / 施工 + 验收门 + 交叉审查 + 候选模型回退（-WebModel 按你账号实际可用模型调整，或留空不强制）
+./examples/dispatch-delegate.ps1 -TaskFile .gemlatch/task.md -TargetDir (Get-Location).Path -Mode new -Template recon -Mention gemlatch -UiMode task -WebModel "Pro,Thinking"
 
-./examples/dispatch-delegate.ps1 -TaskFile .gemlatch/build.md -TargetDir (Get-Location).Path -Mode new -Template build -Acceptance "preset:cargo_check","cargo test --locked" -CrossReview -FailOnReviewBlocker -WebModel "Hydrogen,Pro"
+./examples/dispatch-delegate.ps1 -TaskFile .gemlatch/build.md -TargetDir (Get-Location).Path -Mode new -Template build -Acceptance "preset:cargo_check","cargo test --locked" -CrossReview -FailOnReviewBlocker -WebModel "Pro,Thinking"
 
 # 批量独立子任务队列（全部完成后只唤醒一次）
-./examples/dispatch-delegate.ps1 -BatchFile .gemlatch/batch.json -StopOnError -WebModel "Hydrogen,Pro"
+./examples/dispatch-delegate.ps1 -BatchFile .gemlatch/batch.json -StopOnError -WebModel "Pro,Thinking"
 ```
 
 ```bash
 # macOS / Linux (Bash)
-./examples/dispatch-delegate.sh --task-file .gemlatch/task.md --target-dir "$(pwd)" --mode new --template build --acceptance "preset:cargo_check" --cross-review --fail-on-review-blocker --mention gemlatch --ui-mode task --web-model "Hydrogen,Pro"
+./examples/dispatch-delegate.sh --task-file .gemlatch/task.md --target-dir "$(pwd)" --mode new --template build --acceptance "preset:cargo_check" --cross-review --fail-on-review-blocker --mention gemlatch --ui-mode task --web-model "Pro,Thinking"
 ```
 
 - 返工时将 `-Mode` / `--mode` 改为 `continue` 复用当前会话（自动跳过 `@` 唤醒）。
@@ -49,12 +57,12 @@
 | :---: | :--- | :--- |
 | `0` | `completed` | 进入第 4 节验收 |
 | `1` | `local_error` | 参数或本地脚本前置错误 |
-| `2` | `failed` | 查看 `summary` / `blockers` / `acceptance_results`，决定返工或熔断 |
-| `3` | `needs_input` | 提取 `questions` 向用户澄清，或补充上下文后 `--continue` |
+| `2` | `failed` | 查看 `summary` / `blockers` / `acceptance_summary`（完整 `acceptance_history` 见 `report_path`），决定返工或熔断 |
+| `3` | `needs_input` | 提取 `questions` 向用户澄清，或补充上下文后用脚本 `-Mode continue` / `--mode continue`（原生 CLI `--continue`） |
 | `4` | `needs_human` | 提示用户切到 Chrome 处理登录、人机验证或 Allow/Deny 卡片 |
-| `5` | `timed_out` | 检查任务拆分粒度或增大 `--timeout-sec` |
+| `5` | `timed_out` | 检查任务拆分粒度或增大脚本 `-TimeoutSec` / `--timeout-sec`（原生 CLI `--timeout-sec`） |
 | `6` | `cancelled` | 任务被主动取消（`task cancel` 或 Ctrl+C） |
-| `7` | `completed_unreported` | Web 已停止生成但未调 `report_task_done`，检查 `web_reply_excerpt` 或 `--continue` 催交 |
+| `7` | `completed_unreported` | Web 已停止生成但未调 `report_task_done`，检查 `web_reply_excerpt` 或用 `-Mode continue` / `--mode continue`（原生 CLI `--continue`）催交 |
 | `10` | `gateway_unreachable` | 检查网关是否启动并开启 `--enable-delegate` |
 | `11` | `workspace_conflict` / `outside_gateway_root` | 检查活跃任务锁（`--force`）或传入 `-AutoSwitchWorkspace` |
 | `12` | `cdp_unavailable` | 检查 Chrome `--remote-debugging-port=9222` 与登录态 |

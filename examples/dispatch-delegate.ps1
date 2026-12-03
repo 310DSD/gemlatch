@@ -46,7 +46,7 @@ param(
 
     [string]$UiMode = $env:GEMLATCH_UI_MODE,
 
-    [string]$WebModel = $(if ($env:GEMLATCH_WEB_MODEL) { $env:GEMLATCH_WEB_MODEL } else { 'Hydrogen' }),
+    [string]$WebModel = $env:GEMLATCH_WEB_MODEL,
 
     [string]$GemlatchBin = $env:GEMLATCH_BIN,
 
@@ -157,7 +157,7 @@ try {
     if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
         $healthRaw = & curl.exe --noproxy '*' -fsS --max-time 3 $healthUrl 2>$null
     } else {
-        $healthRaw = (Invoke-WebRequest -UseBasicParsing -Uri $healthUrl -TimeoutSec 3).Content
+        $healthRaw = (Invoke-WebRequest -UseBasicParsing -Proxy $null -Uri $healthUrl -TimeoutSec 3).Content
     }
 } catch {
     $healthRaw = $null
@@ -339,25 +339,74 @@ if ($isBatch) {
     }
 }
 
-function Invoke-DelegateOnce([string[]]$CmdArgs) {
-    $stderrFile = [System.IO.Path]::GetTempFileName()
-    try {
-        $stdout = & $binPath @CmdArgs 2> $stderrFile
-        $code = $LASTEXITCODE
-        $stderr = if (Test-Path -LiteralPath $stderrFile) {
-            [System.IO.File]::ReadAllText($stderrFile, $utf8NoBom)
+function Format-WindowsArg([string]$Arg) {
+    if ($null -eq $Arg -or $Arg -eq '') { return '""' }
+    if ($Arg -notmatch '[\s"]') { return $Arg }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    $backslashes = 0
+    for ($i = 0; $i -lt $Arg.Length; $i++) {
+        $ch = $Arg[$i]
+        if ($ch -eq '\') {
+            $backslashes++
+        } elseif ($ch -eq '"') {
+            if ($backslashes -gt 0) {
+                [void]$sb.Append('\', $backslashes * 2)
+                $backslashes = 0
+            }
+            [void]$sb.Append('\"')
         } else {
-            ''
+            if ($backslashes -gt 0) {
+                [void]$sb.Append('\', $backslashes)
+                $backslashes = 0
+            }
+            [void]$sb.Append($ch)
         }
-        return @{
-            Code   = $code
-            Stdout = ($stdout -join "`n")
-            Stderr = $stderr
-        }
-    } finally {
-        if (Test-Path -LiteralPath $stderrFile) {
-            Remove-Item -LiteralPath $stderrFile -Force -ErrorAction SilentlyContinue
-        }
+    }
+    if ($backslashes -gt 0) {
+        [void]$sb.Append('\', $backslashes * 2)
+    }
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+
+function Invoke-DelegateOnce([string[]]$CmdArgs) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $binPath
+    $psi.Arguments = (($CmdArgs | ForEach-Object { Format-WindowsArg $_ }) -join ' ')
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $psi.StandardOutputEncoding = $utf8NoBom
+    $psi.StandardErrorEncoding = $utf8NoBom
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    [void]$proc.Start()
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    $proc.WaitForExit()
+    $stdout = $outTask.GetAwaiter().GetResult()
+    $stderr = $errTask.GetAwaiter().GetResult()
+    $code = $proc.ExitCode
+    $proc.Dispose()
+
+    return @{
+        Code   = $code
+        Stdout = $stdout
+        Stderr = $stderr
+    }
+}
+
+if ($isBatch -and $needsWorkspaceSwitch) {
+    $wsRes = Invoke-DelegateOnce @('workspace', 'set', $resolvedTargetDir, '--port', $Port.ToString())
+    if ($wsRes.Code -ne 0) {
+        $wsDetail = if (-not [string]::IsNullOrWhiteSpace($wsRes.Stderr)) { $wsRes.Stderr.Trim() } else { $wsRes.Stdout.Trim() }
+        Write-ErrorJson 'workspace_switch_failed' "Failed to switch workspace to '$resolvedTargetDir': $wsDetail" @{
+            target_dir = $resolvedTargetDir
+        } 11
+        exit 11
     }
 }
 

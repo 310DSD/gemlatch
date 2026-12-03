@@ -154,18 +154,36 @@ pub struct SentinelDone {
     pub blockers: Vec<String>,
     #[serde(default)]
     pub questions: Vec<String>,
+    #[serde(default)]
+    pub risk_points: Vec<String>,
 }
 
 pub fn parse_sentinel(reply_text: &str) -> Option<SentinelDone> {
-    for line in reply_text.lines().rev() {
+    let mut fence: Option<&str> = None;
+    let mut last_match = None;
+    for line in reply_text.lines() {
         let trimmed = line.trim();
+        if let Some(open) = fence {
+            if trimmed.starts_with(open) {
+                fence = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            fence = Some("```");
+            continue;
+        }
+        if trimmed.starts_with("~~~") {
+            fence = Some("~~~");
+            continue;
+        }
         if let Some(json_part) = trimmed.strip_prefix("GEMLATCH_DONE:")
             && let Ok(parsed) = serde_json::from_str::<SentinelDone>(json_part.trim())
         {
-            return Some(parsed);
+            last_match = Some(parsed);
         }
     }
-    None
+    last_match
 }
 const VISIBILITY_HELPER: &str = r#"const isVis = (el) => {
     if (!el) return false;
@@ -526,17 +544,21 @@ async fn locate_model_option_point(
             {VISIBILITY_HELPER}
             const needles = {tokens_json};
             if (!needles.length) return null;
-            const tokenize = (s) => (s || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+            const tokenize = (s) => (s || '').toLowerCase().split(/[^\p{{L}}\p{{N}}]+/u).filter(Boolean);
+            const visOptions = [];
             for (const q of {sel_json}) {{
                 for (const el of document.querySelectorAll(q)) {{
                     if (!isVis(el)) continue;
                     const toks = tokenize(el.innerText || el.getAttribute('aria-label') || '');
-                    if (needles.every(n => toks.includes(n))) {{
-                        const r = el.getBoundingClientRect();
-                        if ({click_flag}) el.click();
-                        return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }};
-                    }}
+                    visOptions.push({{ el, toks }});
                 }}
+            }}
+            const exact = visOptions.find(({{ toks }}) => toks.length === needles.length && needles.every((n, i) => toks[i] === n));
+            const matched = exact || visOptions.find(({{ toks }}) => needles.every(n => toks.includes(n)));
+            if (matched) {{
+                const r = matched.el.getBoundingClientRect();
+                if ({click_flag}) matched.el.click();
+                return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }};
             }}
             return null;
         }})()"#
@@ -762,11 +784,27 @@ mod tests {
 
     #[test]
     fn parses_sentinel_line_from_reply() {
-        let reply = "Summary of changes.\nGEMLATCH_DONE: {\"status\":\"completed\",\"summary\":\"Fixed bug\",\"changed_files\":[\"src/lib.rs\"]}";
+        let reply = "Summary of changes.\nGEMLATCH_DONE: {\"status\":\"completed\",\"summary\":\"Fixed bug\",\"changed_files\":[\"src/lib.rs\"],\"risk_points\":[\"Needs manual smoke check\"]}";
         let parsed = parse_sentinel(reply).unwrap();
         assert_eq!(parsed.status, ReportStatus::Completed);
         assert_eq!(parsed.summary, "Fixed bug");
         assert_eq!(parsed.changed_files, vec!["src/lib.rs"]);
+        assert_eq!(parsed.risk_points, vec!["Needs manual smoke check"]);
+    }
+
+    #[test]
+    fn parse_sentinel_ignores_fenced_code_blocks() {
+        let inside_only = "Example:\n```json\nGEMLATCH_DONE: {\"status\":\"completed\",\"summary\":\"Fake\"}\n```\nDone.";
+        assert!(parse_sentinel(inside_only).is_none());
+
+        let tilde_only = "Example:\n~~~\nGEMLATCH_DONE: {\"status\":\"completed\",\"summary\":\"Fake tilde\"}\n~~~\n";
+        assert!(parse_sentinel(tilde_only).is_none());
+
+        let real_after_fence = "```text\nGEMLATCH_DONE: {\"status\":\"failed\",\"summary\":\"Fake\"}\n```\nGEMLATCH_DONE: {\"status\":\"completed\",\"summary\":\"Real\",\"risk_points\":[\"r1\"]}";
+        let parsed = parse_sentinel(real_after_fence).unwrap();
+        assert_eq!(parsed.status, ReportStatus::Completed);
+        assert_eq!(parsed.summary, "Real");
+        assert_eq!(parsed.risk_points, vec!["r1"]);
     }
 
     #[test]
@@ -781,6 +819,7 @@ mod tests {
             "hydrogen"
         ));
         assert!(web_model_matches(Some("4 Hydrogen"), "4 hydrogen"));
+        assert!(web_model_matches(Some("深度思考 · Pro"), "深度思考"));
         assert!(!web_model_matches(Some("Neon"), "Hydrogen"));
         assert!(!web_model_matches(Some("Neon Medium"), "Hydrogen"));
         assert!(!web_model_matches(None, "Hydrogen"));

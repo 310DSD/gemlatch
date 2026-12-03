@@ -2,17 +2,15 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::process::{ExitStatus, Stdio};
-use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde::Deserialize;
 use thiserror::Error;
-use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use crate::sandbox::{SandboxError, SandboxPath};
+use crate::process::{CaptureMode, run_with_capture};
+use crate::sandbox::{SandboxError, SandboxPath, strip_verbatim_prefix};
 
 pub const MAX_EXEC_TIMEOUT_MS: u64 = 18_000;
 const HEAD_BYTES: usize = 4096;
@@ -308,69 +306,44 @@ impl AllowlistExecutor {
                 elapsed_ms: 0,
             });
         }
-        let started = Instant::now();
         let mut command = Command::new(&preset.program);
         command
             .args(&final_args)
-            .current_dir(workdir)
-            .kill_on_drop(true)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .current_dir(strip_verbatim_prefix(workdir))
             .env("GIT_PAGER", "")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("CARGO_TERM_COLOR", "never");
-        let mut child = command.spawn()?;
-        let mut stdout = child.stdout.take().expect("piped stdout");
-        let mut stderr = child.stderr.take().expect("piped stderr");
-        let deadline = tokio::time::sleep(Duration::from_millis(timeout_ms));
-        tokio::pin!(deadline);
-        let mut capture = OutputCapture::default();
-        let mut out_buffer = [0u8; 8192];
-        let mut err_buffer = [0u8; 8192];
-        let (mut out_open, mut err_open) = (true, true);
-        let mut exit_status: Option<ExitStatus> = None;
-        let status = loop {
-            if exit_status.is_some() && !out_open && !err_open {
-                break if exit_status.as_ref().is_some_and(ExitStatus::success) {
-                    ExecStatus::Pass
-                } else {
-                    ExecStatus::Fail
-                };
-            }
-            // The same deadline covers process completion AND pipe draining.
-            // This avoids hanging on a pipe inherited by a descendant process.
-            tokio::select! {
-                biased;
-                _ = cancel_token.cancelled() => {
-                    if exit_status.is_none() { child.kill().await?; }
-                    break ExecStatus::Cancelled;
-                }
-                _ = &mut deadline => {
-                    if exit_status.is_none() { child.kill().await?; }
-                    break ExecStatus::TimedOut;
-                }
-                result = child.wait(), if exit_status.is_none() => {
-                    exit_status = Some(result?);
-                }
-                read = stdout.read(&mut out_buffer), if out_open => {
-                    let count = read?;
-                    out_open = count != 0;
-                    capture.push(&out_buffer[..count]);
-                }
-                read = stderr.read(&mut err_buffer), if err_open => {
-                    let count = read?;
-                    err_open = count != 0;
-                    capture.push(&err_buffer[..count]);
-                }
-            }
+        let proc_res = run_with_capture(
+            command,
+            timeout_ms,
+            64 * 1024,
+            CaptureMode::HeadTail,
+            cancel_token,
+        )
+        .await?;
+        let status = if proc_res.cancelled {
+            ExecStatus::Cancelled
+        } else if proc_res.timed_out {
+            ExecStatus::TimedOut
+        } else if proc_res.exit_code == Some(0) {
+            ExecStatus::Pass
+        } else {
+            ExecStatus::Fail
         };
+        let mut capture = OutputCapture::default();
+        capture.push(proc_res.stdout.as_bytes());
+        if !proc_res.stderr.is_empty() {
+            if !proc_res.stdout.is_empty() && !proc_res.stdout.ends_with('\n') {
+                capture.push(b"\n");
+            }
+            capture.push(proc_res.stderr.as_bytes());
+        }
         Ok(ExecResult {
             status,
-            exit_code: exit_status.and_then(|status| status.code()),
+            exit_code: proc_res.exit_code,
             output: capture.render(),
-            elapsed_ms: started.elapsed().as_millis(),
+            elapsed_ms: u128::from(proc_res.duration_ms),
         })
     }
 
@@ -966,5 +939,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn execute_strips_verbatim_workdir_and_runs_via_process_supervisor() {
+        let (_temp, root, path) = config(
+            "[presets.rustc_ver]\nprogram='rustc'\nfixed_args=['--version']\nread_only=true\n",
+        );
+        let executor = AllowlistExecutor::load(&root, path).unwrap();
+        let verbatim_root = if cfg!(windows) {
+            let stripped = strip_verbatim_prefix(&root);
+            PathBuf::from(format!(r"\\?\{}", stripped.display()))
+        } else {
+            root.clone()
+        };
+        let res = executor
+            .execute_with_override(
+                "rustc_ver",
+                &[],
+                Some(&verbatim_root),
+                5_000,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(res.passed(), "expected pass: {}", res.render());
+        assert_eq!(res.exit_code, Some(0));
+        assert!(res.output.contains("rustc"), "output: {}", res.output);
     }
 }

@@ -38,9 +38,9 @@ Prioritizes semantic attributes and custom elements over minified class names:
 - `get_pending_task` is annotated `readOnlyHint: true, destructiveHint: false` -> **zero Allow/Deny confirmation prompts**.
 - `report_task_done` is honestly annotated `readOnlyHint: false, destructiveHint: false, idempotentHint: true`.
 - If Gemini Web Developer Mode still displays an Allow/Deny card for `report_task_done`, or if the model finishes without calling the tool, `gemini_dom.rs` + `delegate.rs` provide a zero-deadlock fallback:
-  1. One optional nudge (`--nudge-once`, enabled by default) after DOM settles idle for 3 consecutive samples (~6s).
+  1. One optional nudge (enabled by default; pass `--no-nudge` to disable) after DOM settles idle for 3 consecutive samples (~6s).
   2. Extraction of the last assistant reply text with single-line sentinel parsing: `GEMLATCH_DONE: {"status":"completed|failed|needs_input","summary":"..."}`.
-  3. If no sentinel is present, heuristic classification into `NeedsInput` (exit `3`) vs `CompletedUnreported` (exit `0`) with `web_reply_excerpt` + `git_diff_stat`.
+  3. If no sentinel is present, heuristic classification into `NeedsInput` (exit `3`) vs `CompletedUnreported` (exit `7`) with `web_reply_excerpt` + `git_diff_stat`.
 
 ## 4. Live Calibration Command
 
