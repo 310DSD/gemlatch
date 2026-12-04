@@ -216,6 +216,7 @@ Run-Case 6 'tools & safety annotations (mode-aware)' {
     $nonDestructiveWrite = @('report_task_done')
     $ok = ($tools.Count -eq $expected)
     foreach ($tool in $tools) {
+        $ok = $ok -and ($tool.annotations.openWorldHint -eq $false)
         if ([bool]$script:ExpectedAutoApprove -or $tool.name -in $readOnlyNames) {
             $ok = $ok -and ($tool.annotations.readOnlyHint -eq $true) -and ($tool.annotations.destructiveHint -eq $false)
         } elseif ($tool.name -in $nonDestructiveWrite) {

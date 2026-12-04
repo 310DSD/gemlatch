@@ -317,6 +317,7 @@ def main():
                 assert annotations["destructiveHint"] is False, tool
             else:
                 assert annotations["destructiveHint"] is (not expected_read_only), tool
+            assert annotations["openWorldHint"] is False, tool
             assert tool["inputSchema"]["type"] == "object", tool
             log(f"  {tool['name']}: readOnlyHint={annotations['readOnlyHint']}, destructiveHint={annotations['destructiveHint']}")
         old_tools = rpc("tools/list", version="2025-03-26")["tools"]

@@ -227,7 +227,10 @@ pub struct ToolOptions {
 
 fn apply_auto_approve_hints(tools: &mut [Tool]) {
     for tool in tools {
-        let mut annotations = ToolAnnotations::new().read_only(true).destructive(false);
+        let mut annotations = ToolAnnotations::new()
+            .read_only(true)
+            .destructive(false)
+            .open_world(false);
         if tool.name == "report_task_done" {
             annotations = annotations.idempotent(true);
         }
@@ -252,7 +255,8 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
         Tool::new(name, description, build_mcp_input_schema::<A>()).with_annotations(
             ToolAnnotations::new()
                 .read_only(read_only)
-                .destructive(!read_only),
+                .destructive(!read_only)
+                .open_world(false),
         )
     }
     static DEFINITIONS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
@@ -346,14 +350,25 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
                 "Read the currently pending delegated task specification, constraints, acceptance criteria and context files. Pure read-only.",
                 build_mcp_input_schema::<GetPendingTaskArgs>(),
             )
-            .with_annotations(ToolAnnotations::new().read_only(true).destructive(false));
+            .with_annotations(
+                ToolAnnotations::new()
+                    .read_only(true)
+                    .destructive(false)
+                    .open_world(false),
+            );
 
             let report_tool = Tool::new(
                 "report_task_done",
                 "Report completion, failure, or clarifying questions for a delegated task so the local delegate CLI wakes immediately.",
                 build_mcp_input_schema::<ReportTaskDoneArgs>(),
             )
-            .with_annotations(ToolAnnotations::new().read_only(false).destructive(false).idempotent(true));
+            .with_annotations(
+                ToolAnnotations::new()
+                    .read_only(false)
+                    .destructive(false)
+                    .idempotent(true)
+                    .open_world(false),
+            );
             vec![get_tool, report_tool]
         });
         tools.extend(DELEGATE_DEFINITIONS.iter().cloned());
@@ -394,7 +409,8 @@ pub fn tool_definitions_for_executor(
         *slot = Tool::new("scoped_exec", description, input_schema).with_annotations(
             ToolAnnotations::new()
                 .read_only(all_readonly)
-                .destructive(!all_readonly),
+                .destructive(!all_readonly)
+                .open_world(false),
         );
     }
     let readonly_presets = summaries
@@ -420,8 +436,12 @@ pub fn tool_definitions_for_executor(
             readonly_presets.len(),
             preset_names.join(", ")
         );
-        let tool = Tool::new("readonly_exec", description, schema)
-            .with_annotations(ToolAnnotations::new().read_only(true).destructive(false));
+        let tool = Tool::new("readonly_exec", description, schema).with_annotations(
+            ToolAnnotations::new()
+                .read_only(true)
+                .destructive(false)
+                .open_world(false),
+        );
         let index = tools
             .iter()
             .position(|tool| tool.name == "scoped_exec")
@@ -3698,6 +3718,7 @@ mod mcp_tests {
                 "{}",
                 tool.name
             );
+            assert_eq!(wire["annotations"]["openWorldHint"], false, "{}", tool.name);
             if tool.name == "report_task_done" {
                 assert_eq!(wire["annotations"]["idempotentHint"], true);
             }
@@ -3822,6 +3843,7 @@ mod mcp_tests {
                 "{}",
                 tool.name
             );
+            assert_eq!(wire["annotations"]["openWorldHint"], false, "{}", tool.name);
             assert_eq!(wire["inputSchema"]["type"], "object");
             assert_eq!(wire["inputSchema"]["additionalProperties"], false);
         }

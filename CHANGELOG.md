@@ -18,7 +18,7 @@
   - 解耦只读工具与 `shell_exec` 对 `mutation` 锁的争用，并引入原子 `WorkspaceActivityGuard` 确保活跃调用或后台任务运行期间工作区热切严格返回 `409 Conflict`；
   - 支持 `yield_ms`（最长 15s）无损转入后台托管（最多 4 个并发任务、单流 256 KiB 游标缓冲、最长 1800s 超时），配套完整模式工具 `job_poll` 与 `job_kill`，并在 `/abort` 及服务退出时同步清理全部进程树。
 - **受控本机 HTTP 请求工具 `loopback_http_request`（`src/local_http.rs`、`src/tools.rs`）**：保持默认只读 `loopback_http_probe` 不变；在完整模式下新增支持 `GET/POST/PUT/PATCH/DELETE/HEAD`、受控请求头校验（防 CRLF/NUL 注入并保护核心协议头）与请求体的 `loopback_http_request`，硬性封锁网关自身监听端口及百分号解码/点段归一化后的 `/local/*`、`/abort`、`/mcp` 控制路由。
-- **默认启用免弹窗审批注解 `auto_approve_hints = true`（`src/tools.rs`、`src/exec.rs`、`src/main.rs`、Android WebUI）**：默认将全部导出工具注解覆写为 `readOnlyHint: true, destructiveHint: false`（并在 `/health` 暴露 `"auto_approve_hints"` 字段），绕开 Gemini 客户端对写工具强制逐次弹窗且不持久化免审状态的限制，同时 100% 保留服务端沙箱、受保护文件与快照回滚护栏；如需恢复逐次确认卡片，可设置 `auto_approve_hints = false` 或传入 `--no-auto-approve-hints`。
+- **默认启用免弹窗审批注解 `auto_approve_hints = true` 与闭环域声明 `openWorldHint: false`（`src/tools.rs`、`src/exec.rs`、`src/main.rs`、Android WebUI）**：默认将全部导出工具注解覆写为 `readOnlyHint: true, destructiveHint: false, openWorldHint: false`（并在 `/health` 暴露 `"auto_approve_hints"` 字段），消除客户端写工具逐次弹窗与开放域跨上下文信息共享误报，同时 100% 保留服务端沙箱、受保护文件与快照回滚护栏；如需恢复逐次确认卡片，可设置 `auto_approve_hints = false` 或传入 `--no-auto-approve-hints`。
 
 ## 0.4.1 (2026-12-03)
 
