@@ -20,8 +20,8 @@ description: "Quota-first orchestration rule: reserve the host agent for plannin
 
 ## 2. 两阶段漏斗（0 弹窗侦察 → 精准一次施工 + 服务端验收门）
 
-1. **阶段一（纯只读侦察）**：传 `-Template recon`（或 `--template recon`），要求 Gemini Web 仅用 `workspace_snapshot` / `code_outline` / `code_search` / `batch_read` 摸清路径、行号与边界，严禁写文件，0 弹窗自动返回浓缩简报。
-2. **阶段二（精准一次施工）**：传 `-Template build`（或 `test`）并配合 `-Acceptance` 服务端验收命令，要求将改动合并为尽量少的 `safe_patch` 调用，减少 Allow 确认弹窗；若本地验收失败，网关会自动打回 Web 端修错直至通过或耗尽重试次数。
+1. **阶段一（纯只读并发侦察）**：传 `-Template recon`（或 `--template recon`），引导 Gemini Web 在同一回合**并发（Parallel）**调用 `workspace_snapshot` / `code_outline` / `find_files` / `code_search` / `batch_read` 摸清路径、行号与边界，严禁写文件，0 弹窗快速返回浓缩简报。
+2. **阶段二（精准施工与并发自动合并）**：传 `-Template build`（或 `test`）并配合 `-Acceptance` 服务端验收命令；支持单次多文件 `safe_patch`，且并发发出的多个无冲突 `safe_patch` 会由网关自动合并为单个原子快照与去重验证。若本地验收失败，网关会自动打回 Web 端修错直至通过或耗尽重试次数。
 
 ## 3. 单回合合并派单
 

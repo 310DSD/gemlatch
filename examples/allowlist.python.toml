@@ -2,7 +2,7 @@
 # `ruff_check`, `mypy_check`, and `git_readonly` are `read_only = true` (valid `safe_patch` `verify` targets).
 # `pytest_run` is `read_only = false` because tests may write files or run arbitrary project code.
 
-max_timeout_ms = 18000
+max_timeout_ms = 60000
 max_response_bytes = 98304
 allow_shell_exec = false
 enable_delegate = false

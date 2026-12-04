@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::process::{ProcessOutputChunk, ProcessResult, ProcessStream};
 
+pub const MAX_POLL_WAIT_MS: u64 = 60_000;
 const MAX_ACTIVE_JOBS: usize = 4;
 const MAX_COMPLETED_JOBS: usize = 64;
 const MAX_STREAM_BUFFER_BYTES: usize = 256 * 1024;
@@ -205,10 +206,22 @@ impl JobRegistry {
         stderr_offset: usize,
         wait_ms: u64,
     ) -> io::Result<JobPollResult> {
-        if wait_ms > 15_000 {
+        self.poll_with_options(id, stdout_offset, stderr_offset, wait_ms, false)
+            .await
+    }
+
+    pub async fn poll_with_options(
+        &self,
+        id: &str,
+        stdout_offset: usize,
+        stderr_offset: usize,
+        wait_ms: u64,
+        wake_on_output: bool,
+    ) -> io::Result<JobPollResult> {
+        if wait_ms > MAX_POLL_WAIT_MS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "wait_ms is capped at 15000",
+                "wait_ms is capped at 60000",
             ));
         }
         let (state, mut changed) = {
@@ -225,15 +238,16 @@ impl JobRegistry {
             let _ = timeout(Duration::from_millis(wait_ms), async {
                 loop {
                     let _ = changed.borrow_and_update();
-                    let has_new_output_or_finished = state
+                    let should_wake = state
                         .lock()
                         .map(|state| {
                             state.completed()
-                                || state.stdout.total > stdout_offset as u64
-                                || state.stderr.total > stderr_offset as u64
+                                || (wake_on_output
+                                    && (state.stdout.total > stdout_offset as u64
+                                        || state.stderr.total > stderr_offset as u64))
                         })
                         .unwrap_or(true);
-                    if has_new_output_or_finished || changed.changed().await.is_err() {
+                    if should_wake || changed.changed().await.is_err() {
                         break;
                     }
                 }
@@ -471,7 +485,7 @@ mod tests {
         assert_eq!(next.stdout_offset, 7);
     }
     #[tokio::test]
-    async fn poll_returns_buffered_output_without_waiting_for_job_completion() {
+    async fn poll_suppresses_early_output_wakeups_by_default_and_supports_wake_on_output() {
         let registry = JobRegistry::new();
         let token = CancellationToken::new();
         let child = token.clone();
@@ -490,12 +504,25 @@ mod tests {
             .unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
 
-        let result = tokio::time::timeout(Duration::from_secs(1), registry.poll(&id, 0, 0, 10_000))
-            .await
-            .expect("available output should return before the long-poll deadline")
-            .unwrap();
-        assert_eq!(result.stdout, "ready");
-        assert_eq!(result.status, "running");
+        let start = std::time::Instant::now();
+        let quiet = registry.poll(&id, 0, 0, 150).await.unwrap();
+        assert!(
+            start.elapsed() >= Duration::from_millis(120),
+            "default poll must not wake early on partial output: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(quiet.stdout, "ready");
+        assert_eq!(quiet.status, "running");
+
+        let streaming = tokio::time::timeout(
+            Duration::from_secs(1),
+            registry.poll_with_options(&id, 0, 0, 10_000, true),
+        )
+        .await
+        .expect("wake_on_output=true should return immediately when output is available")
+        .unwrap();
+        assert_eq!(streaming.stdout, "ready");
+        assert_eq!(streaming.status, "running");
 
         let killed = registry.kill(&id).await.unwrap();
         assert_eq!(killed.status, "completed");

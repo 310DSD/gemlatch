@@ -6,7 +6,7 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
-pub const HARD_TIMEOUT_MS: u64 = 20_000;
+pub const HARD_TIMEOUT_MS: u64 = 60_000;
 pub const DEFAULT_TIMEOUT_MS: u64 = HARD_TIMEOUT_MS;
 
 #[derive(Debug, Error, PartialEq, Eq)]

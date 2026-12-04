@@ -288,7 +288,7 @@ pub async fn diff(
         command.arg(base);
     }
     command.arg("--").args(pathspecs);
-    let result = run_with_capture(command, 15_000, max_bytes, CaptureMode::Prefix, cancel).await?;
+    let result = run_with_capture(command, 60_000, max_bytes, CaptureMode::Prefix, cancel).await?;
     if result.exit_code != Some(0) || result.timed_out || result.cancelled {
         return Err(io::Error::other(format!(
             "git diff failed (exit={:?}, timed_out={}, cancelled={}): {}",

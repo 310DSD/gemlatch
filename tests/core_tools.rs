@@ -966,6 +966,90 @@ async fn concurrent_patches_are_serialized_and_only_one_can_match_the_original()
 }
 
 #[tokio::test]
+async fn concurrent_non_conflicting_patches_and_rollbacks_auto_coalesce() {
+    let (temp, tools) = workspace();
+    crate_fixture(
+        &temp,
+        b"pub mod extra;\npub fn alpha() -> u8 { 1 }\npub fn beta() -> u8 { 2 }\n",
+    );
+    fs::write(
+        temp.path().join("src/extra.rs"),
+        "pub fn gamma() -> u8 { 3 }\n",
+    )
+    .unwrap();
+
+    let first = tools.safe_patch(
+        SafePatchArgs {
+            edits: vec![patch(
+                "src/lib.rs",
+                "alpha() -> u8 { 1 }",
+                "alpha() -> u8 { 10 }",
+            )],
+            verify: Some("cargo_check".into()),
+            defang: None,
+        },
+        CancellationToken::new(),
+    );
+    let second = tools.safe_patch(
+        SafePatchArgs {
+            edits: vec![
+                patch("src/lib.rs", "beta() -> u8 { 2 }", "beta() -> u8 { 20 }"),
+                patch(
+                    "src/extra.rs",
+                    "gamma() -> u8 { 3 }",
+                    "gamma() -> u8 { 30 }",
+                ),
+            ],
+            verify: Some("cargo_check".into()),
+            defang: None,
+        },
+        CancellationToken::new(),
+    );
+    let (res1, res2) = tokio::join!(first, second);
+    assert!(
+        res1.contains("[COALESCED] merged 2 concurrent safe_patch calls"),
+        "{res1}"
+    );
+    assert_eq!(res1, res2);
+    assert!(res1.contains("status: Pass"), "{res1}");
+
+    let lib_after = fs::read_to_string(temp.path().join("src/lib.rs")).unwrap();
+    assert!(
+        lib_after.contains("alpha() -> u8 { 10 }") && lib_after.contains("beta() -> u8 { 20 }")
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("src/extra.rs")).unwrap(),
+        "pub fn gamma() -> u8 { 30 }\n"
+    );
+
+    let trash_dir = temp.path().join(".mcp-trash");
+    let snap_count = fs::read_dir(&trash_dir)
+        .unwrap()
+        .filter(|entry| entry.as_ref().unwrap().file_type().unwrap().is_dir())
+        .count();
+    assert_eq!(snap_count, 1, "expected 1 coalesced snapshot directory");
+
+    let ledger = WorkspaceLedger::load(temp.path()).unwrap();
+    assert_eq!(
+        ledger.data().last_check.as_ref().unwrap().status,
+        CheckStatus::Pass
+    );
+
+    let rb1 = tools.rollback_last(RollbackLastArgs::default());
+    let rb2 = tools.rollback_last(RollbackLastArgs::default());
+    let (rb_out1, rb_out2) = tokio::join!(rb1, rb2);
+    assert!(
+        rb_out1.contains("[COALESCED] merged 2 concurrent rollback_last calls"),
+        "{rb_out1}"
+    );
+    assert_eq!(rb_out1, rb_out2);
+    assert_eq!(
+        fs::read_to_string(temp.path().join("src/extra.rs")).unwrap(),
+        "pub fn gamma() -> u8 { 3 }\n"
+    );
+}
+
+#[tokio::test]
 async fn scoped_exec_rejects_unknown_commands_injection_and_updates_real_cargo_check_ledger() {
     let (temp, tools) = workspace();
     crate_fixture(&temp, b"pub fn answer() -> u8 { 42 }\n");

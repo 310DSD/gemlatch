@@ -20,8 +20,8 @@ description: "Quota-first orchestration rule: reserve the host agent for plannin
 
 ## 2. Two-Phase Funnel (Zero-Popup Recon -> Targeted Build + Server Acceptance Gate)
 
-1. **Phase 1 (Read-Only Recon)**: Pass `-Template recon` (`--template recon`) so Gemini Web uses only `workspace_snapshot` / `code_outline` / `code_search` / `batch_read` to map exact paths, line numbers, and edge cases with zero Allow popups.
-2. **Phase 2 (Targeted Implementation)**: Pass `-Template build` (or `test`) with `-Acceptance` server-side acceptance commands. Instruct Gemini Web to batch edits into minimal `safe_patch` calls to minimize Allow/Deny prompts; if local acceptance fails, GemLatch automatically bounces the error back to Gemini Web until it passes or exhausts retries.
+1. **Phase 1 (Parallel Read-Only Recon)**: Pass `-Template recon` (`--template recon`) so Gemini Web fires `workspace_snapshot` / `code_outline` / `find_files` / `code_search` / `batch_read` **in parallel** within the same turn to map exact paths, line numbers, and edge cases with zero popups.
+2. **Phase 2 (Targeted Implementation & Auto-Coalesced Writes)**: Pass `-Template build` (or `test`) with `-Acceptance` server-side acceptance commands. Multi-file edits can be batched in `safe_patch` (and concurrent non-conflicting `safe_patch` calls are automatically coalesced into a single atomic snapshot and deduplicated verify pass); if local acceptance fails, GemLatch automatically bounces the error back to Gemini Web until it passes or exhausts retries.
 
 ## 3. Single-Turn Dispatch
 

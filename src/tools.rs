@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, Permissions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 use crate::exec::AllowlistExecutor;
 pub use crate::git_diff::GitDiffArgs;
 use crate::guard::{ExecutionGuard, HARD_TIMEOUT_MS, truncate_utf8};
-use crate::jobs::JobRegistry;
+use crate::jobs::{JobRegistry, MAX_POLL_WAIT_MS};
 use crate::sandbox::SandboxPath;
 use crate::shell::Shell;
 use crate::snapshot::SnapshotManager;
@@ -211,12 +211,12 @@ pub fn refang_text(input: &str) -> String {
 }
 
 #[cfg(target_os = "android")]
-pub const SERVER_INSTRUCTIONS: &str = "This MCP server (GemLatch4Root) runs on a rooted Android arm64-v8a device as a KernelSU/Magisk/APatch daemon. Prefer readonly_exec for read-only presets (`getprop`, `dumpsys`, `logcat`, `ps`, `top`, `ip_*`, `pm_*`, `settings_*`, `ls`, `cat`, `tail`, `find`, etc.), use scoped_exec for other configured presets, and reserve shell_exec (/system/bin/sh as uid=0) for unrestricted mutations. Use loopback_http_probe (read-only GET) or loopback_http_request (full mode) by local port and path without passing a URL. If a tool argument must contain a local/private URL, set `defang=true` and write `hxxp://`, `hxxps://`, `wxs://`, `wxss://`, `{{LOOPBACK_IPV4}}`, or `{{LOCALHOST}}`. Use `yield_ms` with `job_poll` and `job_kill` for long-running background commands. rollback_last only restores snapshotted safe_patch edits, NOT shell commands.";
+pub const SERVER_INSTRUCTIONS: &str = "This MCP server (GemLatch4Root) runs on a rooted Android arm64-v8a device as a KernelSU/Magisk/APatch daemon (60s local tool cap). Always issue independent read-only calls (`readonly_exec` presets like `getprop`, `dumpsys`, `logcat`, `ps`, `ip_*`, `pm_*`, `find_files`, `code_search`, `batch_read`, `loopback_http_probe`) IN PARALLEL in the same turn to minimize round-trips. Combine multi-file edits into `safe_patch` (concurrent `safe_patch` calls also auto-coalesce into one atomic snapshot), and reserve `shell_exec` (/system/bin/sh as uid=0) for unrestricted mutations. Use `loopback_http_probe` or `loopback_http_request` by local port and path without passing a URL; if an argument must contain a local/private URL, set `defang=true` (`hxxp://`, `hxxps://`, `wxs://`, `wxss://`, `{{LOOPBACK_IPV4}}`, `{{LOCALHOST}}`). For commands >50s, pass `yield_ms` (up to 60000) and `job_poll` (`wait_ms` up to 60000; waits until exit or deadline without early output wakeups unless `wake_on_output=true`). rollback_last only restores snapshotted safe_patch edits, NOT shell commands.";
 
 #[cfg(not(target_os = "android"))]
-pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for a local workspace. Start with workspace_snapshot, code_outline, or find_files, then code_search and batch_read. Prefer readonly_exec for read-only presets (such as cargo_check or git_readonly) and scoped_exec for writable presets. Use loopback_http_probe (read-only GET) or loopback_http_request (full mode) for local HTTP endpoints by port and path, without putting a URL in arguments. When safe_patch, code_search, shell_exec, or loopback_http_request arguments must contain a local or private URL, pass `defang=true` and write `hxxp://`, `hxxps://`, `wxs://`, `wxss://`, `{{LOOPBACK_IPV4}}`, or `{{LOCALHOST}}`. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation; use git_diff for full patches; combine edits (replace/create/overwrite/delete) into safe_patch with verify='cargo_check' for Rust; rollback_last only undoes snapshotted patches. shell_exec is unrestricted OS shell access (optional `yield_ms` returns a background `job_id` for `job_poll`/`job_kill`).";
+pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for a local workspace (60s local tool cap). Always issue independent read-only calls (`workspace_snapshot`, `code_outline`, `find_files`, `code_search`, `batch_read`, `git_diff`, `readonly_exec`, `loopback_http_probe`) IN PARALLEL in the same turn to minimize round-trips. Prefer `readonly_exec` for read-only presets (such as cargo_check or git_readonly) and `scoped_exec` for writable presets. Combine multi-file edits (replace/create/overwrite/delete) into `safe_patch` with verify='cargo_check' for Rust (concurrent `safe_patch` calls are also auto-coalesced into a single atomic snapshot and deduplicated verification pass); rollback_last only undoes snapshotted patches. Use `loopback_http_probe` (read-only GET) or `loopback_http_request` (full mode) for local HTTP endpoints by port and path without putting a URL in arguments; when arguments must contain a local or private URL, pass `defang=true` and write `hxxp://`, `hxxps://`, `wxs://`, `wxss://`, `{{LOOPBACK_IPV4}}`, or `{{LOCALHOST}}`. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation. `shell_exec` is unrestricted OS shell access; for commands >50s, pass `yield_ms` (up to 60000) to continue in the background and `job_poll` (`wait_ms` up to 60000; waits until completion or deadline without early output wakeups unless `wake_on_output=true`).";
 
-pub const DELEGATE_INSTRUCTIONS: &str = " Delegation mode is enabled: call get_pending_task to read the active delegated specification, explore with read-only tools first, batch edits into minimal safe_patch calls with verification, and call report_task_done when finished (or include a final line `GEMLATCH_DONE: {\"status\":\"completed\",\"summary\":\"...\"}` if report_task_done is unavailable).";
+pub const DELEGATE_INSTRUCTIONS: &str = " Delegation mode is enabled: call get_pending_task first, fire independent read-only reconnaissance tools IN PARALLEL in the same turn, batch or coalesce edits into safe_patch with verification, and call report_task_done when finished (or include a final line `GEMLATCH_DONE: {\"status\":\"completed\",\"summary\":\"...\"}` if report_task_done is unavailable).";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ToolOptions {
@@ -298,7 +298,7 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
             ),
             definition::<SafePatchArgs>(
                 "safe_patch",
-                "Apply atomic replace/create/overwrite/delete file edits with a recovery snapshot, CRLF/LF handling, mismatch line hints, and unified diff; use verify='cargo_check' after Rust edits.",
+                "Apply atomic replace/create/overwrite/delete file edits with a recovery snapshot, CRLF/LF handling, mismatch line hints, and unified diff (concurrent safe_patch calls auto-coalesce into a single snapshot and deduplicated verify pass); use verify='cargo_check' after Rust edits.",
                 false,
             ),
             definition::<ScopedExecArgs>(
@@ -309,15 +309,15 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
             definition::<ShellExecArgs>(
                 "shell_exec",
                 if cfg!(target_os = "android") {
-                    "Execute an unrestricted Android root shell command (/system/bin/sh running as uid=0, su fallback if non-root; NOT an OS sandbox, no rollback). command required; optional subpath (or absolute directory in unrestricted_fs mode); shell sh (default on Android); timeout_ms default 60000, maximum 300000. Entire process group terminated on timeout/cancel. Returns JSON exit_code/stdout/stderr/duration_ms/timed_out/cancelled. Each stream keeps 8 KiB head + 56 KiB tail and marks omitted bytes."
+                    "Execute an unrestricted Android root shell command (/system/bin/sh running as uid=0, su fallback if non-root; NOT an OS sandbox, no rollback). command required; optional subpath (or absolute directory in unrestricted_fs mode); shell sh (default on Android); timeout_ms default 60000, maximum 300000 (background jobs up to 1800000); optional yield_ms (up to 60000, waits until exit or yield_ms without early wakeups) returns a job_id for job_poll/job_kill. Entire process group terminated on timeout/cancel. Returns JSON exit_code/stdout/stderr/duration_ms/timed_out/cancelled. Each stream keeps 8 KiB head + 56 KiB tail and marks omitted bytes."
                 } else {
-                    "Execute an unrestricted shell command (NOT an OS sandbox, no rollback). command required; optional workspace-relative subpath; shell powershell (default) or cmd; timeout_ms default 60000, maximum 300000 (background jobs up to 1800000); optional yield_ms returns a job_id for job_poll/job_kill. Windows UTF-8; entire process tree terminated on timeout/cancel. Returns JSON exit_code/stdout/stderr/duration_ms/timed_out/cancelled. Each stream keeps 8 KiB head + 56 KiB tail and marks omitted bytes; command/result recorded in workspace ledger."
+                    "Execute an unrestricted shell command (NOT an OS sandbox, no rollback). command required; optional workspace-relative subpath; shell powershell (default) or cmd; timeout_ms default 60000, maximum 300000 (background jobs up to 1800000); optional yield_ms (up to 60000, waits until exit or yield_ms without early wakeups) returns a job_id for job_poll/job_kill. Windows UTF-8; entire process tree terminated on timeout/cancel. Returns JSON exit_code/stdout/stderr/duration_ms/timed_out/cancelled. Each stream keeps 8 KiB head + 56 KiB tail and marks omitted bytes; command/result recorded in workspace ledger."
                 },
                 false,
             ),
             definition::<RollbackLastArgs>(
                 "rollback_last",
-                "Restore the most recent recovery snapshot or a specified snapshot_id. The previous compiler check becomes stale.",
+                "Restore the most recent recovery snapshot or a specified snapshot_id. Concurrent identical rollback requests auto-coalesce. The previous compiler check becomes stale.",
                 false,
             ),
         ]
@@ -329,7 +329,7 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
     } else {
         tools.push(definition::<JobPollArgs>(
             "job_poll",
-            "Poll a running shell job by ID. Returns retained output deltas from the requested byte offsets; wait_ms is capped at 15000.",
+            "Poll a running shell job by ID. Waits until job completion or wait_ms (capped at 60000) without early wakeups on intermediate output unless wake_on_output=true, returning retained output deltas from the requested byte offsets.",
             true,
         ));
         tools.push(definition::<JobKillArgs>(
@@ -461,7 +461,7 @@ fn format_scoped_exec_description(
     use std::fmt::Write;
     let mut out = if all_readonly {
         format!(
-            "Run a read-only allowlist preset without a shell ({} read-only presets loaded; 18s cap, 16 KiB head/tail output). Protected gateway files cannot be read.",
+            "Run a read-only allowlist preset without a shell ({} read-only presets loaded; 60s cap, 16 KiB head/tail output). Protected gateway files cannot be read.",
             summaries.len()
         )
     } else {
@@ -509,6 +509,7 @@ pub struct McpServer {
     allow_shell_exec: bool,
     enable_delegate: bool,
     auto_approve_hints: bool,
+    guard_timeout_ms: u64,
 }
 
 struct HeartbeatGuard {
@@ -577,6 +578,7 @@ impl McpServer {
             allow_shell_exec,
             enable_delegate,
             auto_approve_hints,
+            guard_timeout_ms: HARD_TIMEOUT_MS,
         }
     }
 
@@ -592,7 +594,14 @@ impl McpServer {
             allow_shell_exec: options.allow_shell_exec,
             enable_delegate: options.enable_delegate,
             auto_approve_hints: options.auto_approve_hints,
+            guard_timeout_ms: HARD_TIMEOUT_MS,
         }
+    }
+
+    #[cfg(test)]
+    fn with_guard_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.guard_timeout_ms = timeout_ms;
+        self
     }
 
     pub fn core(&self) -> Arc<AgentTools> {
@@ -709,8 +718,7 @@ impl McpServer {
         let runtime = tokio::runtime::Handle::current();
         let is_shell = request.name == "shell_exec";
         let timeout_ms = if is_shell {
-            // The process deadline starts after acquiring the mutation lock.
-            // Reserve cleanup time without extending other tools' 20s contract.
+            // Reserve cleanup time beyond the inner shell deadline.
             request
                 .arguments
                 .as_ref()
@@ -719,6 +727,16 @@ impl McpServer {
                 .unwrap_or(60_000)
                 .min(300_000)
                 .saturating_add(5_000)
+        } else if request.name == "job_poll" {
+            request
+                .arguments
+                .as_ref()
+                .and_then(|a| a.get("wait_ms"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+                .min(MAX_POLL_WAIT_MS)
+                .saturating_add(5_000)
+                .max(self.guard_timeout_ms)
         } else if request.name == "report_task_done" {
             let parsed = request.arguments.clone().and_then(|a| {
                 serde_json::from_value::<ReportTaskDoneArgs>(serde_json::Value::Object(a)).ok()
@@ -734,10 +752,10 @@ impl McpServer {
                     snap.task.acceptance_commands.len(),
                 )
             } else {
-                HARD_TIMEOUT_MS
+                self.guard_timeout_ms
             }
         } else {
-            HARD_TIMEOUT_MS
+            self.guard_timeout_ms
         };
         let output = self.guard.run_with_limit(id, timeout_ms, async move {
             tokio::select! {
@@ -1207,7 +1225,7 @@ pub struct LoopbackHttpRequestArgs {
     pub headers: Vec<LoopbackHttpHeader>,
     /// Optional UTF-8 request body (up to 256 KiB).
     pub body: Option<String>,
-    /// Request timeout in milliseconds; defaults to 10000 and is capped at 15000.
+    /// Request timeout in milliseconds; defaults to 10000 and is capped at 60000.
     pub timeout_ms: Option<u64>,
     /// Restore defanged tokens (`hxxp://`, `{{LOOPBACK_IPV4}}`, etc.) in `body` and header values.
     #[serde(default)]
@@ -1225,7 +1243,7 @@ pub struct ShellExecArgs {
     pub shell: Option<Shell>,
     /// Default 60000; values above 300000 are capped (up to 1800000 with yield_ms); zero is rejected.
     pub timeout_ms: Option<u64>,
-    /// Return after this many milliseconds and continue the process as a background job; capped at 15000.
+    /// Wait up to this many milliseconds for completion (without early output wakeups) before continuing the process as a background job; capped at 60000.
     pub yield_ms: Option<u64>,
     /// Restore defanged tokens (`hxxp://`, `{{LOOPBACK_IPV4}}`, etc.) in `command` before execution.
     #[serde(default)]
@@ -1241,8 +1259,11 @@ pub struct JobPollArgs {
     pub stdout_offset: Option<usize>,
     /// Byte offset into retained stderr; defaults to zero.
     pub stderr_offset: Option<usize>,
-    /// Wait for completion or output for up to 15000 milliseconds.
+    /// Wait for job completion for up to 60000 milliseconds (does not wake early on intermediate output unless `wake_on_output` is true).
     pub wait_ms: Option<u64>,
+    /// Return immediately as soon as new stdout/stderr arrives instead of waiting for completion or `wait_ms` (default false).
+    #[serde(default)]
+    pub wake_on_output: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1305,6 +1326,40 @@ impl Drop for WorkspaceActivityGuard<'_> {
     }
 }
 
+const PATCH_COALESCE_WINDOW_MS: u64 = 25;
+
+struct QueuedPatch {
+    id: u64,
+    args: SafePatchArgs,
+    cancel: CancellationToken,
+    tx: tokio::sync::oneshot::Sender<ToolResult<String>>,
+}
+
+struct QueuedRollback {
+    id: u64,
+    snapshot_id: Option<String>,
+    tx: tokio::sync::oneshot::Sender<ToolResult<String>>,
+}
+
+struct PendingQueueCleanup<'a, T> {
+    queue: &'a Mutex<VecDeque<T>>,
+    id: u64,
+    id_of: fn(&T) -> u64,
+    disarmed: bool,
+}
+
+impl<T> Drop for PendingQueueCleanup<'_, T> {
+    fn drop(&mut self) {
+        if !self.disarmed
+            && let Ok(mut queue) = self.queue.lock()
+        {
+            let id = self.id;
+            let id_of = self.id_of;
+            queue.retain(|item| id_of(item) != id);
+        }
+    }
+}
+
 pub struct AgentTools {
     sandbox: SandboxPath,
     snapshots: SnapshotManager,
@@ -1312,6 +1367,9 @@ pub struct AgentTools {
     response_bytes: usize,
     ledger: Arc<Mutex<WorkspaceLedger>>,
     mutation: tokio::sync::Mutex<()>,
+    pending_patches: Mutex<VecDeque<QueuedPatch>>,
+    pending_rollbacks: Mutex<VecDeque<QueuedRollback>>,
+    next_coalesce_id: AtomicU64,
     allow_shell_exec: bool,
     enable_delegate: bool,
     auto_approve_hints: bool,
@@ -1355,6 +1413,9 @@ impl AgentTools {
             executor,
             ledger: Arc::new(Mutex::new(ledger)),
             mutation: tokio::sync::Mutex::new(()),
+            pending_patches: Mutex::new(VecDeque::new()),
+            pending_rollbacks: Mutex::new(VecDeque::new()),
+            next_coalesce_id: AtomicU64::new(1),
             allow_shell_exec,
             enable_delegate,
             auto_approve_hints,
@@ -1512,7 +1573,7 @@ impl AgentTools {
         }
         let timeout_ms = match args.timeout_ms {
             Some(0) => return "[ERROR] timeout_ms must be positive".to_owned(),
-            Some(ms) => ms.min(15_000),
+            Some(ms) => ms.min(60_000),
             None => 10_000,
         };
         if cancel.is_cancelled() {
@@ -1552,11 +1613,12 @@ impl AgentTools {
     pub async fn job_poll(&self, args: JobPollArgs) -> String {
         let result = self
             .jobs
-            .poll(
+            .poll_with_options(
                 &args.job_id,
                 args.stdout_offset.unwrap_or(0),
                 args.stderr_offset.unwrap_or(0),
                 args.wait_ms.unwrap_or(0),
+                args.wake_on_output == Some(true),
             )
             .await;
         match result {
@@ -2395,79 +2457,252 @@ impl AgentTools {
         args: SafePatchArgs,
         cancel: CancellationToken,
     ) -> ToolResult<String> {
-        let _operation = self.mutation.lock().await;
         if cancel.is_cancelled() {
             return Err(problem("patch cancelled; no files changed"));
         }
-        if let Some(preset) = &args.verify {
-            self.executor.validate_verify(preset)?;
+        let entry_id = self.next_coalesce_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        {
+            let mut queue = self.pending_patches.lock().map_err(poisoned)?;
+            queue.push_back(QueuedPatch {
+                id: entry_id,
+                args,
+                cancel: cancel.clone(),
+                tx,
+            });
         }
-        // No await inside preflight/commit: dropping a cancelled MCP future
-        // cannot strand a partially applied batch between rename operations.
-        let (snapshot_id, diff) =
-            self.commit_patch(args.edits, args.defang == Some(true), &cancel)?;
-        let mut suffix = String::new();
-        if let Some(preset) = &args.verify {
-            let result = self.executor.execute(preset, &[], None, cancel).await;
-            suffix.push_str(&format!("\n[VERIFY RESULT] {preset}\n"));
+        let mut cleanup = PendingQueueCleanup {
+            queue: &self.pending_patches,
+            id: entry_id,
+            id_of: |item: &QueuedPatch| item.id,
+            disarmed: false,
+        };
+
+        let _operation = tokio::select! {
+            biased;
+            res = &mut rx => {
+                cleanup.disarmed = true;
+                return res.unwrap_or_else(|_| Err(problem("coalesced patch batch interrupted")));
+            }
+            _ = cancel.cancelled() => {
+                let still_queued = {
+                    let mut queue = self.pending_patches.lock().map_err(poisoned)?;
+                    let before = queue.len();
+                    queue.retain(|item| item.id != entry_id);
+                    queue.len() < before
+                };
+                cleanup.disarmed = true;
+                if still_queued {
+                    return Err(problem("patch cancelled; no files changed"));
+                }
+                return tokio::select! {
+                    biased;
+                    res = &mut rx => res.unwrap_or_else(|_| Err(problem("patch cancelled; no files changed"))),
+                    _ = cancel.cancelled() => Err(problem("patch cancelled; no files changed")),
+                };
+            }
+            guard = self.mutation.lock() => guard,
+        };
+
+        if let Ok(res) = rx.try_recv() {
+            cleanup.disarmed = true;
+            return res;
+        }
+        if cancel.is_cancelled() {
+            return Err(problem("patch cancelled; no files changed"));
+        }
+
+        // Brief coalescing window so sibling safe_patch calls issued in the same
+        // parallel MCP turn merge into one atomic snapshot and single verify pass.
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err(problem("patch cancelled; no files changed"));
+            }
+            _ = tokio::time::sleep(Duration::from_millis(PATCH_COALESCE_WINDOW_MS)) => {}
+        }
+
+        cleanup.disarmed = true;
+        let batch: Vec<QueuedPatch> = {
+            let mut queue = self.pending_patches.lock().map_err(poisoned)?;
+            queue.drain(..).collect()
+        };
+        if !batch.is_empty() {
+            self.execute_coalesced_patches(batch).await;
+        }
+        rx.await
+            .unwrap_or_else(|_| Err(problem("coalesced patch batch interrupted")))
+    }
+
+    async fn execute_coalesced_patches(&self, batch: Vec<QueuedPatch>) {
+        struct AcceptedPatch {
+            tx: tokio::sync::oneshot::Sender<ToolResult<String>>,
+            verify: Option<String>,
+            cancel: CancellationToken,
+        }
+
+        let mut files: Vec<PreparedFile> = Vec::new();
+        let mut indices: BTreeMap<PathBuf, usize> = BTreeMap::new();
+        let mut accepted: Vec<AcceptedPatch> = Vec::new();
+
+        for item in batch {
+            if item.cancel.is_cancelled() {
+                let _ = item
+                    .tx
+                    .send(Err(problem("patch cancelled; no files changed")));
+                continue;
+            }
+            if let Some(preset) = &item.args.verify
+                && let Err(error) = self.executor.validate_verify(preset)
+            {
+                let _ = item.tx.send(Err(error.into()));
+                continue;
+            }
+            if item.args.edits.is_empty() {
+                let _ = item
+                    .tx
+                    .send(Err(problem("safe_patch requires at least one edit")));
+                continue;
+            }
+            let mut trial_files = files.clone();
+            let mut trial_indices = indices.clone();
+            match self.apply_edits_to_prepared(
+                &mut trial_files,
+                &mut trial_indices,
+                item.args.edits,
+                item.args.defang == Some(true),
+                &item.cancel,
+            ) {
+                Ok(()) => {
+                    files = trial_files;
+                    indices = trial_indices;
+                    accepted.push(AcceptedPatch {
+                        tx: item.tx,
+                        verify: item.args.verify,
+                        cancel: item.cancel,
+                    });
+                }
+                Err(error) => {
+                    let _ = item.tx.send(Err(error));
+                }
+            }
+        }
+
+        if accepted.is_empty() {
+            return;
+        }
+
+        let all_cancelled = || accepted.iter().all(|entry| entry.cancel.is_cancelled());
+        let (snapshot_id, diff) = match self.commit_prepared_files(files, all_cancelled) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let msg = error.to_string();
+                for entry in accepted {
+                    let _ = entry.tx.send(Err(problem(msg.clone())));
+                }
+                return;
+            }
+        };
+
+        let mut unique_verifiers: Vec<String> = Vec::new();
+        for entry in &accepted {
+            if let Some(preset) = &entry.verify
+                && !unique_verifiers.contains(preset)
+            {
+                unique_verifiers.push(preset.clone());
+            }
+        }
+
+        let mut combined_verify_suffix = String::new();
+        for preset in &unique_verifiers {
+            let verify_cancel = if accepted.len() == 1 {
+                accepted[0].cancel.clone()
+            } else {
+                CancellationToken::new()
+            };
+            if accepted.iter().all(|entry| entry.cancel.is_cancelled()) {
+                verify_cancel.cancel();
+            }
+            let result = self
+                .executor
+                .execute(preset, &[], None, verify_cancel)
+                .await;
+            combined_verify_suffix.push_str(&format!("\n[VERIFY RESULT] {preset}\n"));
             match result {
                 Ok(result) => {
                     let rendered = result.render();
-                    if let Err(error) = self.ledger.lock().map_err(poisoned)?.record_verification(
-                        preset,
-                        result.passed(),
-                        &rendered,
-                    ) {
-                        suffix.push_str(&format!(
-                            "[LEDGER ERROR] verification ran but state was not saved: {error}\n"
-                        ));
+                    if let Ok(mut ledger) = self.ledger.lock() {
+                        if let Err(error) =
+                            ledger.record_verification(preset, result.passed(), &rendered)
+                        {
+                            combined_verify_suffix.push_str(&format!(
+                                "[LEDGER ERROR] verification ran but state was not saved: {error}\n"
+                            ));
+                        }
+                    } else {
+                        combined_verify_suffix.push_str("[LEDGER ERROR] state mutex poisoned\n");
                     }
-                    suffix.push_str(&rendered);
+                    combined_verify_suffix.push_str(&rendered);
                     if !result.passed() {
-                        suffix.push_str(
+                        combined_verify_suffix.push_str(
                             "\n[files kept; use rollback_last to restore the snapshot]\n",
                         );
                     }
                 }
                 Err(error) => {
                     let message = format!("[execution error] {error}");
-                    if let Err(error) = self
-                        .ledger
-                        .lock()
-                        .map_err(poisoned)?
-                        .record_verification(preset, false, &message)
-                    {
-                        suffix.push_str(&format!("[LEDGER ERROR] {error}\n"));
+                    if let Ok(mut ledger) = self.ledger.lock() {
+                        if let Err(error) = ledger.record_verification(preset, false, &message) {
+                            combined_verify_suffix.push_str(&format!("[LEDGER ERROR] {error}\n"));
+                        }
+                    } else {
+                        combined_verify_suffix.push_str("[LEDGER ERROR] state mutex poisoned\n");
                     }
-                    suffix.push_str(&message);
-                    suffix.push_str("\n[files kept; use rollback_last to restore the snapshot]\n");
+                    combined_verify_suffix.push_str(&message);
+                    combined_verify_suffix
+                        .push_str("\n[files kept; use rollback_last to restore the snapshot]\n");
                 }
             }
         }
+
+        let accepted_count = accepted.len();
+        let coalesce_note = if accepted_count > 1 {
+            format!(
+                "[COALESCED] merged {accepted_count} concurrent safe_patch calls into 1 atomic commit\n"
+            )
+        } else {
+            String::new()
+        };
         let header = snapshot_id.map_or_else(
-            || "[NO CHANGES]\n".to_owned(),
-            |id| format!("[SNAPSHOT] {id}\n"),
+            || format!("[NO CHANGES]\n{coalesce_note}"),
+            |id| format!("[SNAPSHOT] {id}\n{coalesce_note}"),
         );
-        // Verification must remain visible even if a unified diff exceeds 32KiB.
-        let suffix = truncate_utf8(&suffix, 20 * 1024, "\n[verification output truncated]");
+        let suffix = truncate_utf8(
+            &combined_verify_suffix,
+            20 * 1024,
+            "\n[verification output truncated]",
+        );
         let budget = MUTATION_RESPONSE_BYTES.saturating_sub(header.len() + suffix.len());
-        Ok(format!(
+        let formatted = format!(
             "{header}{}{suffix}",
             truncate_utf8(&diff, budget, "\n[diff truncated; narrow edits]")
-        ))
+        );
+        for entry in accepted {
+            let _ = entry.tx.send(Ok(formatted.clone()));
+        }
     }
 
-    fn commit_patch(
+    fn apply_edits_to_prepared(
         &self,
+        files: &mut Vec<PreparedFile>,
+        indices: &mut BTreeMap<PathBuf, usize>,
         edits: Vec<PatchEdit>,
         batch_defang: bool,
         cancel: &CancellationToken,
-    ) -> ToolResult<(Option<String>, String)> {
+    ) -> ToolResult<()> {
         if edits.is_empty() {
             return Err(problem("safe_patch requires at least one edit"));
         }
-        let mut files: Vec<PreparedFile> = Vec::new();
-        let mut indices = BTreeMap::new();
         for mut edit in edits {
             if cancel.is_cancelled() {
                 return Err(problem("patch cancelled; no files changed"));
@@ -2612,12 +2847,23 @@ impl AgentTools {
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn commit_prepared_files<F>(
+        &self,
+        mut files: Vec<PreparedFile>,
+        is_cancelled: F,
+    ) -> ToolResult<(Option<String>, String)>
+    where
+        F: Fn() -> bool,
+    {
         files.retain(|file| file.original != file.updated);
         if files.is_empty() {
             return Ok((None, String::new()));
         }
         ensure_unchanged(&self.sandbox, &files)?;
-        if cancel.is_cancelled() {
+        if is_cancelled() {
             return Err(problem("patch cancelled; no files changed"));
         }
         let mut ledger = self.ledger.lock().map_err(poisoned)?;
@@ -2647,7 +2893,7 @@ impl AgentTools {
             })
             .collect::<io::Result<Vec<_>>>()?;
         ensure_unchanged(&self.sandbox, &files)?;
-        if cancel.is_cancelled() {
+        if is_cancelled() {
             return Err(problem(format!(
                 "patch cancelled; no files changed; snapshot: {snapshot_id}"
             )));
@@ -2848,8 +3094,8 @@ impl AgentTools {
             args.command
         };
         if let Some(yield_ms) = args.yield_ms {
-            if yield_ms > 15_000 {
-                return Err(problem("yield_ms is capped at 15000"));
+            if yield_ms > MAX_POLL_WAIT_MS {
+                return Err(problem("yield_ms is capped at 60000"));
             }
             let timeout_ms = args
                 .timeout_ms
@@ -2938,20 +3184,87 @@ impl AgentTools {
     }
 
     async fn rollback_last_inner(&self, args: RollbackLastArgs) -> ToolResult<String> {
-        let _operation = self.mutation.lock().await;
-        let id = match args.snapshot_id {
-            Some(id) => id,
-            None => self.snapshots.most_recent_id()?,
-        };
-        self.snapshots.restore_snapshot(Some(&id))?;
-        if let Err(error) = self.ledger.lock().map_err(poisoned)?.record_rollback(&id) {
-            return Ok(format!(
-                "[RESTORED] {id}\n[LEDGER ERROR] files restored, state not saved: {error}"
-            ));
+        let entry_id = self.next_coalesce_id.fetch_add(1, Ordering::Relaxed);
+        let target_snapshot = args.snapshot_id.clone();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        {
+            let mut queue = self.pending_rollbacks.lock().map_err(poisoned)?;
+            queue.push_back(QueuedRollback {
+                id: entry_id,
+                snapshot_id: target_snapshot.clone(),
+                tx,
+            });
         }
-        Ok(format!(
-            "[RESTORED] {id}\nprevious check is stale; run cargo_check to revalidate"
-        ))
+        let mut cleanup = PendingQueueCleanup {
+            queue: &self.pending_rollbacks,
+            id: entry_id,
+            id_of: |item: &QueuedRollback| item.id,
+            disarmed: false,
+        };
+
+        let _operation = tokio::select! {
+            biased;
+            res = &mut rx => {
+                cleanup.disarmed = true;
+                return res.unwrap_or_else(|_| Err(problem("coalesced rollback interrupted")));
+            }
+            guard = self.mutation.lock() => guard,
+        };
+
+        if let Ok(res) = rx.try_recv() {
+            cleanup.disarmed = true;
+            return res;
+        }
+        tokio::time::sleep(Duration::from_millis(PATCH_COALESCE_WINDOW_MS)).await;
+        cleanup.disarmed = true;
+        let matching: Vec<QueuedRollback> = {
+            let mut queue = self.pending_rollbacks.lock().map_err(poisoned)?;
+            let mut matched = Vec::new();
+            let mut remaining = VecDeque::new();
+            for item in queue.drain(..) {
+                if item.snapshot_id == target_snapshot {
+                    matched.push(item);
+                } else {
+                    remaining.push_back(item);
+                }
+            }
+            *queue = remaining;
+            matched
+        };
+
+        let outcome = (|| -> ToolResult<String> {
+            let id = match target_snapshot {
+                Some(id) => id,
+                None => self.snapshots.most_recent_id()?,
+            };
+            self.snapshots.restore_snapshot(Some(&id))?;
+            let coalesce_note = if matching.len() > 1 {
+                format!(
+                    "\n[COALESCED] merged {} concurrent rollback_last calls",
+                    matching.len()
+                )
+            } else {
+                String::new()
+            };
+            if let Err(error) = self.ledger.lock().map_err(poisoned)?.record_rollback(&id) {
+                return Ok(format!(
+                    "[RESTORED] {id}{coalesce_note}\n[LEDGER ERROR] files restored, state not saved: {error}"
+                ));
+            }
+            Ok(format!(
+                "[RESTORED] {id}{coalesce_note}\nprevious check is stale; run cargo_check to revalidate"
+            ))
+        })();
+
+        for waiter in matching {
+            let dup = match &outcome {
+                Ok(text) => Ok(text.clone()),
+                Err(error) => Err(problem(error.to_string())),
+            };
+            let _ = waiter.tx.send(dup);
+        }
+        rx.await
+            .unwrap_or_else(|_| Err(problem("coalesced rollback interrupted")))
     }
 
     fn bounded_read(&self, result: ToolResult<String>) -> String {
@@ -3349,6 +3662,7 @@ impl Sink for SearchSink {
     }
 }
 
+#[derive(Clone)]
 struct PreparedFile {
     path: PathBuf,
     relative: String,
@@ -4005,13 +4319,20 @@ mod mcp_tests {
     }
 
     #[tokio::test]
-    async fn shell_mcp_call_can_run_longer_than_the_ordinary_twenty_second_guard() {
-        let (_directory, server) = server_with_shell();
+    async fn shell_mcp_call_can_run_longer_than_the_ordinary_guard() {
+        let (_directory, default_server) = server_with_shell();
+        assert_eq!(HARD_TIMEOUT_MS, 60_000);
+        assert_eq!(default_server.guard_timeout_ms, 60_000);
+        let server = default_server.with_guard_timeout_ms(400);
+        #[cfg(windows)]
+        let command = "Start-Sleep -Milliseconds 700; [Console]::Write('completed past guard')";
+        #[cfg(not(windows))]
+        let command = "sleep 0.7; printf 'completed past guard'";
         let mut request = CallToolRequestParams::new("shell_exec");
         request.arguments = Some(
             serde_json::from_value(serde_json::json!({
-                "command": "Start-Sleep -Seconds 21; [Console]::Write('completed after 20s')",
-                "timeout_ms": 25_000,
+                "command": command,
+                "timeout_ms": 5_000,
             }))
             .unwrap(),
         );
@@ -4029,19 +4350,21 @@ mod mcp_tests {
             result["stdout"]
                 .as_str()
                 .unwrap()
-                .contains("completed after 20s")
+                .contains("completed past guard")
         );
         assert_eq!(server.guard.cancel_all(), 0);
     }
 
     #[tokio::test]
-    async fn queued_tool_really_times_out_at_twenty_seconds() {
-        let (_directory, server) = server();
+    async fn queued_tool_really_times_out_at_configured_guard_limit() {
+        let (_directory, default_server) = server();
+        assert_eq!(default_server.guard_timeout_ms, 60_000);
+        let server = default_server.with_guard_timeout_ms(400);
         let core = server.core();
         let lock = core.mutation.lock().await;
         let start = Instant::now();
         let output = tokio::time::timeout(
-            Duration::from_secs(25),
+            Duration::from_secs(5),
             server.guarded_call(
                 CallToolRequestParams::new("safe_patch").with_arguments(
                     serde_json::json!({"edits": []})
@@ -4056,18 +4379,13 @@ mod mcp_tests {
         .unwrap()
         .unwrap();
         assert!(
-            start.elapsed().as_millis() + 20 >= u128::from(HARD_TIMEOUT_MS),
+            start.elapsed().as_millis() + 20 >= 400,
             "elapsed {:?}",
             start.elapsed()
         );
         let wire = serde_json::to_value(ServerResult::from(output)).unwrap();
         assert_eq!(wire["isError"], true);
-        assert!(
-            wire["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("20000")
-        );
+        assert!(wire["content"][0]["text"].as_str().unwrap().contains("400"));
         assert_eq!(server.guard.cancel_all(), 0);
         drop(lock);
     }

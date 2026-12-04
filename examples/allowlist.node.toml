@@ -26,7 +26,7 @@
 # allow_extra_args = true
 # allowed_arg_pattern = "^[a-zA-Z0-9_./\\-]+$"
 
-max_timeout_ms = 18000
+max_timeout_ms = 60000
 max_response_bytes = 98304
 allow_shell_exec = false
 enable_delegate = false

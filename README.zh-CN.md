@@ -165,10 +165,10 @@ flowchart TD
 | `batch_read` | `readOnlyHint: true` | 单次批量读取最多 8 个文件的 1-based 指定行区间（附 `L{n}:` 行号与总行数），默认 96 KiB，完整行截断，尾部 JSON 列出所有未完成文件的精确续读区间。 |
 | `git_diff` | `readOnlyHint: true` | 按 `paths` 获取完整统一 diff，支持 `staged`、`base_ref`、`context_lines`、`subpath`、`max_bytes`（默认 96 KiB）；字面量路径校验、禁用外部 diff/textconv、超长时附文件与 hunk 位置。未跟踪文件不在 diff 中，会附查看提示。 |
 | `loopback_http_probe` | `readOnlyHint: true` | 仅收 TCP 端口和站点相对路径，固定向本机 `127.0.0.1` 发送 `GET`；5 秒超时、响应体上限 16 KiB。不接受 URL 或主机名。 |
-| `safe_patch` | `destructiveHint: true` | 快照保护的多文件 replace/create/overwrite/delete，支持回滚、LF/CRLF、Base64 文本输入、匹配失败行提示与变更摘要；传入 `verify="cargo_check"`（或 `"git_readonly"`）可在同一次调用内完成验证。 |
+| `safe_patch` | `destructiveHint: true` | 快照保护的多文件 replace/create/overwrite/delete，支持回滚、LF/CRLF、Base64 文本输入、匹配失败行提示、变更摘要，以及同轮并发 `safe_patch` 自动合并为单快照与去重验证；传入 `verify="cargo_check"`（或 `"git_readonly"`）可在同一次调用内完成验证。 |
 | `readonly_exec` | `readOnlyHint: true` | schema enum 只列当前只读 preset，执行时再次校验只读属性。 |
-| `scoped_exec` | 动态 `readOnlyHint` / `destructiveHint` | 查表匹配 `allowlist.toml` 白名单预设，直接传参无 Shell；18 秒硬超时。工具描述与 schema enum 会列出当前配置的预设名称；全部预设均为只读时会标记为只读。默认附带 `cargo_check` / `cargo_test` / `git_readonly`，可写预设需自行启用，详见[命令白名单](#命令白名单allowlisttoml)。 |
-| `job_poll` | `readOnlyHint: true` | **仅完整模式**。按字节偏移增量读取后台任务 stdout/stderr，最长等待 15 秒。 |
+| `scoped_exec` | 动态 `readOnlyHint` / `destructiveHint` | 查表匹配 `allowlist.toml` 白名单预设，直接传参无 Shell；60 秒硬超时。工具描述与 schema enum 会列出当前配置的预设名称；全部预设均为只读时会标记为只读。默认附带 `cargo_check` / `cargo_test` / `git_readonly`，可写预设需自行启用，详见[命令白名单](#命令白名单allowlisttoml)。 |
+| `job_poll` | `readOnlyHint: true` | **仅完整模式**。按字节偏移增量读取后台任务 stdout/stderr，最长等待 60 秒且默认防早醒（仅退出或到期返回，传 `wake_on_output=true` 可流式立即唤醒）。 |
 | `job_kill` | `destructiveHint: true` | **仅完整模式**。取消后台任务及受监督的进程树。 |
 | `loopback_http_request` | `destructiveHint: true` | **仅完整模式**。通过本机 TCP 端口与路径发送受控 HTTP 请求，封锁网关控制端点及自身监听端口。 |
 | `rollback_last` | `destructiveHint: true` | 从 `.mcp-trash/` 恢复最新或指定 `snapshot_id` 的文件快照（包含删除该次补丁新建的文件；自由模式下支持跨目录快照还原并校验模式与保护路径）。 |
@@ -387,7 +387,7 @@ GemLatch **不限于 Rust 项目**——可通过 `--allowlist`（置于 `--root
 `--allowlist` 指定的 TOML 顶层支持：
 
 ```toml
-max_timeout_ms = 18000        # 仅 scoped_exec，原有 18 秒硬上限不变
+max_timeout_ms = 60000        # scoped_exec / readonly_exec，60 秒硬上限
 max_response_bytes = 98304    # 可省略；只读工具默认 96 KiB，可调低或调高
 allow_shell_exec = false      # 默认关闭；改为 true 或加 --enable-shell-exec 开放 shell_exec
 enable_delegate = false       # 默认关闭；改为 true 或加 --enable-delegate 开放委派任务总线与 2 个委派工具
@@ -414,7 +414,7 @@ auto_approve_hints = true     # 默认开启免弹窗审批注解；改为 false
 {"command":"cargo test --workspace","subpath":"backend","shell":"powershell","timeout_ms":120000}
 ```
 
-`command` 必填；`subpath` 默认 `.`，须是工作区内的相对目录（拒绝 `..` 与符号链接逃逸）；`shell` 为 `powershell`（默认）或 `cmd`；`timeout_ms` 默认 `60000`，大于 `300000` 时封顶，`0` 拒绝。Windows 优先使用 `pwsh`，否则回退 Windows PowerShell；以无配置文件、非交互模式启动，静默进度信息、设置 UTF-8 默认编码并加宽控制台缓冲区以减少表格截断。非 Windows 的 `powershell` 需要安装 `pwsh`，`cmd` 不受支持。普通工具保留 20 秒请求熔断，Shell 使用自身超时加 5 秒清理余量。
+`command` 必填；`subpath` 默认 `.`，须是工作区内的相对目录（拒绝 `..` 与符号链接逃逸）；`shell` 为 `powershell`（默认）或 `cmd`；`timeout_ms` 默认 `60000`，大于 `300000` 时封顶，`0` 拒绝。Windows 优先使用 `pwsh`，否则回退 Windows PowerShell；以无配置文件、非交互模式启动，静默进度信息、设置 UTF-8 默认编码并加宽控制台缓冲区以减少表格截断。非 Windows 的 `powershell` 需要安装 `pwsh`，`cmd` 不受支持。普通工具使用 60 秒请求熔断，Shell 使用自身超时加 5 秒清理余量。
 
 返回 JSON：`exit_code`（被终止时可为 `null`）、`stdout`、`stderr`、`duration_ms`、`timed_out`、`cancelled` 与各流的截断/总字节/省略字节信息。每个输出流保留原始前 8 KiB + 后 56 KiB（64 KiB 原始字节，另加少量省略标记），避免丢失编译失败尾部；UTF-8 边界处不会留下破损字符。Windows Job Object / Unix 进程组在超时、取消或调用被丢弃时清理整个进程树；管道读取也受同一超时约束。Windows 为保证 CMD 编码保留控制台，因此无父控制台时系统可能创建窗口。
 

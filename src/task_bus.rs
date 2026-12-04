@@ -102,16 +102,16 @@ impl TaskTemplate {
     pub fn instructions(self) -> &'static str {
         match self {
             Self::Recon => {
-                "TEMPLATE [recon]: Strictly read-only (do NOT write files or run mutating commands; avoid Allow prompts). Return exact file_path:line_number references, key symbol signatures, call chains, and risk points."
+                "TEMPLATE [recon]: Strictly read-only (do NOT write files or run mutating commands). Issue independent read-only calls (`workspace_snapshot`, `code_outline`, `find_files`, `code_search`, `batch_read`, `git_diff`, `readonly_exec`) IN PARALLEL in the same turn to minimize steps. Return exact file_path:line_number references, key symbol signatures, call chains, and risk points."
             }
             Self::Build => {
-                "TEMPLATE [build]: Read all relevant files first, then batch edits into minimal (1-2) multi-file safe_patch calls. Stay strictly within directory boundaries; do NOT run git commit/push. Ensure acceptance commands pass before submitting and populate risk_points."
+                "TEMPLATE [build]: Issue independent read-only inspections IN PARALLEL first, then batch multi-file edits into `safe_patch` (concurrent `safe_patch` calls also auto-coalesce into one atomic snapshot and deduplicated verify pass). Stay strictly within directory boundaries; do NOT run git commit/push. Ensure acceptance commands pass before submitting and populate risk_points."
             }
             Self::Test => {
-                "TEMPLATE [test]: Focus on test coverage, edge cases, and deterministic tests. Batch test file writes; do NOT weaken assertions or alter unrelated production logic."
+                "TEMPLATE [test]: Read target modules IN PARALLEL, then focus on test coverage, edge cases, and deterministic tests. Batch or coalesce test file writes via `safe_patch`; do NOT weaken assertions or alter unrelated production logic."
             }
             Self::Review => {
-                "TEMPLATE [review]: Strictly read-only review using git_diff/batch_read/code_search. Categorize findings as BLOCKER / WARNING / NIT and conclude with APPROVE or CHANGES_REQUESTED."
+                "TEMPLATE [review]: Strictly read-only review — fire `git_diff`, `batch_read`, and `code_search` IN PARALLEL in the same turn. Categorize findings as BLOCKER / WARNING / NIT and conclude with APPROVE or CHANGES_REQUESTED."
             }
         }
     }

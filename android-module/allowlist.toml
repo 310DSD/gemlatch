@@ -1,5 +1,5 @@
 # GemLatch4Root Android allowlist (v2-readonly-rich)
-max_timeout_ms = 18000
+max_timeout_ms = 60000
 # Read-only tool response budget (bytes); scoped_exec caps per-call output at 16 KiB head/tail,
 # and shell_exec caps at 64 KiB per stream.
 max_response_bytes = 98304

@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use crate::process::{CaptureMode, run_with_capture};
 use crate::sandbox::{SandboxError, SandboxPath, strip_verbatim_prefix};
 
-pub const MAX_EXEC_TIMEOUT_MS: u64 = 18_000;
+pub const MAX_EXEC_TIMEOUT_MS: u64 = 60_000;
 const HEAD_BYTES: usize = 4096;
 const TAIL_BYTES: usize = 12 * 1024;
 
@@ -921,7 +921,7 @@ mod tests {
     fn writable_development_presets_keep_subcommand_and_verifier_boundaries() {
         let (_temp, root, path) = config(include_str!("../examples/allowlist.writable.toml"));
         let executor = AllowlistExecutor::load(&root, path).unwrap();
-        assert_eq!(executor.max_timeout_ms, 18_000);
+        assert_eq!(executor.max_timeout_ms, 60_000);
         for (name, defaults) in [
             ("cargo_any", vec!["check", "--message-format=short"]),
             ("git_any", vec!["status", "--short"]),
@@ -1090,12 +1090,12 @@ mod tests {
     }
 
     #[test]
-    fn config_cannot_raise_the_18_second_hard_limit() {
+    fn config_cannot_raise_the_60_second_hard_limit() {
         let (_temp, root, path) = config(
-            "max_timeout_ms=60000\n[presets.version]\nprogram='rustc'\nfixed_args=['--version']\n",
+            "max_timeout_ms=120000\n[presets.version]\nprogram='rustc'\nfixed_args=['--version']\n",
         );
         let executor = AllowlistExecutor::load(&root, path).unwrap();
-        assert_eq!(executor.max_timeout_ms, 18_000);
+        assert_eq!(executor.max_timeout_ms, 60_000);
     }
 
     #[test]

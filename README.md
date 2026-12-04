@@ -165,10 +165,10 @@ On `initialize`, the server automatically injects `SERVER_INSTRUCTIONS` into the
 | `batch_read` | `readOnlyHint: true` | Reads up to 8 file fragments with 1-based inclusive `[start_line, end_line]` ranges (`L{n}:` prefixes and total line count), default cap `96 KiB`; truncates at complete lines with JSON continuation ranges for every unfinished file. |
 | `git_diff` | `readOnlyHint: true` | Unified diffs for literal workspace `paths`, optional `staged`, `base_ref`, `context_lines`, `subpath`, `max_bytes` (default 96 KiB). Disables external diff/textconv; reports truncated file/hunk location and an untracked-file notice. |
 | `loopback_http_probe` | `readOnlyHint: true` | Sends a fixed `GET` to `127.0.0.1` using only a TCP port and origin-relative path; 5s timeout and 16 KiB body cap. No URL or hostname is accepted. |
-| `safe_patch` | `destructiveHint: true` | Snapshot-backed multi-file replace/create/overwrite/delete with rollback, LF/CRLF handling, Base64 text input, mismatch line hints, and a change summary. Optional `verify` runs any `read_only = true` preset (e.g., `"cargo_check"`, `"ruff_check"`, `"tsc_check"`, `"go_vet"`, `"git_readonly"`) in the same turn. |
+| `safe_patch` | `destructiveHint: true` | Snapshot-backed multi-file replace/create/overwrite/delete with rollback, LF/CRLF handling, Base64 text input, mismatch line hints, change summary, and automatic coalescing of concurrent calls into one atomic snapshot & deduplicated verify pass. Optional `verify` runs any `read_only = true` preset (e.g., `"cargo_check"`, `"ruff_check"`, `"tsc_check"`, `"go_vet"`, `"git_readonly"`). |
 | `readonly_exec` | `readOnlyHint: true` | Lists only configured read-only presets in its schema enum and validates that constraint again at execution. |
-| `scoped_exec` | dynamic read-only annotation | Executes a preset from `allowlist.toml` directly without a shell; rejects disallowed subcommands/metacharacters; 18s timeout. Lists configured preset names in its description and schema enum; the annotation reflects whether every configured preset is read-only. Ships with `cargo_check`, `cargo_test`, `git_readonly`; multi-language and writable presets are opt-in — see [Configuration](#configuration-allowlisttoml). |
-| `job_poll` | `readOnlyHint: true` | **Full mode only.** Reads incremental stdout/stderr by byte offsets; up to 15s long poll. |
+| `scoped_exec` | dynamic read-only annotation | Executes a preset from `allowlist.toml` directly without a shell; rejects disallowed subcommands/metacharacters; 60s timeout. Lists configured preset names in its description and schema enum; the annotation reflects whether every configured preset is read-only. Ships with `cargo_check`, `cargo_test`, `git_readonly`; multi-language and writable presets are opt-in — see [Configuration](#configuration-allowlisttoml). |
+| `job_poll` | `readOnlyHint: true` | **Full mode only.** Reads incremental stdout/stderr by byte offsets; up to 60s wait without early intermediate-output wakeups unless `wake_on_output=true`. |
 | `job_kill` | `destructiveHint: true` | **Full mode only.** Cancels the supervised process tree for a background job. |
 | `loopback_http_request` | `destructiveHint: true` | **Full mode only.** Controlled HTTP methods, headers and body to a local TCP port + path; rejects GemLatch control paths and its own listener port. |
 | `rollback_last` | `destructiveHint: true` | Atomically restores the latest or specified `snapshot_id` from `.mcp-trash/`, including deleting files newly created in that snapshot (supports cross-directory rollback in unrestricted mode with protected-path checks). |
@@ -387,7 +387,7 @@ The top-level `allow_shell_exec` switch (default `false`) controls whether `shel
 Top-level settings in the TOML selected by `--allowlist`:
 
 ```toml
-max_timeout_ms = 18000        # scoped_exec only; existing 18s hard cap unchanged
+max_timeout_ms = 60000        # scoped_exec / readonly_exec; 60s hard cap
 max_response_bytes = 98304    # optional; read-only default 96 KiB, adjustable up/down
 allow_shell_exec = false      # default off; set true or use --enable-shell-exec to expose shell_exec
 enable_delegate = false       # default off; set true or use --enable-delegate to expose local task bus & delegate tools
@@ -413,7 +413,7 @@ This read-only tool accepts only `port` and an origin-relative `path` (for examp
 {"command":"cargo test --workspace","subpath":"backend","shell":"powershell","timeout_ms":120000}
 ```
 
-`command` is required; `subpath` defaults to `.` and must be a workspace-relative directory without traversal or symlink escape. `shell` is `powershell` (default) or `cmd`. `timeout_ms` defaults to `60000`, is capped at `300000`, and rejects zero. Windows prefers `pwsh` and falls back to Windows PowerShell; it starts without profiles in noninteractive mode, suppresses progress noise, sets UTF-8 defaults, and widens the console buffer to reduce table truncation. Elsewhere PowerShell requires `pwsh` and CMD is unsupported. Ordinary tools keep the 20s request guard; shell calls use their own timeout plus 5s cleanup grace.
+`command` is required; `subpath` defaults to `.` and must be a workspace-relative directory without traversal or symlink escape. `shell` is `powershell` (default) or `cmd`. `timeout_ms` defaults to `60000`, is capped at `300000`, and rejects zero. Windows prefers `pwsh` and falls back to Windows PowerShell; it starts without profiles in noninteractive mode, suppresses progress noise, sets UTF-8 defaults, and widens the console buffer to reduce table truncation. Elsewhere PowerShell requires `pwsh` and CMD is unsupported. Ordinary tools use a 60s request guard; shell calls use their own timeout plus 5s cleanup grace.
 
 Returns JSON `exit_code` (possibly null on termination), `stdout`, `stderr`, `duration_ms`, `timed_out`, `cancelled`, and per-stream truncation/total/omitted byte counts. Each stream retains the first 8 KiB and last 56 KiB (64 KiB raw bytes plus a small omission marker), preserving diagnostic tails and valid UTF-8 boundaries. Windows Job Objects / Unix process groups terminate the whole tree on timeout, cancellation or dropped calls; pipe draining shares the same deadline. Windows preserves a console for CMD encoding; the OS may create a console window if no parent console exists.
 
