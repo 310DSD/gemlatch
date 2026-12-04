@@ -10,6 +10,7 @@ pub mod local_http;
 pub mod outline_extra;
 pub mod process;
 mod read_output;
+pub mod relay;
 pub mod sandbox;
 pub mod shell;
 pub mod snapshot;

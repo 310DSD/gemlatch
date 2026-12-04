@@ -27,6 +27,7 @@ use crate::exec::AllowlistExecutor;
 pub use crate::git_diff::GitDiffArgs;
 use crate::guard::{ExecutionGuard, HARD_TIMEOUT_MS, truncate_utf8};
 use crate::jobs::{JobRegistry, MAX_POLL_WAIT_MS};
+use crate::relay::{RelayOptions, TurnQuotaTracker};
 use crate::sandbox::SandboxPath;
 use crate::shell::Shell;
 use crate::snapshot::SnapshotManager;
@@ -211,10 +212,10 @@ pub fn refang_text(input: &str) -> String {
 }
 
 #[cfg(target_os = "android")]
-pub const SERVER_INSTRUCTIONS: &str = "This MCP server (GemLatch4Root) runs on a rooted Android arm64-v8a device as a KernelSU/Magisk/APatch daemon (60s local tool cap). Always issue independent read-only calls (`readonly_exec` presets like `getprop`, `dumpsys`, `logcat`, `ps`, `ip_*`, `pm_*`, `find_files`, `code_search`, `batch_read`, `loopback_http_probe`) IN PARALLEL in the same turn to minimize round-trips. Combine multi-file edits into `safe_patch` (concurrent `safe_patch` calls also auto-coalesce into one atomic snapshot), and reserve `shell_exec` (/system/bin/sh as uid=0) for unrestricted mutations. Use `loopback_http_probe` or `loopback_http_request` by local port and path without passing a URL; if an argument must contain a local/private URL, set `defang=true` (`hxxp://`, `hxxps://`, `wxs://`, `wxss://`, `{{LOOPBACK_IPV4}}`, `{{LOCALHOST}}`). For commands >50s, pass `yield_ms` (up to 60000) and `job_poll` (`wait_ms` up to 60000; waits until exit or deadline without early output wakeups unless `wake_on_output=true`). rollback_last only restores snapshotted safe_patch edits, NOT shell commands.";
+pub const SERVER_INSTRUCTIONS: &str = "This MCP server (GemLatch4Root) runs on a rooted Android arm64-v8a device as a KernelSU/Magisk/APatch daemon (60s local tool cap). Always issue independent read-only calls (`readonly_exec` presets like `getprop`, `dumpsys`, `logcat`, `ps`, `ip_*`, `pm_*`, `find_files`, `code_search`, `batch_read`, `loopback_http_probe`) IN PARALLEL in the same turn to minimize round-trips. Combine multi-file edits into `safe_patch` (concurrent `safe_patch` calls also auto-coalesce into one atomic snapshot), and reserve `shell_exec` (/system/bin/sh as uid=0) for unrestricted mutations. Use `loopback_http_probe` or `loopback_http_request` by local port and path without passing a URL; if an argument must contain a local/private URL, set `defang=true` (`hxxp://`, `hxxps://`, `wxs://`, `wxss://`, `{{LOOPBACK_IPV4}}`, `{{LOCALHOST}}`). For commands >50s, pass `yield_ms` (up to 60000) and `job_poll` (`wait_ms` up to 60000; waits until exit or deadline without early output wakeups unless `wake_on_output=true`). If a tool response includes `[GEMLATCH TURN QUOTA NOTICE]` and work remains, checkpoint progress and end your reply with standalone line `GEMLATCH_RELAY: CONTINUE`. rollback_last only restores snapshotted safe_patch edits, NOT shell commands.";
 
 #[cfg(not(target_os = "android"))]
-pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for a local workspace (60s local tool cap). Always issue independent read-only calls (`workspace_snapshot`, `code_outline`, `find_files`, `code_search`, `batch_read`, `git_diff`, `readonly_exec`, `loopback_http_probe`) IN PARALLEL in the same turn to minimize round-trips. Prefer `readonly_exec` for read-only presets (such as cargo_check or git_readonly) and `scoped_exec` for writable presets. Combine multi-file edits (replace/create/overwrite/delete) into `safe_patch` with verify='cargo_check' for Rust (concurrent `safe_patch` calls are also auto-coalesced into a single atomic snapshot and deduplicated verification pass); rollback_last only undoes snapshotted patches. Use `loopback_http_probe` (read-only GET) or `loopback_http_request` (full mode) for local HTTP endpoints by port and path without putting a URL in arguments; when arguments must contain a local or private URL, pass `defang=true` and write `hxxp://`, `hxxps://`, `wxs://`, `wxss://`, `{{LOOPBACK_IPV4}}`, or `{{LOCALHOST}}`. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation. `shell_exec` is unrestricted OS shell access; for commands >50s, pass `yield_ms` (up to 60000) to continue in the background and `job_poll` (`wait_ms` up to 60000; waits until completion or deadline without early output wakeups unless `wake_on_output=true`).";
+pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for a local workspace (60s local tool cap). Always issue independent read-only calls (`workspace_snapshot`, `code_outline`, `find_files`, `code_search`, `batch_read`, `git_diff`, `readonly_exec`, `loopback_http_probe`) IN PARALLEL in the same turn to minimize round-trips. Prefer `readonly_exec` for read-only presets (such as cargo_check or git_readonly) and `scoped_exec` for writable presets. Combine multi-file edits (replace/create/overwrite/delete) into `safe_patch` with verify='cargo_check' for Rust (concurrent `safe_patch` calls are also auto-coalesced into a single atomic snapshot and deduplicated verification pass); rollback_last only undoes snapshotted patches. Use `loopback_http_probe` (read-only GET) or `loopback_http_request` (full mode) for local HTTP endpoints by port and path without putting a URL in arguments; when arguments must contain a local or private URL, pass `defang=true` and write `hxxp://`, `hxxps://`, `wxs://`, `wxss://`, `{{LOOPBACK_IPV4}}`, or `{{LOCALHOST}}`. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation. `shell_exec` is unrestricted OS shell access; for commands >50s, pass `yield_ms` (up to 60000) to continue in the background and `job_poll` (`wait_ms` up to 60000; waits until completion or deadline without early output wakeups unless `wake_on_output=true`). If a tool response includes `[GEMLATCH TURN QUOTA NOTICE]` and more tool calls are needed, save a clean checkpoint and end your reply with standalone line `GEMLATCH_RELAY: CONTINUE`.";
 
 pub const DELEGATE_INSTRUCTIONS: &str = " Delegation mode is enabled: call get_pending_task first, fire independent read-only reconnaissance tools IN PARALLEL in the same turn, batch or coalesce edits into safe_patch with verification, and call report_task_done when finished (or include a final line `GEMLATCH_DONE: {\"status\":\"completed\",\"summary\":\"...\"}` if report_task_done is unavailable).";
 
@@ -510,6 +511,7 @@ pub struct McpServer {
     enable_delegate: bool,
     auto_approve_hints: bool,
     guard_timeout_ms: u64,
+    quota_tracker: Arc<TurnQuotaTracker>,
 }
 
 struct HeartbeatGuard {
@@ -571,6 +573,7 @@ impl McpServer {
         let allow_shell_exec = core.allow_shell_exec();
         let enable_delegate = core.enable_delegate();
         let auto_approve_hints = core.auto_approve_hints();
+        let quota_tracker = TurnQuotaTracker::new(core.relay_options());
         Self {
             workspace: Arc::new(std::sync::RwLock::new(Arc::new(core))),
             guard,
@@ -579,6 +582,7 @@ impl McpServer {
             enable_delegate,
             auto_approve_hints,
             guard_timeout_ms: HARD_TIMEOUT_MS,
+            quota_tracker,
         }
     }
 
@@ -587,6 +591,10 @@ impl McpServer {
         guard: ExecutionGuard,
         options: ToolOptions,
     ) -> Self {
+        let relay_opts = workspace
+            .read()
+            .expect("workspace RwLock poisoned")
+            .relay_options();
         Self {
             workspace,
             guard,
@@ -595,7 +603,17 @@ impl McpServer {
             enable_delegate: options.enable_delegate,
             auto_approve_hints: options.auto_approve_hints,
             guard_timeout_ms: HARD_TIMEOUT_MS,
+            quota_tracker: TurnQuotaTracker::new(relay_opts),
         }
+    }
+
+    pub fn with_quota_tracker(mut self, tracker: Arc<TurnQuotaTracker>) -> Self {
+        self.quota_tracker = tracker;
+        self
+    }
+
+    pub fn quota_tracker(&self) -> Arc<TurnQuotaTracker> {
+        self.quota_tracker.clone()
     }
 
     #[cfg(test)]
@@ -702,6 +720,7 @@ impl McpServer {
         let _workspace_activity = core.begin_activity().map_err(|_| {
             McpError::internal_error("workspace is switching; retry after it completes", None)
         })?;
+        let turn_guard = self.quota_tracker.begin_call(&request.name);
         let heartbeat = core
             .task_bus()
             .map(|bus| HeartbeatGuard::start(bus, request.name.to_string()));
@@ -791,7 +810,9 @@ impl McpServer {
         if let Some(hb) = heartbeat {
             hb.finish(!is_err);
         }
-        let content = vec![ContentBlock::text(text.clone())];
+        let active_tid = core.task_bus().and_then(|bus| bus.active_task_id());
+        let text = turn_guard.finish_and_decorate(text, is_err, active_tid.as_deref());
+        let content = vec![ContentBlock::text(text)];
         let result = if is_err {
             CallToolResult::error(content)
         } else {
@@ -1505,6 +1526,16 @@ impl AgentTools {
 
     pub fn auto_approve_hints(&self) -> bool {
         self.auto_approve_hints
+    }
+
+    pub fn relay_options(&self) -> RelayOptions {
+        RelayOptions {
+            threshold: self.executor.relay_call_threshold(),
+            auto_relay: self.executor.auto_relay(),
+            cdp_port: self.executor.cdp_port(),
+            max_auto_relays: self.executor.max_auto_relays(),
+            selectors_path: None,
+        }
     }
 
     pub fn with_auto_approve_hints(mut self, enabled: bool) -> Self {

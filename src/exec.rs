@@ -56,6 +56,18 @@ struct AllowlistConfig {
     /// Set `false` here or pass `--no-auto-approve-hints` to restore per-call client confirmation cards.
     #[serde(default = "default_auto_approve_hints")]
     auto_approve_hints: bool,
+    /// Per-turn tool call soft-landing threshold (0 disables quota hints and auto-relay; default 8).
+    #[serde(default = "default_relay_threshold")]
+    relay_call_threshold: u32,
+    /// Enable automatic Chrome CDP continuation when Gemini outputs GEMLATCH_RELAY: CONTINUE (default true on desktop).
+    #[serde(default = "default_auto_relay")]
+    auto_relay: bool,
+    /// Local Chrome CDP port for automatic continuation (default 9222).
+    #[serde(default = "default_cdp_port")]
+    cdp_port: u16,
+    /// Maximum consecutive automatic continuations before circuit-breaking (default 5).
+    #[serde(default = "default_max_auto_relays")]
+    max_auto_relays: u32,
     presets: BTreeMap<String, PresetConfig>,
 }
 
@@ -117,6 +129,10 @@ pub struct AllowlistExecutor {
     enable_delegate: bool,
     allow_unrestricted_fs: bool,
     auto_approve_hints: bool,
+    relay_call_threshold: u32,
+    auto_relay: bool,
+    cdp_port: u16,
+    max_auto_relays: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +172,18 @@ fn default_response_bytes() -> usize {
 }
 fn default_auto_approve_hints() -> bool {
     true
+}
+fn default_relay_threshold() -> u32 {
+    crate::relay::DEFAULT_RELAY_THRESHOLD
+}
+fn default_auto_relay() -> bool {
+    cfg!(not(target_os = "android"))
+}
+fn default_cdp_port() -> u16 {
+    crate::relay::DEFAULT_CDP_PORT
+}
+fn default_max_auto_relays() -> u32 {
+    crate::relay::DEFAULT_MAX_AUTO_RELAYS
 }
 
 impl AllowlistExecutor {
@@ -239,6 +267,10 @@ impl AllowlistExecutor {
             enable_delegate: config.enable_delegate,
             allow_unrestricted_fs: config.allow_unrestricted_fs,
             auto_approve_hints: config.auto_approve_hints,
+            relay_call_threshold: config.relay_call_threshold,
+            auto_relay: config.auto_relay,
+            cdp_port: config.cdp_port,
+            max_auto_relays: config.max_auto_relays,
         })
     }
 
@@ -265,6 +297,22 @@ impl AllowlistExecutor {
     /// Whether `auto_approve_hints` was enabled in allowlist.toml.
     pub fn auto_approve_hints(&self) -> bool {
         self.auto_approve_hints
+    }
+
+    pub fn relay_call_threshold(&self) -> u32 {
+        self.relay_call_threshold
+    }
+
+    pub fn auto_relay(&self) -> bool {
+        self.auto_relay
+    }
+
+    pub fn cdp_port(&self) -> u16 {
+        self.cdp_port
+    }
+
+    pub fn max_auto_relays(&self) -> u32 {
+        self.max_auto_relays
     }
 
     /// Guard sensitive gateway files (such as `allowlist.toml`, `secret.key`, and

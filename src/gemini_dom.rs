@@ -158,6 +158,38 @@ pub struct SentinelDone {
     pub risk_points: Vec<String>,
 }
 
+pub const RELAY_CONTINUE_SENTINEL: &str = "GEMLATCH_RELAY: CONTINUE";
+
+pub fn has_relay_continue_sentinel(reply_text: &str) -> bool {
+    let mut fence: Option<&str> = None;
+    let mut matched = false;
+    for line in reply_text.lines() {
+        let trimmed = line.trim();
+        if let Some(open) = fence {
+            if trimmed.starts_with(open) {
+                fence = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            fence = Some("```");
+            continue;
+        }
+        if trimmed.starts_with("~~~") {
+            fence = Some("~~~");
+            continue;
+        }
+        let cleaned = trimmed.trim_matches(['*', '`', ' ']);
+        if cleaned.eq_ignore_ascii_case(RELAY_CONTINUE_SENTINEL) {
+            matched = true;
+        } else if !cleaned.is_empty() {
+            // Sentinel must appear at the tail of the reply, not buried mid-message.
+            matched = false;
+        }
+    }
+    matched
+}
+
 pub fn parse_sentinel(reply_text: &str) -> Option<SentinelDone> {
     let mut fence: Option<&str> = None;
     let mut last_match = None;
@@ -365,6 +397,53 @@ pub async fn send_prompt(
     Err(DomError::SendFailed)
 }
 
+/// Submit a short continuation prompt without stealing OS window focus (`bring_to_front`),
+/// aborting immediately (`Ok(false)`) if the user has typed anything in the input box.
+pub async fn send_prompt_quiet(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    text: &str,
+) -> Result<bool, DomError> {
+    if !input_is_empty(cdp, selectors).await? {
+        return Ok(false);
+    }
+    focus_input(cdp, selectors).await?;
+    if !input_is_empty(cdp, selectors).await? {
+        return Ok(false);
+    }
+
+    let mut start = 0;
+    while start < text.len() {
+        let mut end = (start + 2048).min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        cdp.insert_text(&text[start..end]).await?;
+        start = end;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    for attempt in 0..2 {
+        let clicked = click_send_button(cdp, selectors).await?;
+        if !clicked {
+            let _ = cdp.press_key("Enter", "Enter", 13).await;
+        }
+        let confirm_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < confirm_deadline {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if input_is_empty(cdp, selectors).await.unwrap_or(false)
+                || probe_page(cdp, selectors).await.is_ok_and(|p| p.generating)
+            {
+                return Ok(true);
+            }
+        }
+        if attempt == 0 {
+            let _ = focus_input(cdp, selectors).await;
+        }
+    }
+    Err(DomError::SendFailed)
+}
+
 async fn focus_input(cdp: &CdpClient, selectors: &DomSelectors) -> Result<(), DomError> {
     let sel_json = serde_json::to_string(&selectors.input).unwrap_or_else(|_| "[]".into());
     let script = format!(
@@ -428,7 +507,7 @@ async fn click_send_button(cdp: &CdpClient, selectors: &DomSelectors) -> Result<
     Ok(cdp.eval_json(&script).await?.as_bool().unwrap_or(false))
 }
 
-async fn input_is_empty(cdp: &CdpClient, selectors: &DomSelectors) -> Result<bool, DomError> {
+pub async fn input_is_empty(cdp: &CdpClient, selectors: &DomSelectors) -> Result<bool, DomError> {
     let sel_json = serde_json::to_string(&selectors.input).unwrap_or_else(|_| "[]".into());
     let script = format!(
         r#"(() => {{
@@ -842,5 +921,24 @@ mod tests {
 
         let available3 = vec!["Flash".into(), "Neon".into()];
         assert_eq!(pick_matching_candidate(&candidates, &available3), None);
+    }
+
+    #[test]
+    fn relay_continue_sentinel_requires_tail_standalone_line_outside_fences() {
+        assert!(has_relay_continue_sentinel(
+            "Checkpoint saved.\nNext: run tests.\nGEMLATCH_RELAY: CONTINUE"
+        ));
+        assert!(has_relay_continue_sentinel(
+            "Checkpoint saved.\n`GEMLATCH_RELAY: CONTINUE`\n"
+        ));
+        assert!(!has_relay_continue_sentinel(
+            "Example:\n```\nGEMLATCH_RELAY: CONTINUE\n```"
+        ));
+        assert!(!has_relay_continue_sentinel(
+            "Do NOT output GEMLATCH_RELAY: CONTINUE when finished."
+        ));
+        assert!(!has_relay_continue_sentinel(
+            "GEMLATCH_RELAY: CONTINUE\nActually everything is already complete."
+        ));
     }
 }

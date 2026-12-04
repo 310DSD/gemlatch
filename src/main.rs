@@ -24,6 +24,9 @@ use gemlatch::delegate::{
 };
 use gemlatch::exec::AllowlistExecutor;
 use gemlatch::guard::ExecutionGuard;
+use gemlatch::relay::{
+    DEFAULT_MAX_AUTO_RELAYS, RelayOptions, TurnQuotaTracker, spawn_interactive_relay_watcher,
+};
 use gemlatch::sandbox::strip_verbatim_prefix;
 use gemlatch::task_bus::{
     CancelTaskRequest, DEFAULT_ACCEPTANCE_TIMEOUT_SEC, DEFAULT_MAX_ACCEPTANCE_RETRIES,
@@ -91,6 +94,21 @@ struct Cli {
     /// so MCP clients prompt for confirmation on every write call.
     #[arg(long, conflicts_with = "auto_approve_hints")]
     no_auto_approve_hints: bool,
+    /// Per-turn tool call soft-landing threshold before prompting Gemini to checkpoint (0 disables; default 8).
+    #[arg(long)]
+    relay_threshold: Option<u32>,
+    /// Enable background Chrome CDP auto-continuation for interactive Web chats (enabled by default on desktop).
+    #[arg(long, conflicts_with = "no_auto_relay")]
+    auto_relay: bool,
+    /// Disable background Chrome CDP auto-continuation for interactive Web chats.
+    #[arg(long, conflicts_with = "auto_relay")]
+    no_auto_relay: bool,
+    /// Local Chrome CDP port for interactive auto-continuation (default 9222).
+    #[arg(long)]
+    cdp_port: Option<u16>,
+    /// Maximum consecutive automatic continuations before circuit-breaking (default 5).
+    #[arg(long)]
+    max_auto_relays: Option<u32>,
     #[arg(long)]
     rotate_key: bool,
 }
@@ -243,6 +261,9 @@ struct DelegateArgs {
     /// Grace period in seconds when an Allow/Deny card is detected; 0 exits immediately.
     #[arg(long, default_value_t = 180)]
     approval_timeout_sec: u64,
+    /// Maximum automatic turn continuations when Gemini outputs GEMLATCH_RELAY: CONTINUE (0 disables; default 5).
+    #[arg(long, default_value_t = DEFAULT_MAX_AUTO_RELAYS)]
+    max_relays: u32,
     /// Disable automatic one-time nudge when DOM settles without report_task_done.
     #[arg(long)]
     no_nudge: bool,
@@ -892,6 +913,12 @@ impl WorkspaceManager {
     }
 }
 
+#[derive(serde::Deserialize, Default)]
+struct RelayResetRequest {
+    #[serde(default)]
+    increment_streak: bool,
+}
+
 #[derive(Clone)]
 struct LocalAppState {
     server: McpServer,
@@ -945,6 +972,7 @@ fn app(
             get(move |State(state): State<LocalAppState>| async move {
                 let tools = state.manager.current_tools();
                 let bus = tools.task_bus();
+                let relay = state.server.quota_tracker().snapshot();
                 let root_display = strip_verbatim_prefix(tools.root()).display().to_string();
                 let unrestricted_fs = tools.is_unrestricted();
                 let fs_mode = if unrestricted_fs {
@@ -959,6 +987,8 @@ fn app(
                     "scoped_exec_readonly": scoped_exec_readonly,
                     "delegate": enable_delegate,
                     "auto_approve_hints": auto_approve_hints,
+                    "relay_threshold": relay.threshold,
+                    "auto_relay": relay.auto_relay,
                     "root": root_display,
                     "fs_mode": fs_mode,
                     "unrestricted_fs": unrestricted_fs,
@@ -1004,6 +1034,26 @@ fn app(
                     Json(json!({"cancelled": cancelled, "jobs_cancelled": jobs}))
                 }
             }),
+        )
+        .route(
+            "/local/relay",
+            get(|State(state): State<LocalAppState>| async move {
+                Json(json!(state.server.quota_tracker().snapshot()))
+            }),
+        )
+        .route(
+            "/local/relay/reset",
+            post(
+                |State(state): State<LocalAppState>, body: Option<Json<RelayResetRequest>>| async move {
+                    let req = body.map(|Json(v)| v).unwrap_or_default();
+                    let tracker = state.server.quota_tracker();
+                    let accepted = tracker.reset_for_relay(req.increment_streak);
+                    Json(json!({
+                        "ok": accepted,
+                        "relay": tracker.snapshot(),
+                    }))
+                },
+            ),
         )
         .route(
             "/local/tasks",
@@ -1198,6 +1248,15 @@ async fn run(cli: Cli) -> AppResult<()> {
     };
     let shutdown = CancellationToken::new();
     let guard = ExecutionGuard::new();
+    let base_relay = tools.relay_options();
+    let relay_options = RelayOptions {
+        threshold: cli.relay_threshold.unwrap_or(base_relay.threshold),
+        auto_relay: !cli.no_auto_relay && (base_relay.auto_relay || cli.auto_relay),
+        cdp_port: cli.cdp_port.unwrap_or(base_relay.cdp_port),
+        max_auto_relays: cli.max_auto_relays.unwrap_or(base_relay.max_auto_relays),
+        selectors_path: None,
+    };
+    let quota_tracker = TurnQuotaTracker::new(relay_options.clone());
     let shared_tools = Arc::new(std::sync::RwLock::new(Arc::new(tools)));
     let manager = Arc::new(WorkspaceManager {
         current: shared_tools.clone(),
@@ -1211,7 +1270,26 @@ async fn run(cli: Cli) -> AppResult<()> {
         auto_approve_hints,
         protected_paths,
     });
-    let server = McpServer::from_shared(shared_tools, guard.clone(), tool_options);
+    let server = McpServer::from_shared(shared_tools, guard.clone(), tool_options)
+        .with_quota_tracker(quota_tracker.clone());
+    let _relay_watcher = if relay_options.auto_relay && relay_options.threshold > 0 {
+        let watcher_manager = manager.clone();
+        let has_active_delegate = Arc::new(move || {
+            watcher_manager
+                .current_tools()
+                .task_bus()
+                .and_then(|bus| bus.active_task_id())
+                .is_some()
+        });
+        Some(spawn_interactive_relay_watcher(
+            quota_tracker,
+            has_active_delegate,
+            relay_options.selectors_path.clone(),
+            shutdown.clone(),
+        ))
+    } else {
+        None
+    };
     let shutdown_manager = manager.clone();
     let router = app(server, manager, auth, address.port(), shutdown.clone());
     if unrestricted_fs {
@@ -1330,6 +1408,7 @@ async fn main() {
                 force: args.force,
                 timeout_sec: args.timeout_sec,
                 approval_timeout_sec: args.approval_timeout_sec,
+                max_auto_relays: args.max_relays,
                 nudge_once: !args.no_nudge,
                 format,
                 selectors_path: args.selectors,

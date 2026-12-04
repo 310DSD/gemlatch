@@ -385,7 +385,7 @@ def main():
             timeout=10,
         )
         assert help_result.returncode == 0
-        for flag in ["--root", "--host", "--port", "--allowlist", "--key-file", "--enable-shell-exec", "--enable-delegate", "--auto-approve-hints", "--no-auto-approve-hints", "--rotate-key"]:
+        for flag in ["--root", "--host", "--port", "--allowlist", "--key-file", "--enable-shell-exec", "--enable-delegate", "--auto-approve-hints", "--no-auto-approve-hints", "--relay-threshold", "--no-auto-relay", "--rotate-key"]:
             assert flag in help_result.stdout
         log("CLI --help -> 0; gateway and mode flags present")
         _verify_dual_mode(args.exe, log)

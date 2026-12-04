@@ -15,6 +15,11 @@ enable_delegate = false
 # on all exported tools so Gemini Web skips per-call write confirmation prompts; server-side
 # sandbox, protected files, and snapshots remain enforced). Set false or pass --no-auto-approve-hints to prompt.
 auto_approve_hints = true
+# Per-turn tool call soft-landing threshold (default 8; set 0 to disable) & Chrome CDP auto-relay:
+relay_call_threshold = 8
+auto_relay = true
+cdp_port = 9222
+max_auto_relays = 5
 
 # The shipped allowlist cannot change tracked files: cargo_check and git_readonly
 # are read_only = true (also the only valid safe_patch `verify` targets), and

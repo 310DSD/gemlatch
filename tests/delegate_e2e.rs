@@ -753,6 +753,7 @@ async fn task_subcommands_and_bounded_json_work() {
         exit_reason: "completed".into(),
         duration_ms: 100,
         mcp_tool_calls: 5,
+        auto_relays: 0,
         chat_url: Some("https://gemini.google.com/app/1".into()),
         ui_mode: Some("task".into()),
         web_model: Some("Hydrogen".into()),

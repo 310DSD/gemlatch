@@ -11,8 +11,9 @@ use tempfile::NamedTempFile;
 
 use crate::cdp::{CdpClient, CdpTarget, list_targets, open_tab};
 use crate::gemini_dom::{
-    DomError, DomSelectors, PageProbe, ensure_ui_mode, ensure_web_model_candidates, parse_sentinel,
-    probe_page, read_last_reply, send_prompt, ui_mode_matches, web_model_matches,
+    DomError, DomSelectors, PageProbe, ensure_ui_mode, ensure_web_model_candidates,
+    has_relay_continue_sentinel, parse_sentinel, probe_page, read_last_reply, send_prompt,
+    send_prompt_quiet, ui_mode_matches, web_model_matches,
 };
 use crate::guard::truncate_utf8;
 use crate::local_http::{LocalHttpError, get_json, post_json};
@@ -147,6 +148,7 @@ pub struct DelegateOptions {
     pub force: bool,
     pub timeout_sec: u64,
     pub approval_timeout_sec: u64,
+    pub max_auto_relays: u32,
     pub nudge_once: bool,
     pub format: OutputFormat,
     pub selectors_path: Option<PathBuf>,
@@ -228,6 +230,8 @@ pub struct FullDelegateReport {
     pub exit_reason: String,
     pub duration_ms: u64,
     pub mcp_tool_calls: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub auto_relays: u32,
     pub chat_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_mode: Option<String>,
@@ -268,6 +272,8 @@ pub struct DelegateReport {
     pub exit_reason: String,
     pub duration_ms: u64,
     pub mcp_tool_calls: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub auto_relays: u32,
     pub chat_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_mode: Option<String>,
@@ -296,6 +302,10 @@ pub struct DelegateReport {
     pub action_required: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<CrossReviewSummary>,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 pub fn exit_code_for_status(status: TaskStatus) -> i32 {
@@ -922,6 +932,7 @@ async fn execute_delegate_internal(opts: DelegateOptions) -> Result<DelegateRepo
         let _ = save_session(root, &session_state);
     }
 
+    let mut auto_relays = 0u32;
     let mut report = watchdog_loop(
         &opts,
         &cdp,
@@ -935,8 +946,21 @@ async fn execute_delegate_internal(opts: DelegateOptions) -> Result<DelegateRepo
         &web_meta,
         workspace_root.as_deref(),
         started,
+        &mut auto_relays,
     )
     .await;
+    if auto_relays > 0 {
+        report.auto_relays = auto_relays;
+        if let Some(ref rp) = report.report_path
+            && let Ok(raw) = fs::read(rp)
+            && let Ok(mut full) = serde_json::from_slice::<FullDelegateReport>(&raw)
+        {
+            full.auto_relays = auto_relays;
+            if let Ok(bytes) = serde_json::to_vec_pretty(&full) {
+                let _ = fs::write(rp, bytes);
+            }
+        }
+    }
 
     if opts.cross_review && report.status == TaskStatus::Completed {
         let review = run_cross_review(&opts, &report, workspace_root.as_deref()).await;
@@ -1048,13 +1072,14 @@ async fn watchdog_loop(
     selectors: &DomSelectors,
     task_id: &str,
     last_seq: &mut u64,
-    baseline_replies: usize,
+    mut baseline_replies: usize,
     mut current_url: String,
     session: &mut DelegateSession,
     last_saved_url: &mut String,
     web_meta: &WebSessionMeta,
     workspace_root: Option<&Path>,
     started: Instant,
+    auto_relays: &mut u32,
 ) -> DelegateReport {
     let deadline = Instant::now() + Duration::from_secs(opts.timeout_sec.max(5));
     let mut idle_samples = 0u8;
@@ -1273,6 +1298,34 @@ async fn watchdog_loop(
             }
 
             if idle_samples >= 3 {
+                let reply_text = read_last_reply(cdp, selectors).await.unwrap_or_default();
+                if parse_sentinel(&reply_text).is_none()
+                    && has_relay_continue_sentinel(&reply_text)
+                    && *auto_relays < opts.max_auto_relays
+                {
+                    let _ = post_json::<Value>(
+                        opts.port,
+                        "/local/relay/reset",
+                        &json!({ "increment_streak": true }),
+                        Duration::from_secs(2),
+                    )
+                    .await;
+                    let relay_msg = format!(
+                        "继续执行任务 {task_id}（请从上一轮断点继续，全部完成后调用 report_task_done）。"
+                    );
+                    if send_prompt_quiet(cdp, selectors, &relay_msg)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        *auto_relays = auto_relays.saturating_add(1);
+                        baseline_replies = probe.reply_count;
+                        last_reply_len = 0;
+                        idle_samples = 0;
+                        last_idle_sample_at = None;
+                        nudge_deadline = None;
+                        continue;
+                    }
+                }
                 if opts.nudge_once && !nudged {
                     nudged = true;
                     idle_samples = 0;
@@ -1293,7 +1346,6 @@ async fn watchdog_loop(
                         last_saved_url,
                     )
                     .await;
-                    let reply_text = read_last_reply(cdp, selectors).await.unwrap_or_default();
                     return finish_with_fallback(
                         opts.port,
                         task_id,
@@ -1635,6 +1687,7 @@ fn assemble_and_persist_reports(
         exit_reason: exit_reason.clone(),
         duration_ms,
         mcp_tool_calls,
+        auto_relays: 0,
         chat_url: chat_url.clone(),
         ui_mode: web_meta.ui_mode.clone(),
         web_model: web_meta.web_model.clone(),
@@ -1683,6 +1736,7 @@ fn assemble_and_persist_reports(
         exit_reason,
         duration_ms,
         mcp_tool_calls,
+        auto_relays: 0,
         chat_url,
         ui_mode: web_meta.ui_mode.clone(),
         web_model: web_meta.web_model.clone(),
@@ -2188,6 +2242,7 @@ async fn run_cross_review(
         force: false,
         timeout_sec: primary_opts.review_timeout_sec.max(10),
         approval_timeout_sec: primary_opts.approval_timeout_sec,
+        max_auto_relays: primary_opts.max_auto_relays,
         nudge_once: primary_opts.nudge_once,
         format: primary_opts.format,
         selectors_path: primary_opts.selectors_path.clone(),
@@ -2692,6 +2747,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                 .or(manifest.defaults.timeout_sec)
                 .unwrap_or(600),
             approval_timeout_sec: manifest.defaults.approval_timeout_sec.unwrap_or(180),
+            max_auto_relays: crate::relay::DEFAULT_MAX_AUTO_RELAYS,
             nudge_once: true,
             format: cli.format,
             selectors_path: cli.selectors_path.clone(),

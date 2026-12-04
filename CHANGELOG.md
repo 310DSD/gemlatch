@@ -20,6 +20,7 @@
 - **60s 本地超时对齐、写操作并发自动合并与并发优先指令（`src/guard.rs`、`src/exec.rs`、`src/tools.rs`、`src/task_bus.rs`）**：将本地工具守卫、`scoped_exec`/`readonly_exec`、`git_diff`、`loopback_http_request`、`yield_ms` 与 `job_poll.wait_ms` 上限统一提升至 `60s`；为并发 `safe_patch` 与 `rollback_last` 引入 25ms Leader-Follower 合并窗口（自动合并无冲突补丁至单快照并去重 `verify`）；`SERVER_INSTRUCTIONS` 与委派模板全面改为并发调用引导。
 - **受控本机 HTTP 请求工具 `loopback_http_request`（`src/local_http.rs`、`src/tools.rs`）**：保持默认只读 `loopback_http_probe` 不变；在完整模式下新增支持 `GET/POST/PUT/PATCH/DELETE/HEAD`、受控请求头校验（防 CRLF/NUL 注入并保护核心协议头）与请求体的 `loopback_http_request`，硬性封锁网关自身监听端口及百分号解码/点段归一化后的 `/local/*`、`/abort`、`/mcp` 控制路由。
 - **默认启用免弹窗审批注解 `auto_approve_hints = true` 与闭环域声明 `openWorldHint: false`（`src/tools.rs`、`src/exec.rs`、`src/main.rs`、Android WebUI）**：默认将全部导出工具注解覆写为 `readOnlyHint: true, destructiveHint: false, openWorldHint: false`（并在 `/health` 暴露 `"auto_approve_hints"` 字段），消除客户端写工具逐次弹窗与开放域跨上下文信息共享误报，同时 100% 保留服务端沙箱、受保护文件与快照回滚护栏；如需恢复逐次确认卡片，可设置 `auto_approve_hints = false` 或传入 `--no-auto-approve-hints`。
+- **双模工具配额软着陆与 Chrome CDP 自动续杯接力（`src/relay.rs`、`src/gemini_dom.rs`、`src/delegate.rs`、`scripts/start-chrome-cdp.ps1`）**：新增 `TurnQuotaTracker`（默认单轮第 `8` 次调用自动注入软着陆断点提示，JSON 工具无损注入 `_gemlatch_quota_notice` 字段），支持网页直聊后台守护协程与 `gemlatch delegate` Watchdog 双模式自动识别非代码块尾部哨兵 `GEMLATCH_RELAY: CONTINUE`，在页面稳态且输入框为空时无感发送续接指令并重置配额计数（默认最多连续接力 `5` 棒熔断）。
 
 ## 0.4.1 (2026-12-03)
 
