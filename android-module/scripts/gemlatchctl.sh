@@ -49,6 +49,7 @@ load_config() {
   ALLOW_SHELL_EXEC='1'
   UNRESTRICTED_FS='1'
   ENABLE_DELEGATE='0'
+  AUTO_APPROVE_HINTS='1'
 
   if [ -f "$CONF_FILE" ]; then
     # shellcheck disable=SC1090
@@ -239,6 +240,11 @@ start_gateway() {
   fi
   if [ "$ENABLE_DELEGATE" = "1" ]; then
     set -- "$@" --enable-delegate
+  fi
+  if [ "$AUTO_APPROVE_HINTS" = "0" ]; then
+    set -- "$@" --no-auto-approve-hints
+  else
+    set -- "$@" --auto-approve-hints
   fi
 
   : > "$LOG_DIR/gemlatch.log"
@@ -629,7 +635,8 @@ cmd_get_state() {
   printf '    "DOZE_MODE": "%s",\n' "$(json_escape "$DOZE_MODE")"
   printf '    "ALLOW_SHELL_EXEC": "%s",\n' "$(json_escape "$ALLOW_SHELL_EXEC")"
   printf '    "UNRESTRICTED_FS": "%s",\n' "$(json_escape "$UNRESTRICTED_FS")"
-  printf '    "ENABLE_DELEGATE": "%s"\n' "$(json_escape "$ENABLE_DELEGATE")"
+  printf '    "ENABLE_DELEGATE": "%s",\n' "$(json_escape "$ENABLE_DELEGATE")"
+  printf '    "AUTO_APPROVE_HINTS": "%s"\n' "$(json_escape "$AUTO_APPROVE_HINTS")"
   printf '  },\n  "device": {\n'
   printf '    "id": "%s",\n' "$(json_escape "$uid_str")"
   printf '    "model": "%s",\n' "$(json_escape "$model")"

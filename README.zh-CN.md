@@ -22,7 +22,7 @@
 - **狠省主力高配额度（等待期 0 Token）**：Antigravity（反重力）/ Claude Code / Cursor 单命令外包大范围读码与跨文件施工，主代理等待期 `0` Token 消耗，完工仅收回 `<= 3 KiB` 紧凑 JSON 简报（完整报告落盘至 `report_path`）。
 - **零插件 · 100% 官方原生 MCP · 合规防封**：直连 Google 官方 Developer Mode（Streamable HTTP MCP），原生 Function Call + 官方 **Allow / Deny** 确认卡片；**不逆向私有 API、不碰 Cookie/Token、不做号池并发、不绕过人机验证**（[详见合规与账号安全说明 →](#compliance)）。
 - **任意语言代码库 · 单二进制零依赖**：网关本身用 Rust 编译为单个可执行文件，但**绝不限于 Rust 项目**——支持 Python / TypeScript / JS / Go / Rust / C++ 等任意语言仓库，内置多语言 `allowlist` 模板。
-- **默认最安全 & 零重启毫秒切项目**：默认仅开放 9 个沙箱工具、两阶段原子补丁 + `.mcp-trash/` 一键回滚，并支持 `gemlatch workspace set <dir>` 零重启毫秒级热切工作区。
+- **默认最安全 & 零重启毫秒切项目**：默认提供 10 个基础沙箱工具；默认白名单另有只读 preset 时会增加 `readonly_exec`、两阶段原子补丁 + `.mcp-trash/` 一键回滚，并支持 `gemlatch workspace set <dir>` 零重启毫秒级热切工作区。
 
 | 对比维度 | 不使用 GemLatch | 使用 GemLatch |
 |---|---|---|
@@ -31,10 +31,10 @@
 | **插件依赖 / 封号风险** | 依赖逆向抓包反代、Cookie 转发或脆弱 DOM 外挂，改版即失效且极易触发风控 | 100% 官方原生 Streamable HTTP MCP + 原生 **Allow / Deny** 确认，不碰凭证不绕校验（[详情](#compliance)） |
 | **安全边界与回滚** | 无界修改或外部 stdio 代理存在软权限绕过风险 | 规范路径硬沙箱、无 Shell `scoped_exec` 白名单、`.mcp-trash/` 原子 `rollback_last` |
 
-> **🔒 Safe-by-Default 多模式开关（默认最安全）**：开箱即用的默认配置只暴露 **9 个工具** 并锁定在单个 `--root` 沙箱内，`shell_exec` 与委派工具均隐藏且直接调用会被拒绝（JSON-RPC `-32601`）。所有高权限扩展均需显式启用（`/health` 的 `tools`、`shell_exec`、`delegate`、`fs_mode`、`unrestricted_fs` 字段会同步反映当前模式）：
-> - `--enable-shell-exec`（或 `allow_shell_exec = true`）：开放第 10 个工具 `shell_exec`（无 OS 沙箱、不可回滚，请逐次审批）。
+> **🔒 Safe-by-Default 多模式开关（默认最安全）**：使用仓库默认白名单时，安全模式暴露 **11 个工具**（10 个基础工具 + 动态注册的 `readonly_exec`）并锁定在单个 `--root` 沙箱内，`shell_exec` 与委派工具均隐藏且直接调用会被拒绝（JSON-RPC `-32601`）。所有高权限扩展均需显式启用（`/health` 的 `tools`、`shell_exec`、`delegate`、`fs_mode`、`unrestricted_fs` 字段会同步反映当前模式）：
+> - `--enable-shell-exec`（或 `allow_shell_exec = true`）：开启完整模式，额外开放 `shell_exec`、`job_poll`、`job_kill` 与 `loopback_http_request`（无 OS 沙箱、不可回滚，请逐次审批）。
 > - `--enable-delegate`（或 `enable_delegate = true`）：开放本地任务总线与 2 个委派工具（`get_pending_task`、`report_task_done`），配合 `gemlatch delegate` 将 Gemini 网页端接入 Antigravity / Claude Code / Cursor 作为闭环子代理。
-> - `--unrestricted-fs`（或 `allow_unrestricted_fs = true`）：开启自由文件系统模式，允许 9 个原生工具与 `shell_exec` 跨目录/绝对路径访问（含跨目录快照与回滚），同时仍硬性禁止读写或搜索 `allowlist.toml` 与 `secret.key`。
+> - `--unrestricted-fs`（或 `allow_unrestricted_fs = true`）：开启自由文件系统模式，允许文件工具与 `shell_exec` 跨目录/绝对路径访问（含跨目录快照与回滚），同时仍硬性禁止读写或搜索 `allowlist.toml` 与 `secret.key`。
 
 ---
 
@@ -62,7 +62,7 @@ GemLatch 同时覆盖两种高频研发场景，**一套网关、随时切换**�
 
 | 核心玩法 | 使用方式 | 解决的核心痛点 |
 |---|---|---|
-| **① 把 Gemini 网页端变成你的本地 Coding Agent** | 默认模式（9 工具）启动网关 + 隧道，在 `gemini.google.com` 中 `@<应用名>` 直接对话编程；支持 `workspace set` 毫秒热切项目或 `--unrestricted-fs` 跨目录读写 | 无需安装任何浏览器插件、无需切换 IDE 或额外付费 API，直接把你已有的 Gemini 网页额度变成具备代码大纲、原子补丁、自动验证（`cargo_check`、`ruff_check`、`tsc_check`、`go_vet` 等）与一键回滚的本地 Coding Agent |
+| **① 把 Gemini 网页端变成你的本地 Coding Agent** | 默认模式（默认白名单下 11 工具）启动网关 + 隧道，在 `gemini.google.com` 中 `@<应用名>` 直接对话编程；支持 `workspace set` 毫秒热切项目或 `--unrestricted-fs` 跨目录读写 | 无需安装任何浏览器插件、无需切换 IDE 或额外付费 API，直接把你已有的 Gemini 网页额度变成具备代码大纲、原子补丁、自动验证（`cargo_check`、`ruff_check`、`tsc_check`、`go_vet` 等）与一键回滚的本地 Coding Agent |
 | **② 把 Gemini 网页端变成主代理的原生子代理** | 开启 `--enable-delegate`，配合规则模板与 `gemlatch delegate` 由 **Antigravity（反重力）/ Claude Code / Cursor** 单命令自动调度 Gemini 网页端施工 | **主代理**专注架构规划、拆解任务、定向 `git diff` 验收与硬骨头兜底（等待期 **`0` Token**，仅收回 `<= 3 KiB` 精简 JSON）；**Gemini 网页端子代理**扛起 0 弹窗只读侦察、跨文件批量实现、测试文档与修错循环，极大节省高配额度并保护主上下文 |
 
 ### 全景双模式架构（网页直连 Coding Agent + 子代理闭环）
@@ -146,28 +146,33 @@ flowchart TD
 
 - **Antigravity 子代理闭环委派**：基于本地任务总线（`get_pending_task` / `report_task_done`）与纯 Rust 回环 Chrome CDP 客户端，将 Gemini 网页端封装为可被单命令调度的异步执行子代理——主代理阻塞等待期间 `0` Token，完工只收回 `<= 3 KiB` 紧凑 JSON 报告与标准退出码（`0–7, 10–14`），并支持 `--ui-mode` / `--web-model` 发前硬性门禁与 `--workspace` 零重启热切。
 - **100% 官方标准协议**：基于官方 Rust SDK [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk) 实现无状态 Streamable HTTP（兼容 `2025-11-25` 与 `2025-03-26`），原生支持结构化 Function Call、多步 Tool Chaining，以及写/执行工具的官方 **Allow / Deny** 人工确认卡片。
-- **9–12 个 Agent 级复合工具**：将原本 40+ 个零散文件工具合并为默认 9 个（按需扩展至 12 个）高信息密度工具，显著压缩单任务对话轮次，只读输出默认 `96 KiB`（可配置），批量读按完整行截断并附带结构化续读区间。
+- **按模式动态扩展的 Agent 级复合工具**：将原本 40+ 个零散文件工具合并为 10 个基础安全工具、按白名单动态提供的 `readonly_exec`，以及完整模式下的后台任务与受控本机 HTTP 工具，显著压缩单任务对话轮次，只读输出默认 `96 KiB`（可配置），批量读按完整行截断并附带结构化续读区间。
 - **硬沙箱、原子补丁与回滚**：默认强制单 `--root`、`fs::canonicalize` 路径规范化校验、拦截 `..` 越权与符号链接逃逸，硬排除 `.git/`、`.mcp-trash/`、`target/`、`node_modules/`；`safe_patch` 在内存全量校验 `old_str` 出现次数后自动快照到 `.mcp-trash/` 并原子替换，可选同轮执行 `verify="cargo_check"`，随时可用 `rollback_last` 字节级复原或删除误建文件。
 - **无 Shell 命令白名单与私密隧道隔离**：`scoped_exec` 通过 `Command::new` 直接传参（禁用解释器与元字符、18 秒硬超时）；基于 `subtle` 对 43 位 URL-safe Base64 256-bit 密钥做恒定时间比对（错误路径一律空体 `404`）；`/health`、`/abort` 与 `/local/*` 检查回环连接与转发头，经隧道访问一律返回 `403`。
 
 ---
 
-## 内置复合工具（默认 9 个，按需扩展至 12 个）
+## 内置复合工具（默认白名单下 11 个，按模式扩展）
 
-网关在 `initialize` 握手中会通过 `instructions` 自动向模型注入最佳实践规范，日常新开对话无需再手动粘贴提示词。默认安全模式注册下表前 9 个工具；`shell_exec` 仅在 `allow_shell_exec = true` 或 `--enable-shell-exec` 时出现；`get_pending_task` 与 `report_task_done` 仅在 `enable_delegate = true` 或 `--enable-delegate` 时出现。
+网关在 `initialize` 握手中会通过 `instructions` 自动向模型注入最佳实践规范，日常新开对话无需再手动粘贴提示词。默认安全模式注册 10 个基础工具，并在存在只读 preset 时增加 `readonly_exec`；完整模式增加 `shell_exec`、`job_poll`、`job_kill` 与 `loopback_http_request`；`shell_exec` 仅在 `allow_shell_exec = true` 或 `--enable-shell-exec` 时出现；`get_pending_task` 与 `report_task_done` 仅在 `enable_delegate = true` 或 `--enable-delegate` 时出现。
 
 | 工具名 | 安全注解 | 核心能力与硬护栏 |
 |---|---|---|
 | `workspace_snapshot` | `readOnlyHint: true` | 基于 `ignore` 生成遵守 `.gitignore` 的目录树（默认 `depth=3`、上限 500 条），自动拼接限定在工作区内的 `git status --short`、`git diff --stat` 与 `WorkspaceLedger` 最近编辑/验证账本摘要。 |
 | `code_outline` | `readOnlyHint: true` | `.rs` 用 `syn` AST（损坏语法降级）；`.ts/.tsx` 用纯 Rust 词法扫描提取顶层 `interface/type/enum/class/function`、导出函数/组件与类方法，附 1-based 行号，无函数体；跳过 `.d.ts`、`dist/`、`node_modules/`。 |
+| `find_files` | `readOnlyHint: true` | 遵守 `.gitignore` 的有界文件检索，支持目录、glob、大小写选项、路径/修改时间排序与大小/时间元信息。 |
 | `code_search` | `readOnlyHint: true` | 内嵌 ripgrep 同源引擎（`grep-searcher` + `ignore`），跳过二进制文件与 `target/`，支持正则、可选 `glob`/`subpath` 与上下文行数（`context` 默认 2 行，`max_hits` 默认上限 60 条）。 |
 | `batch_read` | `readOnlyHint: true` | 单次批量读取最多 8 个文件的 1-based 指定行区间（附 `L{n}:` 行号与总行数），默认 96 KiB，完整行截断，尾部 JSON 列出所有未完成文件的精确续读区间。 |
 | `git_diff` | `readOnlyHint: true` | 按 `paths` 获取完整统一 diff，支持 `staged`、`base_ref`、`context_lines`、`subpath`、`max_bytes`（默认 96 KiB）；字面量路径校验、禁用外部 diff/textconv、超长时附文件与 hunk 位置。未跟踪文件不在 diff 中，会附查看提示。 |
 | `loopback_http_probe` | `readOnlyHint: true` | 仅收 TCP 端口和站点相对路径，固定向本机 `127.0.0.1` 发送 `GET`；5 秒超时、响应体上限 16 KiB。不接受 URL 或主机名。 |
-| `safe_patch` | `destructiveHint: true` | 两阶段原子多文件修改：全量预检 `old_str` 唯一性（或指定 `expect` 次数）→ 写前快照备份 → 原子 rename → 返回 `similar` unified diff；传入 `verify="cargo_check"`（或 `"git_readonly"`）可在同一次调用内完成验证。 |
+| `safe_patch` | `destructiveHint: true` | 快照保护的多文件 replace/create/overwrite/delete，支持回滚、LF/CRLF、Base64 文本输入、匹配失败行提示与变更摘要；传入 `verify="cargo_check"`（或 `"git_readonly"`）可在同一次调用内完成验证。 |
+| `readonly_exec` | `readOnlyHint: true` | schema enum 只列当前只读 preset，执行时再次校验只读属性。 |
 | `scoped_exec` | 动态 `readOnlyHint` / `destructiveHint` | 查表匹配 `allowlist.toml` 白名单预设，直接传参无 Shell；18 秒硬超时。工具描述与 schema enum 会列出当前配置的预设名称；全部预设均为只读时会标记为只读。默认附带 `cargo_check` / `cargo_test` / `git_readonly`，可写预设需自行启用，详见[命令白名单](#命令白名单allowlisttoml)。 |
+| `job_poll` | `readOnlyHint: true` | **仅完整模式**。按字节偏移增量读取后台任务 stdout/stderr，最长等待 15 秒。 |
+| `job_kill` | `destructiveHint: true` | **仅完整模式**。取消后台任务及受监督的进程树。 |
+| `loopback_http_request` | `destructiveHint: true` | **仅完整模式**。通过本机 TCP 端口与路径发送受控 HTTP 请求，封锁网关控制端点及自身监听端口。 |
 | `rollback_last` | `destructiveHint: true` | 从 `.mcp-trash/` 恢复最新或指定 `snapshot_id` 的文件快照（包含删除该次补丁新建的文件；自由模式下支持跨目录快照还原并校验模式与保护路径）。 |
-| `shell_exec` | `destructiveHint: true` | **需显式开启（`--enable-shell-exec`）**。任意 PowerShell（默认）/CMD 命令；支持相对 `subpath`（自由模式支持跨目录路径）、60 秒默认/300 秒最大超时、UTF-8、整棵进程树终止、每流头尾保留与 JSON 结果；命令、耗时及退出码写入本地账本。不提供 OS 沙箱或回滚。 |
+| `shell_exec` | `destructiveHint: true` | **需显式开启（`--enable-shell-exec`）**。任意 PowerShell（默认）/CMD 命令；支持相对 `subpath`（自由模式支持跨目录路径）、60 秒默认/300 秒同步最大超时（后台任务可达 1800 秒）、可选 `yield_ms` 配合 `job_poll`/`job_kill`、UTF-8 与进程树监管；命令、耗时及退出码写入本地账本。不提供 OS 沙箱或回滚。 |
 | `get_pending_task` | `readOnlyHint: true` | **需显式开启（`--enable-delegate`）**。供 Gemini 网页端拉取本地任务总线中当前待办委派任务详情与约束（纯只读、零弹窗）。 |
 | `report_task_done` | `idempotentHint: true` | **需显式开启（`--enable-delegate`）**。结构化回报任务完工摘要、修改文件清单、验证结果或阻塞问题，秒级唤醒阻塞中的 `gemlatch delegate` 进程并返回给 Antigravity。 |
 
@@ -221,7 +226,7 @@ cargo build --release --locked
 **启动网关与 Cloudflare Quick Tunnel：**
 
 ```powershell
-# 默认安全模式（9 工具）
+# 默认安全模式（10 个基础工具；存在只读 preset 时再加 readonly_exec）
 .\scripts\start.ps1 -Workspace "D:\path\to\your\rust-project"
 
 # 开启 Antigravity 子代理闭环委派模式（11 工具；若同时需要 shell_exec 可加 -EnableShellExec，合计 12 个）
@@ -312,7 +317,7 @@ https://<your-domain>/mcp/<43-char-key>
 
 #### 第 4 步 · 确认工具已识别
 
-保存后，面板默认应列出 **9 个工具**（安全模式）；开启 `--enable-shell-exec` 为 **10 个**，开启 `--enable-delegate` 为 **11 个**，两者同开为 **12 个**。若数量不符，通常是隧道未连通、密钥不匹配或当前模式不同，可执行 `.\scripts\verify-public.ps1 -FullSmoke` 排查。
+使用仓库默认白名单时，面板应列出安全模式 **11 个**、开启 `--enable-shell-exec` 为 **15 个**、开启 `--enable-delegate` 为 **13 个**，两者同开为 **17 个**。没有只读 preset 的自定义白名单会少一个 `readonly_exec`。若数量不符，通常是隧道未连通、密钥不匹配或当前模式不同，可执行 `.\scripts\verify-public.ps1 -FullSmoke` 排查。
 
 #### 第 5 步 · 开始对话（或继续第 5 节接入 Antigravity）
 
@@ -373,7 +378,7 @@ GemLatch **不限于 Rust 项目**——可通过 `--allowlist`（置于 `--root
 
 **仅在 `scoped_exec` 的白名单预设中**，Shell 解释器（`cmd`、`powershell`、`pwsh`、`sh`、`bash`、`.bat`、`.ps1` 等）与管道/重定向元字符在启动期和运行期均被拒绝；这不限制独立的 `shell_exec`。
 
-顶层开关 `allow_shell_exec`（默认 `false`）控制是否暴露 `shell_exec`：仓库自带的 [`allowlist.toml`](allowlist.toml) 保持 `allow_shell_exec = false`，因此默认有 9 个工具；将其改为 `true` 或用 `--enable-shell-exec` 启动即可开启第 10 个工具。`scoped_exec` 的白名单与 `shell_exec` 相互独立：开启 `shell_exec` 不会放宽白名单，白名单也不能限制 `shell_exec`。
+顶层开关 `allow_shell_exec`（默认 `false`）控制是否暴露 `shell_exec`：仓库自带的 [`allowlist.toml`](allowlist.toml) 保持 `allow_shell_exec = false`，因此默认提供 10 个基础安全工具，并在存在只读 preset 时动态增加 `readonly_exec`；完整模式还会增加 `shell_exec`、后台任务与受控本机 HTTP 工具。`scoped_exec` 的白名单与 `shell_exec` 相互独立：开启 `shell_exec` 不会放宽白名单，白名单也不能限制 `shell_exec`。
 
 ---
 
@@ -387,6 +392,7 @@ max_response_bytes = 98304    # 可省略；只读工具默认 96 KiB，可调�
 allow_shell_exec = false      # 默认关闭；改为 true 或加 --enable-shell-exec 开放 shell_exec
 enable_delegate = false       # 默认关闭；改为 true 或加 --enable-delegate 开放委派任务总线与 2 个委派工具
 allow_unrestricted_fs = false # 默认关闭；改为 true 或加 --unrestricted-fs 开启跨目录自由文件系统模式
+auto_approve_hints = true     # 默认开启免弹窗审批注解；改为 false 或加 --no-auto-approve-hints 恢复写操作逐次弹窗确认
 ```
 
 - `max_response_bytes` 实际用于 `workspace_snapshot`、`code_outline`、`code_search`、`batch_read` 的最终响应；目录条目、搜索命中数、8 MiB 单文件等独立护栏仍然有效。元数据本身无法放入极小预算时，批量读会返回明确错误，而不是残缺 JSON。

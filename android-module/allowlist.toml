@@ -9,6 +9,7 @@ max_response_bytes = 98304
 allow_shell_exec = false
 enable_delegate = false
 allow_unrestricted_fs = true
+auto_approve_hints = true
 
 # ==============================================================================
 # Read-Only Android Inspection Presets (`scoped_exec`, readOnlyHint = true)

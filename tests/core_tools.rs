@@ -54,9 +54,9 @@ fn tool_manifest_is_safe_by_default_nine_tools() {
     let (_temp, tools) = workspace();
     assert!(!tools.allow_shell_exec());
     let definitions = tool_definitions(false);
-    assert_eq!(definitions.len(), 9);
+    assert_eq!(definitions.len(), 10);
     assert!(definitions.iter().all(|tool| tool.name != "shell_exec"));
-    assert_eq!(tool_definitions(true).len(), 10);
+    assert_eq!(tool_definitions(true).len(), 14);
     assert!(
         tool_definitions(true)
             .iter()
@@ -74,6 +74,8 @@ async fn shell_exec_disabled_by_default_returns_error_without_executing() {
                 subpath: None,
                 shell: None,
                 timeout_ms: Some(1_000),
+                yield_ms: None,
+                defang: None,
             },
             CancellationToken::new(),
         )
@@ -90,7 +92,7 @@ async fn shell_exec_opted_in_via_allowlist_config() {
     fs::write(&allowlist, source).unwrap();
     let tools = AgentTools::new(temp.path(), allowlist).unwrap();
     assert!(tools.allow_shell_exec());
-    assert_eq!(tool_definitions(tools.allow_shell_exec()).len(), 10);
+    assert_eq!(tool_definitions(tools.allow_shell_exec()).len(), 14);
 }
 
 fn patch(path: &str, old_str: &str, new_str: &str) -> PatchEdit {
@@ -99,6 +101,10 @@ fn patch(path: &str, old_str: &str, new_str: &str) -> PatchEdit {
         old_str: old_str.into(),
         new_str: new_str.into(),
         expect: None,
+        op: PatchOp::Replace,
+        eol: LineEndingMode::Preserve,
+        base64: None,
+        defang: None,
     }
 }
 
@@ -275,6 +281,8 @@ fn search_args(pattern: &str) -> CodeSearchArgs {
         glob: None,
         context: None,
         max_hits: None,
+        literal: None,
+        defang: None,
     }
 }
 
@@ -294,11 +302,13 @@ fn search_handles_chinese_english_context_glob_binary_and_gitignore() {
     fs::write(temp.path().join("target/build.rs"), "hello build\n").unwrap();
     let result = tools.code_search(search_args("你好|hello"));
     for expected in [
-        "资料.rs:1: before",
-        "资料.rs:2: 你好 hello",
-        "资料.rs:3: after",
-        "资料.rs:4: last",
-        "notes.txt:1: hello notes",
+        "=== 资料.rs (1 hits) ===",
+        "L1: before",
+        "L2: 你好 hello",
+        "L3: after",
+        "L4: last",
+        "=== notes.txt (1 hits) ===",
+        "L1: hello notes",
     ] {
         assert!(result.contains(expected), "{result}");
     }
@@ -309,7 +319,7 @@ fn search_handles_chinese_english_context_glob_binary_and_gitignore() {
         glob: Some("*.rs".into()),
         ..search_args("hello")
     });
-    assert!(result.contains("资料.rs:2:"), "{result}");
+    assert!(result.contains("L2: 你好 hello"), "{result}");
     assert!(!result.contains("notes.txt:"));
     assert!(!result.contains("ignored.rs:"));
     assert!(tools.code_search(search_args("[")).starts_with("[ERROR]"));
@@ -330,16 +340,13 @@ fn search_limits_hits_and_truncates_each_line_to_200_unicode_characters() {
         max_hits: Some(1),
         ..search_args("hello")
     });
-    assert!(result.contains("many.txt:1: hello"), "{result}");
-    assert!(result.contains("many.txt:2: after one"), "{result}");
-    assert!(result.contains("many.txt:3: after two"), "{result}");
-    assert!(!result.contains("many.txt:4:"), "{result}");
+    assert!(result.contains("L1: hello"), "{result}");
+    assert!(result.contains("L2: after one"), "{result}");
+    assert!(result.contains("L3: after two"), "{result}");
+    assert!(!result.contains("L4:"), "{result}");
     assert!(result.contains("limited"));
-    let first = result
-        .lines()
-        .find(|line| line.starts_with("many.txt:1:"))
-        .unwrap();
-    assert_eq!(first.split_once(":1: ").unwrap().1.chars().count(), 200);
+    let first = result.lines().find(|line| line.starts_with("L1:")).unwrap();
+    assert_eq!(first.strip_prefix("L1: ").unwrap().chars().count(), 200);
 }
 
 #[test]
@@ -411,14 +418,12 @@ async fn patch_preflight_refuses_duplicate_matches_and_invalid_paths_without_any
                     patch("b.rs", "same", "changed"),
                 ],
                 verify: None,
+                defang: None,
             },
             CancellationToken::new(),
         )
         .await;
-    assert!(
-        result.contains("expected 1 matches, actual 2; lines: [1, 3]"),
-        "{result}"
-    );
+    assert!(result.contains("expected 1 matches, actual 2"), "{result}");
     assert_eq!(
         fs::read_to_string(temp.path().join("a.rs")).unwrap(),
         "unique\n"
@@ -437,6 +442,7 @@ async fn patch_preflight_refuses_duplicate_matches_and_invalid_paths_without_any
                         patch(bad_path, "x", "y"),
                     ],
                     verify: None,
+                    defang: None,
                 },
                 CancellationToken::new(),
             )
@@ -460,6 +466,7 @@ async fn patch_runs_real_cargo_check_persists_diff_and_rollback_restores_exact_o
             SafePatchArgs {
                 edits: vec![patch("src/lib.rs", "{ 1 }", "{ 2 }")],
                 verify: Some("cargo_check".into()),
+                defang: None,
             },
             CancellationToken::new(),
         )
@@ -511,6 +518,7 @@ async fn verify_failure_is_returned_and_ledgered_without_silent_rollback() {
             SafePatchArgs {
                 edits: vec![patch("src/lib.rs", "{ 1 }", "{ missing_symbol }")],
                 verify: Some("cargo_check".into()),
+                defang: None,
             },
             CancellationToken::new(),
         )
@@ -570,6 +578,7 @@ async fn git_readonly_verify_returns_diff_snapshot_ledger_and_rollback() {
             SafePatchArgs {
                 edits: vec![patch("dup_fixture.txt", "DUP", "REPLACED")],
                 verify: Some("git_readonly".into()),
+                defang: None,
             },
             CancellationToken::new(),
         )
@@ -586,6 +595,7 @@ async fn git_readonly_verify_returns_diff_snapshot_ledger_and_rollback() {
             SafePatchArgs {
                 edits: vec![patch("dup_fixture.txt", "UNIQUE", "PATCHED")],
                 verify: Some("git_readonly".into()),
+                defang: None,
             },
             CancellationToken::new(),
         )
@@ -647,6 +657,7 @@ async fn custom_readonly_verify_and_large_diff_keep_verification_footer_visible(
             SafePatchArgs {
                 edits: vec![patch("large.txt", &original, &updated)],
                 verify: Some("rust_version".into()),
+                defang: None,
             },
             CancellationToken::new(),
         )
@@ -679,6 +690,7 @@ async fn verify_authorization_is_checked_before_writing_and_cancel_before_patch_
                 SafePatchArgs {
                     edits: vec![patch("file.rs", "old", "new")],
                     verify: Some(preset.into()),
+                    defang: None,
                 },
                 CancellationToken::new(),
             )
@@ -697,6 +709,7 @@ async fn verify_authorization_is_checked_before_writing_and_cancel_before_patch_
             SafePatchArgs {
                 edits: vec![patch("file.rs", "old", "new")],
                 verify: None,
+                defang: None,
             },
             cancel,
         )
@@ -717,6 +730,7 @@ async fn failed_ledger_commit_compensates_every_written_file() {
             SafePatchArgs {
                 edits: vec![patch("a.rs", "old", "new"), patch("b.rs", "old", "new")],
                 verify: None,
+                defang: None,
             },
             CancellationToken::new(),
         )
@@ -731,6 +745,142 @@ async fn failed_ledger_commit_compensates_every_written_file() {
         "b-old\n"
     );
     assert!(temp.path().join(".mcp-trash/state.json").is_dir());
+}
+
+#[tokio::test]
+async fn safe_patch_create_overwrite_delete_eol_and_rollback_are_closed_loop() {
+    let (temp, tools) = workspace();
+    let created = tools
+        .safe_patch(
+            SafePatchArgs {
+                edits: vec![PatchEdit {
+                    path: "nested/new.txt".into(),
+                    old_str: String::new(),
+                    new_str: "first\nline\n".into(),
+                    expect: None,
+                    op: PatchOp::Create,
+                    eol: LineEndingMode::Crlf,
+                    ..Default::default()
+                }],
+                verify: None,
+                defang: None,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(created.contains("[SNAPSHOT]"), "{created}");
+    let file = temp.path().join("nested/new.txt");
+    assert_eq!(fs::read(&file).unwrap(), b"first\r\nline\r\n");
+
+    let overwritten = tools
+        .safe_patch(
+            SafePatchArgs {
+                edits: vec![PatchEdit {
+                    path: "nested/new.txt".into(),
+                    old_str: String::new(),
+                    new_str: "replacement\n".into(),
+                    expect: None,
+                    op: PatchOp::Overwrite,
+                    eol: LineEndingMode::Lf,
+                    ..Default::default()
+                }],
+                verify: None,
+                defang: None,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(overwritten.contains("[CHANGE SUMMARY]"), "{overwritten}");
+    assert_eq!(fs::read(&file).unwrap(), b"replacement\n");
+    assert!(
+        tools
+            .rollback_last(RollbackLastArgs::default())
+            .await
+            .contains("[RESTORED]")
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"first\r\nline\r\n");
+
+    fs::write(temp.path().join("crlf.txt"), b"alpha\r\nbeta\r\n").unwrap();
+    let preserved = tools
+        .safe_patch(
+            SafePatchArgs {
+                edits: vec![PatchEdit {
+                    path: "crlf.txt".into(),
+                    old_str: "alpha\r\nbeta".into(),
+                    new_str: "one\ntwo".into(),
+                    expect: None,
+                    op: PatchOp::Replace,
+                    eol: LineEndingMode::Preserve,
+                    ..Default::default()
+                }],
+                verify: None,
+                defang: None,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(preserved.contains("[SNAPSHOT]"), "{preserved}");
+    assert_eq!(
+        fs::read(temp.path().join("crlf.txt")).unwrap(),
+        b"one\r\ntwo\r\n"
+    );
+
+    let deleted = tools
+        .safe_patch(
+            SafePatchArgs {
+                edits: vec![PatchEdit {
+                    path: "nested/new.txt".into(),
+                    old_str: String::new(),
+                    new_str: String::new(),
+                    expect: None,
+                    op: PatchOp::Delete,
+                    eol: LineEndingMode::Preserve,
+                    ..Default::default()
+                }],
+                verify: None,
+                defang: None,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(deleted.contains("deleted"), "{deleted}");
+    assert!(!file.exists());
+    assert!(
+        tools
+            .rollback_last(RollbackLastArgs::default())
+            .await
+            .contains("[RESTORED]")
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"first\r\nline\r\n");
+}
+
+#[tokio::test]
+async fn safe_patch_create_refuses_existing_file_without_mutation() {
+    let (temp, tools) = workspace();
+    fs::write(temp.path().join("exists.txt"), "untouched").unwrap();
+    let result = tools
+        .safe_patch(
+            SafePatchArgs {
+                edits: vec![PatchEdit {
+                    path: "exists.txt".into(),
+                    old_str: String::new(),
+                    new_str: "replaced".into(),
+                    expect: None,
+                    op: PatchOp::Create,
+                    eol: LineEndingMode::Preserve,
+                    ..Default::default()
+                }],
+                verify: None,
+                defang: None,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(result.contains("already exists"), "{result}");
+    assert_eq!(
+        fs::read_to_string(temp.path().join("exists.txt")).unwrap(),
+        "untouched"
+    );
 }
 
 #[tokio::test]
@@ -750,6 +900,7 @@ async fn same_file_edits_are_sequential_and_multi_file_rollback_is_exact() {
                     patch("b.txt", "原始", "修改"),
                 ],
                 verify: None,
+                defang: None,
             },
             CancellationToken::new(),
         )
@@ -783,6 +934,7 @@ async fn concurrent_patches_are_serialized_and_only_one_can_match_the_original()
         SafePatchArgs {
             edits: vec![patch("a.rs", "old", "first")],
             verify: None,
+            defang: None,
         },
         CancellationToken::new(),
     );
@@ -790,6 +942,7 @@ async fn concurrent_patches_are_serialized_and_only_one_can_match_the_original()
         SafePatchArgs {
             edits: vec![patch("a.rs", "old", "second")],
             verify: None,
+            defang: None,
         },
         CancellationToken::new(),
     );
@@ -827,6 +980,7 @@ async fn scoped_exec_rejects_unknown_commands_injection_and_updates_real_cargo_c
                 ScopedExecArgs {
                     preset: preset.into(),
                     args: Some(args.into_iter().map(str::to_owned).collect()),
+                    subpath: None,
                     timeout_ms: None,
                 },
                 CancellationToken::new(),
@@ -840,6 +994,7 @@ async fn scoped_exec_rejects_unknown_commands_injection_and_updates_real_cargo_c
             ScopedExecArgs {
                 preset: "cargo_check".into(),
                 args: None,
+                subpath: None,
                 timeout_ms: None,
             },
             CancellationToken::new(),

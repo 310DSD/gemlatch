@@ -2046,12 +2046,11 @@ fn strip_finding_prefix(line: &str) -> &str {
         let digits = s.bytes().take_while(u8::is_ascii_digit).count();
         if digits > 0 {
             let rest = &s[digits..];
-            if let Some(after_punct) = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')')) {
-                if after_punct.is_empty()
-                    || after_punct.chars().next().is_some_and(char::is_whitespace)
-                {
-                    s = after_punct.trim_start();
-                }
+            if let Some(after_punct) = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')'))
+                && (after_punct.is_empty()
+                    || after_punct.chars().next().is_some_and(char::is_whitespace))
+            {
+                s = after_punct.trim_start();
             }
         }
         if s == before {

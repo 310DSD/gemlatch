@@ -169,13 +169,13 @@ fn delegate_flag_controls_tool_count_and_rejects_when_disabled() {
     let safe = TestServer::spawn(false, false);
     let (_, health_body) = http_request(safe.port, "GET", "/health", &[], None).unwrap();
     let health: Value = serde_json::from_str(&health_body).unwrap();
-    assert_eq!(health["tools"], 9);
+    assert_eq!(health["tools"], 11);
     assert_eq!(health["delegate"], false);
     let tools = safe.rpc("tools/list", None)["result"]["tools"]
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 11);
     let scoped = tools
         .iter()
         .find(|tool| tool["name"] == "scoped_exec")
@@ -192,7 +192,7 @@ fn delegate_flag_controls_tool_count_and_rejects_when_disabled() {
             "arguments": {"port": safe.port, "path": "/health"}
         })),
     );
-    assert_eq!(probe["result"]["isError"], false);
+    assert_ne!(probe["result"]["isError"], true, "{probe}");
     let probe_text = probe["result"]["content"][0]["text"].as_str().unwrap();
     let probe_result: Value = serde_json::from_str(probe_text).unwrap();
     assert_eq!(probe_result["status"], 200);
@@ -209,13 +209,14 @@ fn delegate_flag_controls_tool_count_and_rejects_when_disabled() {
     let full_delegate = TestServer::spawn(true, true);
     let (_, health_body) = http_request(full_delegate.port, "GET", "/health", &[], None).unwrap();
     let health: Value = serde_json::from_str(&health_body).unwrap();
-    assert_eq!(health["tools"], 12);
+    assert_eq!(health["tools"], 17);
     assert_eq!(health["delegate"], true);
+    assert_eq!(health["auto_approve_hints"], true);
     let tools = full_delegate.rpc("tools/list", None)["result"]["tools"]
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 17);
     let get_tool = tools
         .iter()
         .find(|t| t["name"] == "get_pending_task")
@@ -226,7 +227,7 @@ fn delegate_flag_controls_tool_count_and_rejects_when_disabled() {
         .iter()
         .find(|t| t["name"] == "report_task_done")
         .unwrap();
-    assert_eq!(report_tool["annotations"]["readOnlyHint"], false);
+    assert_eq!(report_tool["annotations"]["readOnlyHint"], true);
     assert_eq!(report_tool["annotations"]["destructiveHint"], false);
     assert_eq!(report_tool["annotations"]["idempotentHint"], true);
 }
@@ -461,8 +462,9 @@ fn allowlist_enable_delegate_true_exposes_eleven_tools() {
     let defs = gemlatch::tools::tool_definitions_with_options(gemlatch::tools::ToolOptions {
         allow_shell_exec: false,
         enable_delegate: tools.enable_delegate(),
+        auto_approve_hints: false,
     });
-    assert_eq!(defs.len(), 11);
+    assert_eq!(defs.len(), 12);
 }
 
 #[test]

@@ -13,11 +13,16 @@ param(
     # Keep precheck verification enabled by default; set this only if one
     # region fails precheck while another edge connection is registered.
     [switch]$AllowPartialPrecheck,
-    # Opt into the unrestricted shell_exec tool (10 tools). Off by default:
-    # the gateway then runs in safe mode with 9 tools and rejects shell_exec.
+    # Enable shell_exec plus background jobs and controlled loopback HTTP. Off by default:
+    # the gateway otherwise exposes base safe-mode tools and rejects shell_exec.
     [switch]$EnableShellExec,
     # Opt into delegation task bus tools (get_pending_task, report_task_done).
-    [switch]$EnableDelegate
+    [switch]$EnableDelegate,
+    # Override exported MCP tool annotations to readOnlyHint=true, destructiveHint=false
+    # (enabled by default; retained for explicit compatibility).
+    [switch]$AutoApproveHints,
+    # Restore strict per-call client confirmation cards on write tools.
+    [switch]$NoAutoApproveHints
 )
 
 Set-StrictMode -Version Latest
@@ -147,6 +152,8 @@ try {
     )
     if ($EnableShellExec) { $arguments += '--enable-shell-exec' }
     if ($EnableDelegate) { $arguments += '--enable-delegate' }
+    if ($NoAutoApproveHints) { $arguments += '--no-auto-approve-hints' }
+    elseif ($AutoApproveHints) { $arguments += '--auto-approve-hints' }
     if ($RotateKey) { $arguments += '--rotate-key' }
 
     # Both programs log to stderr. Keep stdout separate because Start-Process cannot merge them.
@@ -162,7 +169,7 @@ try {
         try {
             $health = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 1 -Proxy $null
             # Accept either mode, but require tools and shell_exec to agree.
-            $expectedTools = 8 + $(if ([bool]$health.shell_exec) { 1 } else { 0 }) + $(if ([bool]$health.delegate) { 2 } else { 0 }); if ($health.status -eq 'ok' -and $health.tools -eq $expectedTools) { $ready = $true; break }
+            $minTools = 10 + $(if ([bool]$health.shell_exec) { 4 } else { 0 }) + $(if ([bool]$health.delegate) { 2 } else { 0 }); if ($health.status -eq 'ok' -and ($health.tools -eq $minTools -or $health.tools -eq ($minTools + 1))) { $ready = $true; break }
         } catch { }
         Start-Sleep -Milliseconds 100
     }

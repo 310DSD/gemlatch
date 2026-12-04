@@ -79,6 +79,7 @@ DOZE_MODE='deep'
 ALLOW_SHELL_EXEC='1'
 UNRESTRICTED_FS='1'
 ENABLE_DELEGATE='0'
+AUTO_APPROVE_HINTS='1'
 EOF
   chmod 0600 "$DATA_DIR/config.env"
   ui_print "- Created default config -> $DATA_DIR/config.env"

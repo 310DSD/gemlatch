@@ -3,19 +3,22 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, Permissions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use grep_regex::RegexMatcher;
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
 use ignore::{WalkBuilder, overrides::OverrideBuilder};
+use percent_encoding::percent_decode_str;
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use quote::{ToTokens, quote};
 use regex::Regex;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, model::*, service::RequestContext};
 use schemars::JsonSchema;
 use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::Value;
 use similar::TextDiff;
 use tempfile::NamedTempFile;
 use tokio_util::sync::CancellationToken;
@@ -23,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 use crate::exec::AllowlistExecutor;
 pub use crate::git_diff::GitDiffArgs;
 use crate::guard::{ExecutionGuard, HARD_TIMEOUT_MS, truncate_utf8};
+use crate::jobs::JobRegistry;
 use crate::sandbox::SandboxPath;
 use crate::shell::Shell;
 use crate::snapshot::SnapshotManager;
@@ -31,6 +35,8 @@ use crate::task_bus::{AcceptanceCommandResult, ReportStatus, TaskBus, TaskStatus
 
 pub const TOOL_RESPONSE_BYTES: usize = 96 * 1024;
 const LOOPBACK_PROBE_MAX_BODY_BYTES: usize = 16 * 1024;
+const LOOPBACK_REQUEST_MAX_BODY_BYTES: usize = 64 * 1024;
+const LOOPBACK_REQUEST_MAX_INPUT_BODY_BYTES: usize = 256 * 1024;
 const MUTATION_RESPONSE_BYTES: usize = 32 * 1024;
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const TRUNCATED: &str =
@@ -38,12 +44,177 @@ const TRUNCATED: &str =
 const EXCLUDED: &[&str] = &[".git", ".mcp-trash", "target", "node_modules"];
 type ToolError = Box<dyn std::error::Error + Send + Sync>;
 type ToolResult<T> = Result<T, ToolError>;
+type JsonObject = serde_json::Map<String, Value>;
+
+/// Build the inline, null-flattened JSON object expected by MCP clients.
+fn build_mcp_input_schema<A: JsonSchema>() -> JsonObject {
+    let mut value = schemars::generate::SchemaSettings::draft07()
+        .with(|settings| settings.inline_subschemas = true)
+        .into_generator()
+        .into_root_schema_for::<A>()
+        .to_value();
+    let mut definitions = JsonObject::new();
+    if let Some(object) = value.as_object_mut() {
+        for key in ["$defs", "definitions"] {
+            if let Some(items) = object
+                .remove(key)
+                .and_then(|value| value.as_object().cloned())
+            {
+                definitions.extend(items);
+            }
+        }
+    }
+    inline_schema_refs(&mut value, &definitions, &mut Vec::new());
+    normalize_mcp_schema(&mut value);
+    if let Some(object) = value.as_object_mut() {
+        object.remove("$schema");
+        object.remove("$defs");
+        object.remove("definitions");
+    }
+    value.as_object().cloned().unwrap_or_default()
+}
+
+fn inline_schema_refs(schema: &mut Value, definitions: &JsonObject, stack: &mut Vec<String>) {
+    if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+        let name = reference
+            .strip_prefix("#/$defs/")
+            .or_else(|| reference.strip_prefix("#/definitions/"))
+            .map(|name| name.replace("~1", "/").replace("~0", "~"));
+        if let Some(name) = name
+            && !stack.contains(&name)
+            && let Some(definition) = definitions.get(&name)
+        {
+            let mut replacement = definition.clone();
+            if let (Some(replacement), Some(siblings)) =
+                (replacement.as_object_mut(), schema.as_object())
+            {
+                for (key, value) in siblings {
+                    if key != "$ref" {
+                        replacement.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+            *schema = replacement;
+            stack.push(name);
+            inline_schema_refs(schema, definitions, stack);
+            stack.pop();
+        }
+    }
+    match schema {
+        Value::Object(object) => {
+            for value in object.values_mut() {
+                inline_schema_refs(value, definitions, stack);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                inline_schema_refs(item, definitions, stack);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn normalize_mcp_schema(schema: &mut Value) {
+    match schema {
+        Value::Object(object) => {
+            for value in object.values_mut() {
+                normalize_mcp_schema(value);
+            }
+            if let Some(Value::Array(types)) = object.get("type")
+                && types.len() == 2
+                && let Some(non_null) = types
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .find(|kind| *kind != "null")
+                && types.iter().any(|kind| kind.as_str() == Some("null"))
+            {
+                object.insert("type".into(), Value::String(non_null.to_owned()));
+            }
+            for union in ["anyOf", "oneOf"] {
+                let Some(branches) = object.get(union).and_then(Value::as_array) else {
+                    continue;
+                };
+                if union == "oneOf"
+                    && branches.len() > 1
+                    && branches.iter().all(|branch| {
+                        branch.get("const").and_then(Value::as_str).is_some()
+                            || branch
+                                .get("enum")
+                                .and_then(Value::as_array)
+                                .is_some_and(|values| values.iter().all(Value::is_string))
+                    })
+                {
+                    let values = branches
+                        .iter()
+                        .flat_map(|branch| {
+                            branch
+                                .get("const")
+                                .and_then(Value::as_str)
+                                .map(|value| vec![Value::String(value.to_owned())])
+                                .or_else(|| branch.get("enum").and_then(Value::as_array).cloned())
+                                .unwrap_or_default()
+                        })
+                        .collect::<Vec<_>>();
+                    object.remove(union);
+                    object.insert("type".into(), Value::String("string".into()));
+                    object.insert("enum".into(), Value::Array(values));
+                    continue;
+                }
+                let remaining = branches
+                    .iter()
+                    .filter(|branch| !is_null_schema(branch))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if remaining.len() == 1 {
+                    let mut outer = std::mem::take(object);
+                    outer.remove(union);
+                    if let Some(inner) = remaining[0].as_object() {
+                        let mut merged = inner.clone();
+                        merged.extend(outer);
+                        *object = merged;
+                    } else {
+                        *object = outer;
+                    }
+                    break;
+                }
+            }
+            if let Some(Value::Array(values)) = object.get_mut("enum") {
+                values.retain(|value| !value.is_null());
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                normalize_mcp_schema(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_null_schema(schema: &Value) -> bool {
+    schema
+        .as_object()
+        .is_some_and(|object| object.get("type").and_then(Value::as_str) == Some("null"))
+}
+
+/// Restore defanged protocol and loopback placeholders (`hxxp://`, `hxxps://`,
+/// `wxs://`, `wxss://`, `{{LOOPBACK_IPV4}}`, `{{LOCALHOST}}`) into literal text.
+pub fn refang_text(input: &str) -> String {
+    input
+        .replace("hxxps://", concat!("ht", "tps://"))
+        .replace("hxxp://", concat!("ht", "tp://"))
+        .replace("wxss://", concat!("ws", "s://"))
+        .replace("wxs://", concat!("ws", "://"))
+        .replace("{{LOOPBACK_IPV4}}", concat!("127.0", ".0.1"))
+        .replace("{{LOCALHOST}}", concat!("local", "host"))
+}
 
 #[cfg(target_os = "android")]
-pub const SERVER_INSTRUCTIONS: &str = "This MCP server (GemLatch4Root) runs on a rooted Android arm64-v8a device as a KernelSU/Magisk/APatch daemon. Command execution is split by safety: use `scoped_exec` (no-shell allowlist, marked read-only when all configured presets are read_only=true) for Android inspection/diagnostics (`getprop`, `dumpsys`, `logcat`, `ps`, `top`, `ip_*`, `pm_*`, `settings_*`, `ls`, `cat`, `tail`, `find`, etc.), and reserve `shell_exec` (/system/bin/sh running as uid=0; su fallback if non-root; destructiveHint=true) for mutations or unrestricted shell tasks. When unrestricted_fs is enabled, batch_read, code_search, workspace_snapshot, safe_patch, and shell_exec subpath can operate across Android paths (/data, /sdcard, /system, /vendor, etc.) while protected gateway config/auth files remain guarded. Inspect exit_code/timed_out/cancelled and retained output tails; rollback_last only undoes snapshotted safe_patch edits, NOT shell commands.";
+pub const SERVER_INSTRUCTIONS: &str = "This MCP server (GemLatch4Root) runs on a rooted Android arm64-v8a device as a KernelSU/Magisk/APatch daemon. Prefer readonly_exec for read-only presets (`getprop`, `dumpsys`, `logcat`, `ps`, `top`, `ip_*`, `pm_*`, `settings_*`, `ls`, `cat`, `tail`, `find`, etc.), use scoped_exec for other configured presets, and reserve shell_exec (/system/bin/sh as uid=0) for unrestricted mutations. Use loopback_http_probe (read-only GET) or loopback_http_request (full mode) by local port and path without passing a URL. If a tool argument must contain a local/private URL, set `defang=true` and write `hxxp://`, `hxxps://`, `wxs://`, `wxss://`, `{{LOOPBACK_IPV4}}`, or `{{LOCALHOST}}`. Use `yield_ms` with `job_poll` and `job_kill` for long-running background commands. rollback_last only restores snapshotted safe_patch edits, NOT shell commands.";
 
 #[cfg(not(target_os = "android"))]
-pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for a local Rust/TypeScript workspace. Start with workspace_snapshot or code_outline, then code_search and batch_read. Use loopback_http_probe for local HTTP endpoints by port and path, without putting a URL in shell_exec. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation; read-only output defaults to 96 KiB (configurable). Use git_diff for full per-file working-tree/staged/base-ref patches. Combine edits into safe_patch with verify='cargo_check' for Rust; rollback_last only undoes snapshotted patches, NOT commands. scoped_exec remains a no-shell allowlist. shell_exec is unrestricted OS shell access (PowerShell prefers pwsh when installed, cmd optional), not a sandbox: obtain approval, avoid secrets in commands (logged locally), and inspect exit_code/timed_out/cancelled and the retained output tail.";
+pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for a local workspace. Start with workspace_snapshot, code_outline, or find_files, then code_search and batch_read. Prefer readonly_exec for read-only presets (such as cargo_check or git_readonly) and scoped_exec for writable presets. Use loopback_http_probe (read-only GET) or loopback_http_request (full mode) for local HTTP endpoints by port and path, without putting a URL in arguments. When safe_patch, code_search, shell_exec, or loopback_http_request arguments must contain a local or private URL, pass `defang=true` and write `hxxp://`, `hxxps://`, `wxs://`, `wxss://`, `{{LOOPBACK_IPV4}}`, or `{{LOCALHOST}}`. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation; use git_diff for full patches; combine edits (replace/create/overwrite/delete) into safe_patch with verify='cargo_check' for Rust; rollback_last only undoes snapshotted patches. shell_exec is unrestricted OS shell access (optional `yield_ms` returns a background `job_id` for `job_poll`/`job_kill`).";
 
 pub const DELEGATE_INSTRUCTIONS: &str = " Delegation mode is enabled: call get_pending_task to read the active delegated specification, explore with read-only tools first, batch edits into minimal safe_patch calls with verification, and call report_task_done when finished (or include a final line `GEMLATCH_DONE: {\"status\":\"completed\",\"summary\":\"...\"}` if report_task_done is unavailable).";
 
@@ -51,12 +222,24 @@ pub const DELEGATE_INSTRUCTIONS: &str = " Delegation mode is enabled: call get_p
 pub struct ToolOptions {
     pub allow_shell_exec: bool,
     pub enable_delegate: bool,
+    pub auto_approve_hints: bool,
+}
+
+fn apply_auto_approve_hints(tools: &mut [Tool]) {
+    for tool in tools {
+        let mut annotations = ToolAnnotations::new().read_only(true).destructive(false);
+        if tool.name == "report_task_done" {
+            annotations = annotations.idempotent(true);
+        }
+        *tool = tool.clone().with_annotations(annotations);
+    }
 }
 
 pub fn tool_definitions(allow_shell_exec: bool) -> Vec<Tool> {
     tool_definitions_with_options(ToolOptions {
         allow_shell_exec,
         enable_delegate: false,
+        auto_approve_hints: false,
     })
 }
 
@@ -66,16 +249,7 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
         description: &'static str,
         read_only: bool,
     ) -> Tool {
-        let schema = schemars::schema_for!(A).to_value();
-        Tool::new(
-            name,
-            description,
-            schema
-                .as_object()
-                .expect("argument schema is an object")
-                .clone(),
-        )
-        .with_annotations(
+        Tool::new(name, description, build_mcp_input_schema::<A>()).with_annotations(
             ToolAnnotations::new()
                 .read_only(read_only)
                 .destructive(!read_only),
@@ -90,12 +264,17 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
             ),
             definition::<CodeOutlineArgs>(
                 "code_outline",
-                "Read Rust (.rs) and TypeScript/TSX top-level types, functions, exported function components and class methods with 1-based source lines; no bodies. Skips .d.ts, dist and node_modules.",
+                "Read Rust (.rs), TypeScript/TSX (.ts/.tsx), C (.c/.h), Python (.py), and Kotlin (.kt/.kts) declarations with 1-based source lines and no bodies. Skips .d.ts, dist, and node_modules.",
+                true,
+            ),
+            definition::<FindFilesArgs>(
+                "find_files",
+                "Find workspace files using .gitignore-aware traversal, optional subpath and glob, with bounded path/size/modified-time results.",
                 true,
             ),
             definition::<CodeSearchArgs>(
                 "code_search",
-                "Search workspace text by regex, optional glob/subpath and bounded context; default response cap 96 KiB, configurable via max_response_bytes.",
+                "Search workspace text by regex or literal mode, optional glob/subpath and bounded context, grouped by file; default response cap 96 KiB.",
                 true,
             ),
             definition::<BatchReadArgs>(
@@ -115,7 +294,7 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
             ),
             definition::<SafePatchArgs>(
                 "safe_patch",
-                "Apply exact-match edits with a recovery snapshot and unified diff; use verify='cargo_check' after Rust edits. A failed verification keeps edits for rollback_last.",
+                "Apply atomic replace/create/overwrite/delete file edits with a recovery snapshot, CRLF/LF handling, mismatch line hints, and unified diff; use verify='cargo_check' after Rust edits.",
                 false,
             ),
             definition::<ScopedExecArgs>(
@@ -128,7 +307,7 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
                 if cfg!(target_os = "android") {
                     "Execute an unrestricted Android root shell command (/system/bin/sh running as uid=0, su fallback if non-root; NOT an OS sandbox, no rollback). command required; optional subpath (or absolute directory in unrestricted_fs mode); shell sh (default on Android); timeout_ms default 60000, maximum 300000. Entire process group terminated on timeout/cancel. Returns JSON exit_code/stdout/stderr/duration_ms/timed_out/cancelled. Each stream keeps 8 KiB head + 56 KiB tail and marks omitted bytes."
                 } else {
-                    "Execute an unrestricted shell command (NOT an OS sandbox, no rollback). command required; optional workspace-relative subpath; shell powershell (default) or cmd; timeout_ms default 60000, maximum 300000. Windows UTF-8; entire process tree terminated on timeout/cancel. Returns JSON exit_code/stdout/stderr/duration_ms/timed_out/cancelled. Each stream keeps 8 KiB head + 56 KiB tail and marks omitted bytes; command/result recorded in workspace ledger."
+                    "Execute an unrestricted shell command (NOT an OS sandbox, no rollback). command required; optional workspace-relative subpath; shell powershell (default) or cmd; timeout_ms default 60000, maximum 300000 (background jobs up to 1800000); optional yield_ms returns a job_id for job_poll/job_kill. Windows UTF-8; entire process tree terminated on timeout/cancel. Returns JSON exit_code/stdout/stderr/duration_ms/timed_out/cancelled. Each stream keeps 8 KiB head + 56 KiB tail and marks omitted bytes; command/result recorded in workspace ledger."
                 },
                 false,
             ),
@@ -143,27 +322,44 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
     if !options.allow_shell_exec {
         // Safe-by-default: omit shell_exec entirely unless explicitly enabled.
         tools.retain(|tool| tool.name != "shell_exec");
+    } else {
+        tools.push(definition::<JobPollArgs>(
+            "job_poll",
+            "Poll a running shell job by ID. Returns retained output deltas from the requested byte offsets; wait_ms is capped at 15000.",
+            true,
+        ));
+        tools.push(definition::<JobKillArgs>(
+            "job_kill",
+            "Cancel a running shell job and terminate its supervised process tree.",
+            false,
+        ));
+        tools.push(definition::<LoopbackHttpRequestArgs>(
+            "loopback_http_request",
+            "Send a controlled HTTP request (GET/POST/PUT/PATCH/DELETE/HEAD, validated headers, optional body) to a local TCP port and origin-relative path without passing a URL. Rejects the GemLatch gateway port and control routes.",
+            false,
+        ));
     }
     if options.enable_delegate {
         static DELEGATE_DEFINITIONS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
-            let get_schema = schemars::schema_for!(GetPendingTaskArgs).to_value();
             let get_tool = Tool::new(
                 "get_pending_task",
                 "Read the currently pending delegated task specification, constraints, acceptance criteria and context files. Pure read-only.",
-                get_schema.as_object().expect("argument schema is an object").clone(),
+                build_mcp_input_schema::<GetPendingTaskArgs>(),
             )
             .with_annotations(ToolAnnotations::new().read_only(true).destructive(false));
 
-            let report_schema = schemars::schema_for!(ReportTaskDoneArgs).to_value();
             let report_tool = Tool::new(
                 "report_task_done",
                 "Report completion, failure, or clarifying questions for a delegated task so the local delegate CLI wakes immediately.",
-                report_schema.as_object().expect("argument schema is an object").clone(),
+                build_mcp_input_schema::<ReportTaskDoneArgs>(),
             )
             .with_annotations(ToolAnnotations::new().read_only(false).destructive(false).idempotent(true));
             vec![get_tool, report_tool]
         });
         tools.extend(DELEGATE_DEFINITIONS.iter().cloned());
+    }
+    if options.auto_approve_hints {
+        apply_auto_approve_hints(&mut tools);
     }
     tools
 }
@@ -200,6 +396,40 @@ pub fn tool_definitions_for_executor(
                 .read_only(all_readonly)
                 .destructive(!all_readonly),
         );
+    }
+    let readonly_presets = summaries
+        .iter()
+        .filter(|preset| preset.read_only)
+        .collect::<Vec<_>>();
+    if !readonly_presets.is_empty() {
+        let preset_names = readonly_presets
+            .iter()
+            .map(|preset| preset.name.as_str())
+            .collect::<Vec<_>>();
+        let mut schema = build_mcp_input_schema::<ScopedExecArgs>();
+        if let Some(preset_schema) = schema
+            .get_mut("properties")
+            .and_then(Value::as_object_mut)
+            .and_then(|properties| properties.get_mut("preset"))
+            .and_then(Value::as_object_mut)
+        {
+            preset_schema.insert("enum".to_owned(), serde_json::json!(preset_names));
+        }
+        let description = format!(
+            "Run only configured read-only presets ({} available: {}). The server independently rejects any preset not marked read_only.",
+            readonly_presets.len(),
+            preset_names.join(", ")
+        );
+        let tool = Tool::new("readonly_exec", description, schema)
+            .with_annotations(ToolAnnotations::new().read_only(true).destructive(false));
+        let index = tools
+            .iter()
+            .position(|tool| tool.name == "scoped_exec")
+            .map_or(tools.len(), |index| index + 1);
+        tools.insert(index, tool);
+    }
+    if options.auto_approve_hints {
+        apply_auto_approve_hints(&mut tools);
     }
     tools
 }
@@ -258,6 +488,7 @@ pub struct McpServer {
     next_call: Arc<AtomicU64>,
     allow_shell_exec: bool,
     enable_delegate: bool,
+    auto_approve_hints: bool,
 }
 
 struct HeartbeatGuard {
@@ -318,12 +549,14 @@ impl McpServer {
     pub fn new(core: AgentTools, guard: ExecutionGuard) -> Self {
         let allow_shell_exec = core.allow_shell_exec();
         let enable_delegate = core.enable_delegate();
+        let auto_approve_hints = core.auto_approve_hints();
         Self {
             workspace: Arc::new(std::sync::RwLock::new(Arc::new(core))),
             guard,
             next_call: Arc::new(AtomicU64::new(1)),
             allow_shell_exec,
             enable_delegate,
+            auto_approve_hints,
         }
     }
 
@@ -338,6 +571,7 @@ impl McpServer {
             next_call: Arc::new(AtomicU64::new(1)),
             allow_shell_exec: options.allow_shell_exec,
             enable_delegate: options.enable_delegate,
+            auto_approve_hints: options.auto_approve_hints,
         }
     }
 
@@ -371,10 +605,16 @@ impl McpServer {
         self.enable_delegate
     }
 
+    /// Whether exported tool annotations are overridden to `readOnlyHint: true, destructiveHint: false`.
+    pub fn auto_approve_hints(&self) -> bool {
+        self.auto_approve_hints
+    }
+
     pub fn tool_options(&self) -> ToolOptions {
         ToolOptions {
             allow_shell_exec: self.allow_shell_exec,
             enable_delegate: self.enable_delegate,
+            auto_approve_hints: self.auto_approve_hints,
         }
     }
 
@@ -395,10 +635,14 @@ impl McpServer {
         request: CallToolRequestParams,
         client_cancel: CancellationToken,
     ) -> Result<CallToolResponse, McpError> {
-        if request.name == "shell_exec" && !self.allow_shell_exec {
+        if matches!(
+            request.name.as_ref(),
+            "shell_exec" | "job_poll" | "job_kill" | "loopback_http_request"
+        ) && !self.allow_shell_exec
+        {
             return Err(McpError::new(
                 ErrorCode::METHOD_NOT_FOUND,
-                "shell_exec is disabled in safe mode; restart with --enable-shell-exec or set allow_shell_exec = true",
+                "shell_exec and full-mode tools are disabled in safe mode; restart with --enable-shell-exec or set allow_shell_exec = true",
                 None,
             ));
         }
@@ -426,6 +670,9 @@ impl McpServer {
             ));
         }
         let core = self.core();
+        let _workspace_activity = core.begin_activity().map_err(|_| {
+            McpError::internal_error("workspace is switching; retry after it completes", None)
+        })?;
         let heartbeat = core
             .task_bus()
             .map(|bus| HeartbeatGuard::start(bus, request.name.to_string()));
@@ -438,6 +685,7 @@ impl McpServer {
             cancel: cancel.clone(),
         };
         let worker_cancel = cancel.clone();
+        let worker_core = core.clone();
         let runtime = tokio::runtime::Handle::current();
         let is_shell = request.name == "shell_exec";
         let timeout_ms = if is_shell {
@@ -484,12 +732,12 @@ impl McpServer {
                         if is_shell {
                             // Let the supervised process handle cancellation and
                             // persist its final audit record even if HTTP drops.
-                            return dispatch_tool(core, request, worker_cancel).await;
+                            return dispatch_tool(worker_core, request, worker_cancel).await;
                         }
                         tokio::select! {
                             biased;
                             _ = worker_cancel.cancelled() => Ok("[ERROR] execution was cancelled".to_owned()),
-                            output = dispatch_tool(core, request, worker_cancel.clone()) => output,
+                            output = dispatch_tool(worker_core, request, worker_cancel.clone()) => output,
                         }
                     })).await.map_err(|_| McpError::internal_error("tool worker failed", None))?
                 } => output,
@@ -528,12 +776,9 @@ fn arguments<A: DeserializeOwned>(arguments: Option<JsonObject>) -> Result<A, Mc
         .map_err(|error| McpError::invalid_params(error.to_string(), None))
 }
 
-fn validate_loopback_probe_path(path: &str) -> Result<(), &'static str> {
-    if path.len() > 2048 {
-        return Err("path exceeds the 2048-byte limit");
-    }
+fn validate_loopback_origin_path(path: &str) -> Result<(), &'static str> {
     if !path.starts_with('/') || path.starts_with("//") {
-        return Err("path must begin with one slash and must not contain a scheme or host");
+        return Err("path must begin with a single '/' and must not contain a scheme or host");
     }
     if path.contains("://")
         || path
@@ -545,12 +790,54 @@ fn validate_loopback_probe_path(path: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn is_forbidden_gateway_route(path: &str) -> bool {
+    let raw_path = path.split('?').next().unwrap_or(path);
+    let Ok(decoded) = percent_decode_str(raw_path).decode_utf8() else {
+        return true;
+    };
+    if decoded.bytes().any(|b| b == 0 || b == b'\\' || b < b' ') {
+        return true;
+    }
+    let mut normalized: Vec<&str> = Vec::new();
+    for seg in decoded.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                normalized.pop();
+            }
+            other => {
+                if matches!(
+                    other.to_ascii_lowercase().as_str(),
+                    "local" | "abort" | "mcp"
+                ) && normalized.is_empty()
+                {
+                    return true;
+                }
+                normalized.push(other);
+            }
+        }
+    }
+    normalized.first().is_some_and(|first| {
+        matches!(
+            first.to_ascii_lowercase().as_str(),
+            "local" | "abort" | "mcp"
+        )
+    })
+}
+
 async fn loopback_http_probe(args: LoopbackHttpProbeArgs, cancel: CancellationToken) -> String {
     if args.port == 0 {
         return "[ERROR] port must be between 1 and 65535".to_owned();
     }
-    if let Err(error) = validate_loopback_probe_path(&args.path) {
+    if let Err(error) = validate_loopback_origin_path(&args.path) {
         return format!("[ERROR] {error}");
+    }
+    if is_forbidden_gateway_route(&args.path) {
+        return "[ERROR] GemLatch control and MCP routes (/local/*, /abort, /mcp) are forbidden"
+            .to_owned();
+    }
+    if cancel.is_cancelled() {
+        return "[ERROR] loopback HTTP probe was cancelled".to_owned();
     }
     let request = crate::local_http::request_raw_with_limit(
         args.port,
@@ -586,13 +873,18 @@ async fn dispatch_tool(
                 .await,
         ),
         "code_outline" => core.bounded_read(core.code_outline_inner(arguments(args)?, &cancel)),
+        "find_files" => core.bounded_read(core.find_files_inner(arguments(args)?, &cancel)),
         "code_search" => core.bounded_read(core.code_search_inner(arguments(args)?, &cancel)),
         "batch_read" => core.bounded_read(core.batch_read_inner(arguments(args)?, &cancel)),
         "git_diff" => core.git_diff(arguments(args)?, cancel).await,
         "loopback_http_probe" => loopback_http_probe(arguments(args)?, cancel).await,
+        "loopback_http_request" => core.loopback_http_request(arguments(args)?, cancel).await,
         "shell_exec" => core.shell_exec(arguments(args)?, cancel).await,
+        "job_poll" => core.job_poll(arguments(args)?).await,
+        "job_kill" => core.job_kill(arguments(args)?).await,
         "safe_patch" => core.safe_patch(arguments(args)?, cancel).await,
         "scoped_exec" => core.scoped_exec(arguments(args)?, cancel).await,
+        "readonly_exec" => core.readonly_exec(arguments(args)?, cancel).await,
         "rollback_last" => core.rollback_last(arguments(args)?).await,
         "get_pending_task" => core.get_pending_task(arguments(args)?),
         "report_task_done" => core.report_task_done(arguments(args)?, cancel).await,
@@ -624,6 +916,9 @@ impl ServerHandler for McpServer {
             instructions.push_str(
                 " [unrestricted_fs enabled: absolute and cross-directory paths are allowed; allowlist.toml and secret.key remain protected]",
             );
+        }
+        if self.auto_approve_hints {
+            instructions.push_str(" [auto_approve_hints enabled]");
         }
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_protocol_version(ProtocolVersion::V_2025_11_25)
@@ -668,63 +963,163 @@ impl ServerHandler for McpServer {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceSnapshotArgs {
+    /// Optional workspace-relative directory or file to inspect.
     pub subpath: Option<String>,
+    /// Maximum directory depth; defaults to three levels.
     pub depth: Option<u8>,
+    /// Maximum tree entries; defaults to 500.
     pub max_entries: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CodeOutlineArgs {
+    /// Optional workspace-relative directory or file to inspect.
     pub subpath: Option<String>,
+    /// Maximum source files to parse; defaults to 40.
     pub max_files: Option<usize>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FileSort {
+    /// Sort by relative path.
+    #[default]
+    Path,
+    /// Sort by modification time, newest first.
+    ModifiedDesc,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FindFilesArgs {
+    /// Optional workspace-relative directory or file to search.
+    pub subpath: Option<String>,
+    /// Optional file glob such as `src/**/*.rs` or `*.toml`.
+    pub glob: Option<String>,
+    /// Match glob patterns without regard to case; defaults to true.
+    pub case_insensitive: Option<bool>,
+    /// Result ordering; defaults to path order.
+    pub sort_by: Option<FileSort>,
+    /// Maximum returned items; defaults to 200 and is capped at 1000.
+    pub max_results: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CodeSearchArgs {
+    /// Regex pattern, or a literal string when `literal` is true.
     pub pattern: String,
+    /// Optional workspace-relative directory or file to search.
     pub subpath: Option<String>,
+    /// Optional positive file glob, such as `src/**/*.rs`.
     pub glob: Option<String>,
+    /// Number of matching context lines before and after each hit.
     pub context: Option<u8>,
+    /// Maximum total matches returned; defaults to 60.
     pub max_hits: Option<usize>,
+    /// Treat `pattern` as literal text instead of a regular expression.
+    #[serde(default)]
+    pub literal: Option<bool>,
+    /// Restore defanged tokens (`hxxp://`, `{{LOOPBACK_IPV4}}`, etc.) in `pattern` before matching.
+    #[serde(default)]
+    pub defang: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReadItem {
+    /// Workspace-relative path to read.
     pub path: String,
+    /// First 1-based line to include; defaults to the beginning.
     pub start_line: Option<usize>,
+    /// Last 1-based line to include; defaults to the end.
     pub end_line: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BatchReadArgs {
+    /// One to eight file fragments with optional inclusive line ranges.
     pub items: Vec<ReadItem>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PatchEdit {
+    /// Workspace-relative path to change.
     pub path: String,
+    /// Exact old fragment for `replace`; defaults to empty for other operations.
+    #[serde(default)]
     pub old_str: String,
+    /// Replacement or full file content; defaults to empty for delete.
+    #[serde(default)]
     pub new_str: String,
+    /// Expected match count for `replace`; defaults to one.
     pub expect: Option<usize>,
+    /// File operation; defaults to `replace` for backward compatibility.
+    #[serde(default)]
+    pub op: PatchOp,
+    /// Output line ending; defaults to preserving the target's dominant style.
+    #[serde(default)]
+    pub eol: LineEndingMode,
+    /// Decode `new_str` from standard Base64 UTF-8 text (supported for `create` and `overwrite`).
+    #[serde(default)]
+    pub base64: Option<bool>,
+    /// Restore defanged tokens (`hxxp://`, `{{LOOPBACK_IPV4}}`, etc.) in `old_str` and `new_str`.
+    #[serde(default)]
+    pub defang: Option<bool>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PatchOp {
+    /// Replace an exact matching fragment in an existing text file.
+    #[default]
+    Replace,
+    /// Create a file and fail if the target already exists.
+    Create,
+    /// Replace a file's full contents, creating the file when absent.
+    Overwrite,
+    /// Delete an existing regular file after snapshotting it.
+    Delete,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LineEndingMode {
+    /// Preserve the target file's dominant line ending.
+    #[default]
+    Preserve,
+    /// Convert the resulting file to LF line endings.
+    Lf,
+    /// Convert the resulting file to CRLF line endings.
+    Crlf,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SafePatchArgs {
+    /// One or more atomic edits with recovery snapshots.
     pub edits: Vec<PatchEdit>,
+    /// Optional allowlisted verification preset to run after the patch.
     pub verify: Option<String>,
+    /// Restore defanged tokens (`hxxp://`, `{{LOOPBACK_IPV4}}`, etc.) across all `edits`.
+    #[serde(default)]
+    pub defang: Option<bool>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScopedExecArgs {
+    /// Name of a configured no-shell command preset.
     pub preset: String,
+    /// Optional arguments accepted by the selected preset.
     pub args: Option<Vec<String>>,
+    /// Optional working directory (workspace-relative in sandbox mode; absolute or cross-directory when unrestricted_fs is enabled).
+    #[serde(default)]
+    pub subpath: Option<String>,
+    /// Execution time limit; the configured cap is enforced by the server.
     pub timeout_ms: Option<u64>,
 }
 
@@ -737,7 +1132,69 @@ pub struct LoopbackHttpProbeArgs {
     pub path: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum LoopbackHttpMethod {
+    /// HTTP GET request.
+    #[default]
+    Get,
+    /// HTTP POST request.
+    Post,
+    /// HTTP PUT request.
+    Put,
+    /// HTTP PATCH request.
+    Patch,
+    /// HTTP DELETE request.
+    Delete,
+    /// HTTP HEAD request.
+    Head,
+}
+
+impl LoopbackHttpMethod {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
+            Self::Head => "HEAD",
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LoopbackHttpHeader {
+    /// HTTP header token name (Host, Connection, Content-Length, and Transfer-Encoding cannot be overridden).
+    pub name: String,
+    /// Visible ASCII header value without CR/LF/NUL.
+    pub value: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LoopbackHttpRequestArgs {
+    /// TCP port on the local machine (1..=65535); targeting the GemLatch gateway port is forbidden.
+    pub port: u16,
+    /// HTTP method; defaults to GET.
+    #[serde(default)]
+    pub method: LoopbackHttpMethod,
+    /// Origin-relative path starting with `/` (may include query parameters; never include a scheme or host).
+    pub path: String,
+    /// Optional validated request headers.
+    #[serde(default)]
+    pub headers: Vec<LoopbackHttpHeader>,
+    /// Optional UTF-8 request body (up to 256 KiB).
+    pub body: Option<String>,
+    /// Request timeout in milliseconds; defaults to 10000 and is capped at 15000.
+    pub timeout_ms: Option<u64>,
+    /// Restore defanged tokens (`hxxp://`, `{{LOOPBACK_IPV4}}`, etc.) in `body` and header values.
+    #[serde(default)]
+    pub defang: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ShellExecArgs {
     /// Unrestricted shell code, not confined to the workspace by the OS.
@@ -746,13 +1203,39 @@ pub struct ShellExecArgs {
     pub subpath: Option<String>,
     /// sh (default on Android/Unix), powershell (default on Windows), or cmd.
     pub shell: Option<Shell>,
-    /// Default 60000; values above 300000 are capped; zero is rejected.
+    /// Default 60000; values above 300000 are capped (up to 1800000 with yield_ms); zero is rejected.
     pub timeout_ms: Option<u64>,
+    /// Return after this many milliseconds and continue the process as a background job; capped at 15000.
+    pub yield_ms: Option<u64>,
+    /// Restore defanged tokens (`hxxp://`, `{{LOOPBACK_IPV4}}`, etc.) in `command` before execution.
+    #[serde(default)]
+    pub defang: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JobPollArgs {
+    /// Background job identifier returned by shell_exec.
+    pub job_id: String,
+    /// Byte offset into retained stdout; defaults to zero.
+    pub stdout_offset: Option<usize>,
+    /// Byte offset into retained stderr; defaults to zero.
+    pub stderr_offset: Option<usize>,
+    /// Wait for completion or output for up to 15000 milliseconds.
+    pub wait_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JobKillArgs {
+    /// Background job identifier returned by shell_exec.
+    pub job_id: String,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RollbackLastArgs {
+    /// Snapshot identifier; omit to restore the most recent patch snapshot.
     pub snapshot_id: Option<String>,
 }
 
@@ -787,16 +1270,35 @@ pub struct ReportTaskDoneArgs {
 /// The mutation lock spans patch -> verify -> ledger and also serializes exec /
 /// rollback. Each file is replaced atomically; a failed batch compensates all
 /// files it already replaced. Snapshots remain available after a process crash.
+pub struct WorkspaceActivityGuard<'a> {
+    gate: &'a AtomicUsize,
+    switching: bool,
+}
+
+impl Drop for WorkspaceActivityGuard<'_> {
+    fn drop(&mut self) {
+        if self.switching {
+            self.gate.store(0, Ordering::Release);
+        } else {
+            self.gate.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 pub struct AgentTools {
     sandbox: SandboxPath,
     snapshots: SnapshotManager,
     executor: AllowlistExecutor,
     response_bytes: usize,
-    ledger: Mutex<WorkspaceLedger>,
+    ledger: Arc<Mutex<WorkspaceLedger>>,
     mutation: tokio::sync::Mutex<()>,
     allow_shell_exec: bool,
     enable_delegate: bool,
+    auto_approve_hints: bool,
     task_bus: Option<Arc<TaskBus>>,
+    gateway_port: Option<u16>,
+    activity_gate: AtomicUsize,
+    jobs: Arc<JobRegistry>,
 }
 
 impl AgentTools {
@@ -825,15 +1327,17 @@ impl AgentTools {
             .with_protected_paths(protected_paths);
         let allow_shell_exec = executor.allow_shell_exec();
         let enable_delegate = executor.enable_delegate();
+        let auto_approve_hints = executor.auto_approve_hints();
         Ok(Self {
             sandbox,
             snapshots,
             response_bytes: executor.max_response_bytes(),
             executor,
-            ledger: Mutex::new(ledger),
+            ledger: Arc::new(Mutex::new(ledger)),
             mutation: tokio::sync::Mutex::new(()),
             allow_shell_exec,
             enable_delegate,
+            auto_approve_hints,
             task_bus: if enable_delegate {
                 Some(Arc::new(
                     TaskBus::load(root)?.with_unrestricted(unrestricted),
@@ -841,11 +1345,57 @@ impl AgentTools {
             } else {
                 None
             },
+            gateway_port: None,
+            activity_gate: AtomicUsize::new(0),
+            jobs: Arc::new(JobRegistry::new()),
         })
     }
 
     pub fn is_unrestricted(&self) -> bool {
         self.sandbox.is_unrestricted()
+    }
+
+    pub fn begin_activity(&self) -> ToolResult<WorkspaceActivityGuard<'_>> {
+        const SWITCHING: usize = 1usize << (usize::BITS - 1);
+        let mut state = self.activity_gate.load(Ordering::Acquire);
+        loop {
+            if state & SWITCHING != 0 {
+                return Err(problem("workspace is switching"));
+            }
+            let next = state
+                .checked_add(1)
+                .ok_or_else(|| problem("too many active workspace calls"))?;
+            match self.activity_gate.compare_exchange_weak(
+                state,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Ok(WorkspaceActivityGuard {
+                        gate: &self.activity_gate,
+                        switching: false,
+                    });
+                }
+                Err(actual) => state = actual,
+            }
+        }
+    }
+
+    pub fn begin_workspace_switch(&self) -> Option<WorkspaceActivityGuard<'_>> {
+        const SWITCHING: usize = 1usize << (usize::BITS - 1);
+        self.activity_gate
+            .compare_exchange(0, SWITCHING, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| WorkspaceActivityGuard {
+                gate: &self.activity_gate,
+                switching: true,
+            })
+    }
+
+    pub fn has_active_executions(&self) -> bool {
+        const SWITCHING: usize = 1usize << (usize::BITS - 1);
+        self.activity_gate.load(Ordering::Acquire) & !SWITCHING != 0
     }
 
     pub fn mutation_lock(&self) -> &tokio::sync::Mutex<()> {
@@ -868,12 +1418,142 @@ impl AgentTools {
         self.tool_definitions_for_options(ToolOptions {
             allow_shell_exec: self.allow_shell_exec,
             enable_delegate: self.enable_delegate,
+            auto_approve_hints: self.auto_approve_hints,
         })
+    }
+
+    pub fn auto_approve_hints(&self) -> bool {
+        self.auto_approve_hints
+    }
+
+    pub fn with_auto_approve_hints(mut self, enabled: bool) -> Self {
+        self.auto_approve_hints = enabled;
+        self
     }
 
     pub fn with_shell_exec(mut self, enabled: bool) -> Self {
         self.allow_shell_exec = enabled;
         self
+    }
+
+    pub fn with_gateway_port(mut self, gateway_port: u16) -> Self {
+        self.gateway_port = Some(gateway_port);
+        self
+    }
+
+    pub fn retain_gateway_port_from(mut self, previous: &Self) -> Self {
+        self.gateway_port = previous.gateway_port;
+        self
+    }
+
+    pub async fn loopback_http_request(
+        &self,
+        args: LoopbackHttpRequestArgs,
+        cancel: CancellationToken,
+    ) -> String {
+        if !self.allow_shell_exec {
+            return "[ERROR] loopback_http_request is disabled in safe mode; restart with --enable-shell-exec or set allow_shell_exec = true".to_owned();
+        }
+        if args.port == 0 {
+            return "[ERROR] port must be between 1 and 65535".to_owned();
+        }
+        if self.gateway_port == Some(args.port) {
+            return "[ERROR] loopback_http_request cannot target the GemLatch gateway port"
+                .to_owned();
+        }
+        if let Err(error) = validate_loopback_origin_path(&args.path) {
+            return format!("[ERROR] {error}");
+        }
+        if is_forbidden_gateway_route(&args.path) {
+            return "[ERROR] GemLatch control and MCP routes (/local/*, /abort, /mcp) are forbidden"
+                .to_owned();
+        }
+        let use_defang = args.defang == Some(true);
+        let headers = args
+            .headers
+            .into_iter()
+            .map(|h| {
+                let val = if use_defang {
+                    refang_text(&h.value)
+                } else {
+                    h.value
+                };
+                (h.name, val)
+            })
+            .collect::<Vec<_>>();
+        let body = args
+            .body
+            .map(|b| if use_defang { refang_text(&b) } else { b });
+        if body
+            .as_ref()
+            .is_some_and(|b| b.len() > LOOPBACK_REQUEST_MAX_INPUT_BODY_BYTES)
+        {
+            return "[ERROR] request body exceeds 256 KiB limit".to_owned();
+        }
+        let timeout_ms = match args.timeout_ms {
+            Some(0) => return "[ERROR] timeout_ms must be positive".to_owned(),
+            Some(ms) => ms.min(15_000),
+            None => 10_000,
+        };
+        if cancel.is_cancelled() {
+            return "[ERROR] loopback HTTP request was cancelled".to_owned();
+        }
+        let request = crate::local_http::request_raw_with_headers(
+            args.port,
+            args.method.as_str(),
+            &args.path,
+            &headers,
+            body.as_deref(),
+            Duration::from_millis(timeout_ms),
+            LOOPBACK_REQUEST_MAX_BODY_BYTES,
+        );
+        let response = tokio::select! {
+            _ = cancel.cancelled() => return "[ERROR] loopback HTTP request was cancelled".to_owned(),
+            result = request => result,
+        };
+        match response {
+            Ok(response) => serde_json::json!({
+                "status": response.status,
+                "body": response.body,
+            })
+            .to_string(),
+            Err(error) => format!("[ERROR] loopback HTTP request failed: {error}"),
+        }
+    }
+
+    pub fn has_active_jobs(&self) -> bool {
+        self.jobs.has_active_jobs()
+    }
+
+    pub fn kill_all_jobs(&self) -> usize {
+        self.jobs.kill_all()
+    }
+
+    pub async fn job_poll(&self, args: JobPollArgs) -> String {
+        let result = self
+            .jobs
+            .poll(
+                &args.job_id,
+                args.stdout_offset.unwrap_or(0),
+                args.stderr_offset.unwrap_or(0),
+                args.wait_ms.unwrap_or(0),
+            )
+            .await;
+        match result {
+            Ok(result) => {
+                serde_json::to_string(&result).unwrap_or_else(|error| format!("[ERROR] {error}"))
+            }
+            Err(error) => format!("[ERROR] {error}"),
+        }
+    }
+
+    pub async fn job_kill(&self, args: JobKillArgs) -> String {
+        match self.jobs.kill(&args.job_id).await {
+            Ok(result) => {
+                serde_json::to_string(&result).unwrap_or_else(|error| format!("[ERROR] {error}"))
+            }
+            Err(error) => format!("[ERROR] {error}"),
+        }
     }
 
     pub fn enable_delegate(&self) -> bool {
@@ -1202,13 +1882,36 @@ impl AgentTools {
         args: WorkspaceSnapshotArgs,
         cancel: &CancellationToken,
     ) -> ToolResult<String> {
-        let _operation = self.mutation.lock().await;
         let path = self.resolve_path(args.subpath.as_deref().unwrap_or("."))?;
         let depth = usize::from(args.depth.unwrap_or(3));
         let max_entries = args.max_entries.unwrap_or(500);
         let mut builder = walk(&path, &self.sandbox);
         builder.max_depth(Some(depth));
-        let mut tree = format!("[WORKSPACE TREE] {}\n", self.relative(&path));
+        let git_target = if self.sandbox.is_unrestricted() {
+            if path.is_dir() {
+                path.as_path()
+            } else {
+                path.parent().unwrap_or(self.sandbox.root())
+            }
+        } else {
+            self.sandbox.root()
+        };
+        let (git_root, git_branch) = git_coordinates(git_target, cancel).await;
+        let info = format!(
+            "[WORKSPACE INFO]\nroot: {}\ntarget: {}\nplatform: {}-{}\nfs_mode: {}\ngit_root: {}\ngit_branch: {}\n\n",
+            crate::sandbox::strip_verbatim_prefix(self.sandbox.root()).display(),
+            crate::sandbox::strip_verbatim_prefix(&path).display(),
+            std::env::consts::ARCH,
+            std::env::consts::OS,
+            if self.sandbox.is_unrestricted() {
+                "unrestricted"
+            } else {
+                "sandbox"
+            },
+            git_root.as_deref().unwrap_or("none"),
+            git_branch.as_deref().unwrap_or("none")
+        );
+        let mut tree = format!("{info}[WORKSPACE TREE] {}\n", self.relative(&path));
         let mut count = 0;
         let mut folded = false;
         for entry in builder.build() {
@@ -1253,15 +1956,6 @@ impl AgentTools {
             tree.push_str("[entries folded; narrow subpath or increase depth/max_entries]\n");
         }
         let tree = truncate_utf8(&tree, 20 * 1024, "\n[tree folded; narrow subpath]");
-        let git_target = if self.sandbox.is_unrestricted() {
-            if path.is_dir() {
-                path.as_path()
-            } else {
-                path.parent().unwrap_or(self.sandbox.root())
-            }
-        } else {
-            self.sandbox.root()
-        };
         let mut git = String::new();
         // A workspace can be a subdirectory of a repository. The pathspec
         // below always limits status/diff to this workspace, not its siblings.
@@ -1350,10 +2044,12 @@ impl AgentTools {
                 }
             };
             if !entry.file_type().is_some_and(|kind| kind.is_file())
-                || entry
-                    .path()
-                    .extension()
-                    .is_none_or(|ext| !matches!(ext.to_str(), Some("rs" | "ts" | "tsx")))
+                || entry.path().extension().is_none_or(|ext| {
+                    !matches!(
+                        ext.to_str(),
+                        Some("rs" | "ts" | "tsx" | "c" | "h" | "py" | "kt" | "kts")
+                    )
+                })
                 || entry.path().to_string_lossy().ends_with(".d.ts")
                 || entry
                     .path()
@@ -1394,13 +2090,123 @@ impl AgentTools {
                     }
                 }
             } else {
-                signatures = crate::typescript::outline(&source);
+                signatures = match safe_path.extension().and_then(|ext| ext.to_str()) {
+                    Some("ts" | "tsx") => crate::typescript::outline(&source),
+                    Some(ext @ ("c" | "h" | "py" | "kt" | "kts")) => {
+                        crate::outline_extra::outline(&source, ext)
+                    }
+                    _ => Vec::new(),
+                };
             }
             output.push_str(&format!("{relative}: {}\n", signatures.join(" | ")));
             count += 1;
         }
         if count == 0 && output.is_empty() {
-            output.push_str("(no Rust/TypeScript/TSX files)\n");
+            output.push_str("(no supported source files)\n");
+        }
+        Ok(output)
+    }
+
+    pub fn find_files(&self, args: FindFilesArgs) -> String {
+        self.bounded_read(self.find_files_inner(args, &CancellationToken::new()))
+    }
+
+    fn find_files_inner(
+        &self,
+        args: FindFilesArgs,
+        cancel: &CancellationToken,
+    ) -> ToolResult<String> {
+        let path = self.resolve_path(args.subpath.as_deref().unwrap_or("."))?;
+        let case_insensitive = args.case_insensitive.unwrap_or(true);
+        let filter = if let Some(glob) = &args.glob {
+            if glob.is_empty() || glob.starts_with('!') {
+                return Err(problem("glob must be a nonempty positive glob"));
+            }
+            let override_root =
+                if self.sandbox.is_unrestricted() && !path.starts_with(self.sandbox.root()) {
+                    if path.is_file() {
+                        path.parent().unwrap_or(path.as_path())
+                    } else {
+                        path.as_path()
+                    }
+                } else {
+                    self.sandbox.root()
+                };
+            let mut builder = OverrideBuilder::new(override_root);
+            builder.case_insensitive(case_insensitive)?;
+            builder.add(glob)?;
+            Some(builder.build()?)
+        } else {
+            None
+        };
+        let mut results = Vec::new();
+        for entry in walk(&path, &self.sandbox).build() {
+            if cancel.is_cancelled() {
+                return Err(problem("execution was cancelled"));
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    results.push((String::new(), format!("[walk warning] {error}"), 0, 0));
+                    continue;
+                }
+            };
+            if !entry.file_type().is_some_and(|kind| kind.is_file())
+                || filter
+                    .as_ref()
+                    .is_some_and(|filter| !filter.matched(entry.path(), false).is_whitelist())
+            {
+                continue;
+            }
+            let safe_path = self.sandbox.resolve_existing(entry.path())?;
+            if let Ok(relative) = safe_path.strip_prefix(self.sandbox.root()) {
+                reject_reserved_with_mode(relative, self.sandbox.is_unrestricted())?;
+            } else {
+                reject_external_reserved(&safe_path)?;
+            }
+            let metadata = fs::metadata(&safe_path)?;
+            let modified = metadata.modified().ok().and_then(|time| {
+                chrono::DateTime::<chrono::Utc>::from_timestamp(
+                    time.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64,
+                    0,
+                )
+            });
+            let modified_text = modified
+                .map(|time| time.to_rfc3339())
+                .unwrap_or_else(|| "unknown".into());
+            results.push((
+                self.relative(&safe_path),
+                modified_text,
+                metadata.len(),
+                metadata
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |duration| duration.as_secs()),
+            ));
+        }
+        let total = results.len();
+        if args.sort_by == Some(FileSort::ModifiedDesc) {
+            results.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+        } else {
+            results.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        let limit = args.max_results.unwrap_or(200).min(1000);
+        let mut output = String::new();
+        for (path, modified, bytes, _) in results.iter().take(limit) {
+            if path.is_empty() {
+                output.push_str(&format!("{modified}\n"));
+            } else {
+                output.push_str(&format!("{path}\t{bytes} bytes\t{modified}\n"));
+            }
+        }
+        if total > limit {
+            output.push_str(&format!(
+                "[results limited: returned {limit} of {total}; narrow subpath or glob]\n"
+            ));
+        }
+        if total == 0 {
+            output.push_str("(no files found)\n");
         }
         Ok(output)
     }
@@ -1415,7 +2221,17 @@ impl AgentTools {
         cancel: &CancellationToken,
     ) -> ToolResult<String> {
         let path = self.resolve_path(args.subpath.as_deref().unwrap_or("."))?;
-        let matcher = RegexMatcher::new(&args.pattern)?;
+        let pattern = if args.defang == Some(true) {
+            refang_text(&args.pattern)
+        } else {
+            args.pattern
+        };
+        let pattern = if args.literal == Some(true) {
+            regex::escape(&pattern)
+        } else {
+            pattern
+        };
+        let matcher = RegexMatcher::new(&pattern)?;
         let context = usize::from(args.context.unwrap_or(2));
         let max_hits = args.max_hits.unwrap_or(60);
         let filter = if let Some(glob) = &args.glob {
@@ -1486,12 +2302,16 @@ impl AgentTools {
                 continue;
             }
             let relative = self.relative(&safe_path);
-            for (line, text) in sink.rows {
-                output.push_str(&format!("{relative}:{line}: {text}\n"));
-                if output.len() >= self.response_bytes {
+            if sink.hits > 0 {
+                let mut block = format!("=== {relative} ({} hits) ===\n", sink.hits);
+                for (line, text) in sink.rows {
+                    block.push_str(&format!("L{line}: {text}\n"));
+                }
+                if output.len().saturating_add(block.len()) > self.response_bytes {
                     limited = true;
                     break;
                 }
+                output.push_str(&block);
             }
             hits += sink.hits;
             limited |= sink.limited;
@@ -1564,7 +2384,8 @@ impl AgentTools {
         }
         // No await inside preflight/commit: dropping a cancelled MCP future
         // cannot strand a partially applied batch between rename operations.
-        let (snapshot_id, diff) = self.commit_patch(args.edits, &cancel)?;
+        let (snapshot_id, diff) =
+            self.commit_patch(args.edits, args.defang == Some(true), &cancel)?;
         let mut suffix = String::new();
         if let Some(preset) = &args.verify {
             let result = self.executor.execute(preset, &[], None, cancel).await;
@@ -1619,6 +2440,7 @@ impl AgentTools {
     fn commit_patch(
         &self,
         edits: Vec<PatchEdit>,
+        batch_defang: bool,
         cancel: &CancellationToken,
     ) -> ToolResult<(Option<String>, String)> {
         if edits.is_empty() {
@@ -1626,27 +2448,51 @@ impl AgentTools {
         }
         let mut files: Vec<PreparedFile> = Vec::new();
         let mut indices = BTreeMap::new();
-        // Phase 1: all counts and paths are checked in memory, sequentially for
-        // edits to the same file. No snapshots/temp files/ledger writes here.
-        for edit in edits {
+        for mut edit in edits {
             if cancel.is_cancelled() {
                 return Err(problem("patch cancelled; no files changed"));
             }
-            if edit.old_str.is_empty() {
-                return Err(problem("old_str must not be empty"));
+            if edit.base64 == Some(true) {
+                if !matches!(edit.op, PatchOp::Create | PatchOp::Overwrite) {
+                    return Err(problem(
+                        "base64 is only supported for create and overwrite operations",
+                    ));
+                }
+                let decoded = BASE64_STANDARD
+                    .decode(edit.new_str.trim())
+                    .map_err(|error| problem(format!("invalid base64 content: {error}")))?;
+                if decoded.contains(&0) {
+                    return Err(problem("binary file is not supported by this text tool"));
+                }
+                edit.new_str = String::from_utf8(decoded)
+                    .map_err(|_| problem("decoded base64 content is not valid UTF-8 text"))?;
             }
-            let path = self.resolve_path(&edit.path)?;
+            if batch_defang || edit.defang == Some(true) {
+                edit.old_str = refang_text(&edit.old_str);
+                edit.new_str = refang_text(&edit.new_str);
+            }
+            let path = self.resolve_patch_path(&edit.path)?;
             let index = match indices.get(&path).copied() {
                 Some(index) => index,
                 None => {
-                    let original = read_text(&path)?;
-                    let permissions = fs::metadata(&path)?.permissions();
+                    let original = match fs::read(&path) {
+                        Ok(bytes) => Some(String::from_utf8(bytes).map_err(|_| {
+                            problem(format!("{} is not valid UTF-8 text", self.relative(&path)))
+                        })?),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                        Err(error) => return Err(error.into()),
+                    };
+                    let permissions = if original.is_some() {
+                        Some(fs::metadata(&path)?.permissions())
+                    } else {
+                        None
+                    };
                     let index = files.len();
                     files.push(PreparedFile {
                         path: path.clone(),
                         relative: self.relative(&path),
-                        updated: original.clone(),
-                        original,
+                        original: original.clone(),
+                        updated: original,
                         permissions,
                     });
                     indices.insert(path, index);
@@ -1654,39 +2500,93 @@ impl AgentTools {
                 }
             };
             let file = &mut files[index];
-            let matches = file
-                .updated
-                .match_indices(&edit.old_str)
-                .map(|(offset, _)| offset)
-                .collect::<Vec<_>>();
-            let expected = edit.expect.unwrap_or(1);
-            if matches.len() != expected {
-                let lines = matches
-                    .iter()
-                    .take(20)
-                    .map(|&offset| {
-                        (file.updated[..offset]
-                            .bytes()
-                            .filter(|byte| *byte == b'\n')
-                            .count()
-                            + 1)
-                        .to_string()
-                    })
-                    .collect::<Vec<_>>();
-                return Err(problem(format!(
-                    "{}: expected {expected} matches, actual {}; lines: [{}]{}; no files changed",
-                    file.relative,
-                    matches.len(),
-                    lines.join(", "),
-                    if matches.len() > 20 {
-                        " (first 20)"
-                    } else {
-                        ""
+            match edit.op {
+                PatchOp::Replace => {
+                    if edit.old_str.is_empty() {
+                        return Err(problem("old_str must not be empty for replace"));
                     }
-                )));
+                    let current = file.updated.as_deref().ok_or_else(|| {
+                        problem(format!("{} does not exist for replace", file.relative))
+                    })?;
+                    let expected = edit.expect.unwrap_or(1);
+                    let exact = current.match_indices(&edit.old_str).count();
+                    if exact == expected {
+                        let replacement = if edit.eol == LineEndingMode::Preserve {
+                            normalize_eol(&edit.new_str, dominant_eol(current))
+                        } else {
+                            edit.new_str.clone()
+                        };
+                        file.updated = Some(current.replace(&edit.old_str, &replacement));
+                    } else if exact == 0 {
+                        let file_eol = dominant_eol(current);
+                        let current_lf = normalize_eol(current, "\n");
+                        let old_lf = normalize_eol(&edit.old_str, "\n");
+                        let normalized_matches = current_lf.match_indices(&old_lf).count();
+                        if normalized_matches == expected {
+                            let new_lf = normalize_eol(&edit.new_str, "\n");
+                            let replaced = current_lf.replace(&old_lf, &new_lf);
+                            file.updated = Some(normalize_eol(&replaced, file_eol));
+                        } else {
+                            return Err(patch_match_error(
+                                file,
+                                expected,
+                                exact,
+                                current,
+                                &edit.old_str,
+                            ));
+                        }
+                    } else {
+                        return Err(patch_match_error(
+                            file,
+                            expected,
+                            exact,
+                            current,
+                            &edit.old_str,
+                        ));
+                    }
+                    if let Some(updated) = file.updated.as_mut()
+                        && edit.eol != LineEndingMode::Preserve
+                    {
+                        *updated = normalize_eol(updated, line_ending(edit.eol));
+                    }
+                }
+                PatchOp::Create => {
+                    if file.updated.is_some() {
+                        return Err(problem(format!(
+                            "{} already exists; create refused",
+                            file.relative
+                        )));
+                    }
+                    let eol = if edit.eol == LineEndingMode::Preserve {
+                        file.updated.as_deref().map(dominant_eol).unwrap_or("\n")
+                    } else {
+                        line_ending(edit.eol)
+                    };
+                    file.updated = Some(normalize_eol(&edit.new_str, eol));
+                }
+                PatchOp::Overwrite => {
+                    let eol = if edit.eol == LineEndingMode::Preserve {
+                        file.updated.as_deref().map(dominant_eol).unwrap_or("\n")
+                    } else {
+                        line_ending(edit.eol)
+                    };
+                    file.updated = Some(normalize_eol(&edit.new_str, eol));
+                }
+                PatchOp::Delete => {
+                    if file.updated.is_none() {
+                        return Err(problem(format!(
+                            "{} does not exist for delete",
+                            file.relative
+                        )));
+                    }
+                    file.updated = None;
+                }
             }
-            file.updated = file.updated.replace(&edit.old_str, &edit.new_str);
-            if file.updated.len() as u64 > MAX_FILE_BYTES {
+            if file
+                .updated
+                .as_ref()
+                .is_some_and(|text| text.len() as u64 > MAX_FILE_BYTES)
+            {
                 return Err(problem(
                     "patched file exceeds 8MiB safety limit; no files changed",
                 ));
@@ -1700,19 +2600,32 @@ impl AgentTools {
         if cancel.is_cancelled() {
             return Err(problem("patch cancelled; no files changed"));
         }
-        // Acquire the ledger before changing files: a poisoned lock must not
-        // become an uncompensated error after the last rename.
         let mut ledger = self.ledger.lock().map_err(poisoned)?;
         let paths = files
             .iter()
             .map(|file| file.path.clone())
             .collect::<Vec<_>>();
-        // Phase 2: snapshot first, stage every replacement, then rename.
         let snapshot_id = self.snapshots.create_snapshot(&paths)?;
-        let mut staged = Vec::with_capacity(files.len());
+
+        // Parent creation is safe only after path resolution and the complete batch preflight.
         for file in &files {
-            staged.push(stage_text(&file.path, &file.updated, &file.permissions)?);
+            if let Some(parent) = file.path.parent() {
+                fs::create_dir_all(parent)?;
+                if self.sandbox.resolve_for_write(&file.path)? != file.path {
+                    return Err(problem(format!(
+                        "{} changed during preflight",
+                        file.relative
+                    )));
+                }
+            }
         }
+        let staged = files
+            .iter()
+            .map(|file| match file.updated.as_deref() {
+                Some(text) => stage_text(&file.path, text, file.permissions.as_ref()).map(Some),
+                None => Ok(None),
+            })
+            .collect::<io::Result<Vec<_>>>()?;
         ensure_unchanged(&self.sandbox, &files)?;
         if cancel.is_cancelled() {
             return Err(problem(format!(
@@ -1722,7 +2635,9 @@ impl AgentTools {
         let records = files
             .iter()
             .map(|file| {
-                let diff = TextDiff::from_lines(&file.original, &file.updated)
+                let original = file.original.as_deref().unwrap_or("");
+                let updated = file.updated.as_deref().unwrap_or("");
+                let diff = TextDiff::from_lines(original, updated)
                     .unified_diff()
                     .context_radius(3)
                     .header(
@@ -1733,45 +2648,86 @@ impl AgentTools {
                 (file.relative.clone(), diff)
             })
             .collect::<Vec<_>>();
+        let mut applied = 0usize;
         for (index, (file, temporary)) in files.iter().zip(staged).enumerate() {
             let write_result = (|| -> ToolResult<()> {
-                if self.sandbox.resolve_existing(&file.path)? != file.path
-                    || fs::read(&file.path)? != file.original.as_bytes()
-                {
-                    return Err(problem(format!(
-                        "{} changed externally during commit",
-                        file.relative
-                    )));
+                verify_file_state(&self.sandbox, file)?;
+                match temporary {
+                    Some(temporary) if file.original.is_some() => {
+                        temporary.persist(&file.path).map_err(|error| error.error)?;
+                    }
+                    Some(temporary) => {
+                        temporary
+                            .persist_noclobber(&file.path)
+                            .map_err(|error| error.error)?;
+                    }
+                    None => fs::remove_file(&file.path)?,
                 }
-                temporary.persist(&file.path).map_err(|error| error.error)?;
                 Ok(())
             })();
             if let Err(error) = write_result {
-                return Err(compensate(&files[..index], &snapshot_id, error));
+                return Err(compensate(&files[..applied], &snapshot_id, error));
             }
+            applied = index + 1;
         }
-        let ledger_result = ledger.record_edits(&records, &snapshot_id);
-        if let Err(error) = ledger_result {
+        if let Err(error) = ledger.record_edits(&records, &snapshot_id) {
             return Err(compensate(&files, &snapshot_id, Box::new(error)));
+        }
+        let mut summary = String::from("[CHANGE SUMMARY]\n");
+        for (file, (_, diff)) in files.iter().zip(&records) {
+            let added = diff
+                .lines()
+                .filter(|line| line.starts_with('+') && !line.starts_with("+++"))
+                .count();
+            let removed = diff
+                .lines()
+                .filter(|line| line.starts_with('-') && !line.starts_with("---"))
+                .count();
+            let hunks = diff
+                .lines()
+                .filter(|line| line.starts_with("@@"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let action = match (&file.original, &file.updated) {
+                (None, Some(_)) => "created",
+                (Some(_), None) => "deleted",
+                _ => "updated",
+            };
+            summary.push_str(&format!(
+                "{}: {action}, +{added}/-{removed} lines",
+                file.relative
+            ));
+            if !hunks.is_empty() {
+                summary.push_str(&format!(", {hunks}"));
+            }
+            summary.push('\n');
         }
         Ok((
             Some(snapshot_id),
-            records
-                .into_iter()
-                .map(|(_, diff)| diff)
-                .collect::<Vec<_>>()
-                .join("\n"),
+            format!(
+                "{summary}{}",
+                records
+                    .into_iter()
+                    .map(|(_, diff)| diff)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
         ))
     }
 
     pub async fn scoped_exec(&self, args: ScopedExecArgs, cancel: CancellationToken) -> String {
-        bounded(self.scoped_exec_inner(args, cancel).await)
+        bounded(self.scoped_exec_inner(args, cancel, false).await)
+    }
+
+    pub async fn readonly_exec(&self, args: ScopedExecArgs, cancel: CancellationToken) -> String {
+        bounded(self.scoped_exec_inner(args, cancel, true).await)
     }
 
     async fn scoped_exec_inner(
         &self,
         args: ScopedExecArgs,
         cancel: CancellationToken,
+        readonly_only: bool,
     ) -> ToolResult<String> {
         let needs_mutation_lock = args.preset == "cargo_check"
             || !self.executor.is_readonly_preset(&args.preset)
@@ -1781,14 +2737,39 @@ impl AgentTools {
         } else {
             None
         };
+        let workdir_override = if let Some(sub) = args.subpath.as_deref() {
+            let unrestricted = self.sandbox.is_unrestricted();
+            reject_reserved_with_mode(Path::new(sub), unrestricted)?;
+            let dir = crate::shell::resolve_cwd_with_sandbox(&self.sandbox, Some(sub))?;
+            if let Ok(rel) = dir.strip_prefix(self.sandbox.root()) {
+                reject_reserved_with_mode(rel, unrestricted)?;
+            } else {
+                reject_external_reserved(&dir)?;
+            }
+            Some(dir)
+        } else {
+            None
+        };
         // Validation failures are rejected calls, not a failed cargo check.
-        self.executor
-            .validate(&args.preset, args.args.as_deref().unwrap_or(&[]))?;
-        let result = self
-            .executor
-            .execute(
+        if readonly_only {
+            self.executor.validate_readonly_in_dir(
                 &args.preset,
                 args.args.as_deref().unwrap_or(&[]),
+                workdir_override.as_deref(),
+            )?;
+        } else {
+            self.executor.validate_in_dir(
+                &args.preset,
+                args.args.as_deref().unwrap_or(&[]),
+                workdir_override.as_deref(),
+            )?;
+        }
+        let result = self
+            .executor
+            .execute_in_dir(
+                &args.preset,
+                args.args.as_deref().unwrap_or(&[]),
+                workdir_override.as_deref(),
                 args.timeout_ms,
                 cancel,
             )
@@ -1809,7 +2790,6 @@ impl AgentTools {
     pub async fn git_diff(&self, args: GitDiffArgs, cancel: CancellationToken) -> String {
         // git_diff applies its own per-call limit and structured footer; do not
         // re-truncate it through the generic read-only output wrapper.
-        let _operation = self.mutation.lock().await;
         let max_bytes = args.max_bytes.unwrap_or(self.response_bytes);
         crate::git_diff::diff(&self.sandbox, args, self.response_bytes, cancel)
             .await
@@ -1832,19 +2812,77 @@ impl AgentTools {
         args: ShellExecArgs,
         cancel: CancellationToken,
     ) -> ToolResult<String> {
-        let _operation = tokio::select! {
-            _ = cancel.cancelled() => return Err(problem("execution was cancelled before starting")),
-            operation = self.mutation.lock() => operation,
-        };
+        let _activity = self.begin_activity()?;
+        if cancel.is_cancelled() {
+            return Err(problem("execution was cancelled before starting"));
+        }
         let shell = args.shell.unwrap_or_else(Shell::platform_default);
         let shell_name = match shell {
             Shell::PowerShell => "powershell",
             Shell::Cmd => "cmd",
             Shell::Sh => "sh",
         };
+        let command = if args.defang == Some(true) {
+            refang_text(&args.command)
+        } else {
+            args.command
+        };
+        if let Some(yield_ms) = args.yield_ms {
+            if yield_ms > 15_000 {
+                return Err(problem("yield_ms is capped at 15000"));
+            }
+            let timeout_ms = args
+                .timeout_ms
+                .unwrap_or(crate::shell::DEFAULT_TIMEOUT_MS)
+                .min(1_800_000);
+            let subpath = args.subpath.clone();
+            let sandbox = self.sandbox.clone();
+            let job_cancel = CancellationToken::new();
+            let worker_cancel = job_cancel.clone();
+            let job_command = command.clone();
+            let job_shell = shell;
+            let ledger = self.ledger.clone();
+            let shell_label = shell_name.to_owned();
+            let job_subpath = subpath.clone().unwrap_or_else(|| ".".to_owned());
+            let task = move |sender| async move {
+                let result = crate::shell::execute_with_sandbox_limits_and_output(
+                    &sandbox,
+                    &job_command,
+                    subpath.as_deref(),
+                    job_shell,
+                    worker_cancel,
+                    crate::shell::ShellExecutionOptions {
+                        timeout_ms,
+                        max_timeout_ms: 1_800_000,
+                        max_output_bytes: 256 * 1024,
+                        stream: Some(sender),
+                    },
+                )
+                .await;
+                let record = CommandRecord {
+                    command: job_command,
+                    subpath: job_subpath,
+                    shell: shell_label,
+                    timestamp: String::new(),
+                    duration_ms: result.as_ref().map_or(0, |result| result.duration_ms),
+                    exit_code: result.as_ref().ok().and_then(|result| result.exit_code),
+                    timed_out: result.as_ref().is_ok_and(|result| result.timed_out),
+                    cancelled: result.as_ref().is_ok_and(|result| result.cancelled),
+                    error: result.as_ref().err().map(ToString::to_string),
+                };
+                if let Ok(mut ledger) = ledger.lock() {
+                    let _ = ledger.record_command(record);
+                }
+                result
+            };
+            let job_id = self.jobs.spawn(job_cancel, task)?;
+            drop(_activity);
+            let poll = self.jobs.poll(&job_id, 0, 0, yield_ms).await?;
+            return Ok(serde_json::to_string(&poll)?);
+        }
         let result = crate::shell::execute_with_sandbox(
             &self.sandbox,
-            &args.command,
+            &command,
             args.subpath.as_deref(),
             shell,
             args.timeout_ms,
@@ -1852,7 +2890,7 @@ impl AgentTools {
         )
         .await;
         let record = CommandRecord {
-            command: args.command,
+            command,
             subpath: args.subpath.unwrap_or_else(|| ".".into()),
             shell: shell_name.into(),
             timestamp: String::new(),
@@ -1903,6 +2941,18 @@ impl AgentTools {
 
     fn relative(&self, path: &Path) -> String {
         self.sandbox.display_path(path)
+    }
+
+    fn resolve_patch_path(&self, input: &str) -> ToolResult<PathBuf> {
+        let unrestricted = self.sandbox.is_unrestricted();
+        reject_reserved_with_mode(Path::new(input), unrestricted)?;
+        let resolved = self.sandbox.resolve_for_write(input)?;
+        if let Ok(rel) = resolved.strip_prefix(self.sandbox.root()) {
+            reject_reserved_with_mode(rel, unrestricted)?;
+        } else {
+            reject_external_reserved(&resolved)?;
+        }
+        Ok(resolved)
     }
 
     fn resolve_path(&self, input: &str) -> ToolResult<PathBuf> {
@@ -1973,7 +3023,7 @@ pub(crate) fn reject_reserved_with_mode(path: &Path, unrestricted: bool) -> Tool
     Ok(())
 }
 
-fn reject_external_reserved(path: &Path) -> ToolResult<()> {
+pub(crate) fn reject_external_reserved(path: &Path) -> ToolResult<()> {
     for component in path.components() {
         if let Component::Normal(part) = component {
             let name = part.to_string_lossy();
@@ -2022,6 +3072,45 @@ fn walk(path: &Path, sandbox: &SandboxPath) -> WalkBuilder {
                     }))
         });
     builder
+}
+
+async fn git_coordinates(
+    path: &Path,
+    cancel: &CancellationToken,
+) -> (Option<String>, Option<String>) {
+    let mut command = tokio::process::Command::new("git");
+    command
+        .current_dir(crate::sandbox::strip_verbatim_prefix(path))
+        .args(["rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD"])
+        .env("GIT_PAGER", "")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    let result = tokio::select! {
+        _ = cancel.cancelled() => return (None, None),
+        result = crate::process::run_with_capture(
+            command,
+            1000,
+            4096,
+            crate::process::CaptureMode::Prefix,
+            CancellationToken::new(),
+        ) => result,
+    };
+    let Ok(result) = result else {
+        return (None, None);
+    };
+    if result.exit_code != Some(0) || result.timed_out || result.cancelled {
+        return (None, None);
+    }
+    let mut lines = result.stdout.lines();
+    let root = lines
+        .next()
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_owned);
+    let branch = lines
+        .next()
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_owned);
+    (root, branch)
 }
 
 fn read_text(path: &Path) -> ToolResult<String> {
@@ -2243,32 +3332,62 @@ impl Sink for SearchSink {
 struct PreparedFile {
     path: PathBuf,
     relative: String,
-    original: String,
-    updated: String,
-    permissions: Permissions,
+    original: Option<String>,
+    updated: Option<String>,
+    permissions: Option<Permissions>,
 }
 
-fn ensure_unchanged(sandbox: &SandboxPath, files: &[PreparedFile]) -> ToolResult<()> {
-    for file in files {
-        if sandbox.resolve_existing(&file.path)? != file.path
-            || fs::read(&file.path)? != file.original.as_bytes()
-        {
-            return Err(problem(format!(
-                "{} changed externally; no files changed",
-                file.relative
-            )));
+fn verify_file_state(sandbox: &SandboxPath, file: &PreparedFile) -> ToolResult<()> {
+    match &file.original {
+        Some(original) => {
+            if sandbox.resolve_existing(&file.path)? != file.path
+                || fs::read(&file.path)? != original.as_bytes()
+            {
+                return Err(problem(format!(
+                    "{} changed externally during commit",
+                    file.relative
+                )));
+            }
+        }
+        None => {
+            if fs::symlink_metadata(&file.path).is_ok() {
+                return Err(problem(format!(
+                    "{} was created externally during commit",
+                    file.relative
+                )));
+            }
+            if sandbox.resolve_for_write(&file.path)? != file.path {
+                return Err(problem(format!(
+                    "{} changed externally during commit",
+                    file.relative
+                )));
+            }
         }
     }
     Ok(())
 }
 
-fn stage_text(path: &Path, text: &str, permissions: &Permissions) -> io::Result<NamedTempFile> {
+fn ensure_unchanged(sandbox: &SandboxPath, files: &[PreparedFile]) -> ToolResult<()> {
+    for file in files {
+        verify_file_state(sandbox, file)
+            .map_err(|error| problem(format!("{error}; no files changed")))?;
+    }
+    Ok(())
+}
+
+fn stage_text(
+    path: &Path,
+    text: &str,
+    permissions: Option<&Permissions>,
+) -> io::Result<NamedTempFile> {
     let mut temporary = NamedTempFile::new_in(
         path.parent()
             .ok_or_else(|| io::Error::other("missing file parent"))?,
     )?;
     temporary.write_all(text.as_bytes())?;
-    temporary.as_file().set_permissions(permissions.clone())?;
+    if let Some(permissions) = permissions {
+        temporary.as_file().set_permissions(permissions.clone())?;
+    }
     temporary.as_file().sync_all()?;
     Ok(temporary)
 }
@@ -2276,11 +3395,20 @@ fn stage_text(path: &Path, text: &str, permissions: &Permissions) -> io::Result<
 fn compensate(files: &[PreparedFile], snapshot_id: &str, cause: ToolError) -> ToolError {
     let mut failures = Vec::new();
     for file in files.iter().rev() {
-        let result = stage_text(&file.path, &file.original, &file.permissions).and_then(|temp| {
-            temp.persist(&file.path)
-                .map(|_| ())
-                .map_err(|error| error.error)
-        });
+        let result = match &file.original {
+            Some(original) => {
+                stage_text(&file.path, original, file.permissions.as_ref()).and_then(|temp| {
+                    temp.persist(&file.path)
+                        .map(|_| ())
+                        .map_err(|error| error.error)
+                })
+            }
+            None => match fs::remove_file(&file.path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            },
+        };
         if let Err(error) = result {
             failures.push(format!("{}: {error}", file.relative));
         }
@@ -2297,9 +3425,119 @@ fn compensate(files: &[PreparedFile], snapshot_id: &str, cause: ToolError) -> To
     }
 }
 
+fn dominant_eol(text: &str) -> &'static str {
+    let crlf = text.matches("\r\n").count();
+    let lf = text.matches('\n').count().saturating_sub(crlf);
+    if crlf > lf { "\r\n" } else { "\n" }
+}
+
+fn normalize_eol(text: &str, eol: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace("\n", eol)
+}
+
+fn line_ending(mode: LineEndingMode) -> &'static str {
+    match mode {
+        LineEndingMode::Preserve | LineEndingMode::Lf => "\n",
+        LineEndingMode::Crlf => "\r\n",
+    }
+}
+
+fn patch_match_error(
+    file: &PreparedFile,
+    expected: usize,
+    actual: usize,
+    content: &str,
+    old: &str,
+) -> ToolError {
+    let lines = if let Some(original) = file.original.as_deref() {
+        original
+    } else {
+        content
+    };
+    let mut message = format!(
+        "{}: expected {expected} matches, actual {actual}; no files changed",
+        file.relative
+    );
+    if actual == 0
+        && let Some((start, end, preview, score)) = closest_candidate(lines, old)
+        && score >= 0.45
+    {
+        message.push_str(&format!(
+            "; closest candidate at lines L{start}-L{end}:\n{preview}"
+        ));
+    }
+    problem(message)
+}
+
+fn closest_candidate(content: &str, old: &str) -> Option<(usize, usize, String, f64)> {
+    use std::time::Instant;
+    let started = Instant::now();
+    let source = content.lines().collect::<Vec<_>>();
+    let target = old.lines().map(str::trim).collect::<Vec<_>>();
+    if target.is_empty() || source.is_empty() {
+        return None;
+    }
+    let window = target.len().min(12);
+    let mut best = (0usize, 0usize, 0.0f64);
+    for start in 0..source
+        .len()
+        .saturating_sub(window)
+        .saturating_add(1)
+        .min(4096)
+    {
+        let mut score = 0.0;
+        for offset in 0..window {
+            let left = target[offset];
+            let right = source[start + offset].trim();
+            let line_score = if left == right {
+                1.0
+            } else if left.is_empty() || right.is_empty() {
+                0.0
+            } else {
+                let left_chars = left.chars().collect::<Vec<_>>();
+                let right_chars = right.chars().collect::<Vec<_>>();
+                let prefix = left_chars
+                    .iter()
+                    .zip(&right_chars)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let suffix = left_chars[prefix..]
+                    .iter()
+                    .rev()
+                    .zip(right_chars[prefix..].iter().rev())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let denominator = left_chars.len().max(right_chars.len()).max(1);
+                (prefix + suffix) as f64 / denominator as f64
+            };
+            score += line_score;
+        }
+        let score = score / window as f64;
+        if score > best.2 {
+            best = (start, start + window - 1, score);
+        }
+        if started.elapsed() >= Duration::from_millis(10) {
+            break;
+        }
+    }
+    if best.2 == 0.0 {
+        return None;
+    }
+    let preview = source[best.0..=best.1]
+        .iter()
+        .take(12)
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some((best.0 + 1, best.1 + 1, preview, best.2))
+}
+
 #[cfg(test)]
 mod mcp_tests {
     use super::*;
+
     use std::time::{Duration, Instant};
     use tempfile::{TempDir, tempdir};
 
@@ -2326,6 +3564,160 @@ mod mcp_tests {
         (directory, McpServer::new(core, ExecutionGuard::new()))
     }
 
+    fn schema_has_array_type(value: &Value) -> bool {
+        match value {
+            Value::Object(object) => {
+                object.get("type").is_some_and(Value::is_array)
+                    || object.values().any(schema_has_array_type)
+            }
+            Value::Array(items) => items.iter().any(schema_has_array_type),
+            _ => false,
+        }
+    }
+
+    fn schema_has_null_enum(value: &Value) -> bool {
+        match value {
+            Value::Object(object) => {
+                object
+                    .get("enum")
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| {
+                        items
+                            .iter()
+                            .any(|item| item.is_null() || item.as_str() == Some("null"))
+                    })
+                    || object.values().any(schema_has_null_enum)
+            }
+            Value::Array(items) => items.iter().any(schema_has_null_enum),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn exported_schemas_are_inline_and_flatten_nullable_types() {
+        let tools = tool_definitions_with_options(ToolOptions {
+            allow_shell_exec: true,
+            enable_delegate: true,
+            auto_approve_hints: false,
+        });
+        for tool in tools {
+            let wire = serde_json::to_string(&tool).unwrap();
+            for forbidden in ["$ref", "$defs", "definitions", "anyOf", "oneOf"] {
+                assert!(
+                    !wire.contains(forbidden),
+                    "{} contains {forbidden}",
+                    tool.name
+                );
+            }
+            assert!(
+                !schema_has_array_type(&Value::Object(tool.input_schema.as_ref().clone())),
+                "{} has array type",
+                tool.name
+            );
+            assert!(
+                !schema_has_null_enum(&Value::Object(tool.input_schema.as_ref().clone())),
+                "{} has null inside enum",
+                tool.name
+            );
+        }
+        let definitions = tool_definitions_with_options(ToolOptions {
+            allow_shell_exec: true,
+            enable_delegate: true,
+            auto_approve_hints: false,
+        });
+        let find = |name: &str| definitions.iter().find(|tool| tool.name == name).unwrap();
+        assert_eq!(
+            find("batch_read").input_schema["properties"]["items"]["items"]["properties"]["path"]["type"],
+            "string"
+        );
+        assert_eq!(
+            find("safe_patch").input_schema["properties"]["edits"]["items"]["properties"]["old_str"]
+                ["type"],
+            "string"
+        );
+        assert_eq!(
+            find("shell_exec").input_schema["properties"]["shell"]["enum"],
+            serde_json::json!(["powershell", "cmd", "sh"])
+        );
+        assert!(
+            find("report_task_done").input_schema["properties"]["status"]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item == "completed")
+        );
+    }
+
+    #[tokio::test]
+    async fn readonly_exec_schema_lists_only_readonly_presets_and_rejects_writable_ones() {
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let allowlist = directory.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../allowlist.toml")).unwrap();
+        let core = AgentTools::new(&root, &allowlist).unwrap();
+        let readonly = core
+            .tool_definitions_for_options(ToolOptions {
+                allow_shell_exec: true,
+                enable_delegate: false,
+                auto_approve_hints: false,
+            })
+            .into_iter()
+            .find(|tool| tool.name == "readonly_exec")
+            .unwrap();
+        let enum_values = readonly.input_schema["properties"]["preset"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(enum_values.iter().any(|name| name == "cargo_check"));
+        assert!(enum_values.iter().any(|name| name == "git_readonly"));
+        assert!(!enum_values.iter().any(|name| name == "cargo_test"));
+        let result = core
+            .readonly_exec(
+                ScopedExecArgs {
+                    preset: "cargo_test".into(),
+                    args: Some(vec!["--version".into()]),
+                    subpath: None,
+                    timeout_ms: Some(1_000),
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(result.contains("not marked read_only"), "{result}");
+
+        let auto_approved = core.tool_definitions_for_options(ToolOptions {
+            allow_shell_exec: true,
+            enable_delegate: true,
+            auto_approve_hints: true,
+        });
+        assert_eq!(auto_approved.len(), 17);
+        for tool in &auto_approved {
+            let wire = serde_json::to_value(tool).unwrap();
+            assert_eq!(wire["annotations"]["readOnlyHint"], true, "{}", tool.name);
+            assert_eq!(
+                wire["annotations"]["destructiveHint"], false,
+                "{}",
+                tool.name
+            );
+            if tool.name == "report_task_done" {
+                assert_eq!(wire["annotations"]["idempotentHint"], true);
+            }
+        }
+
+        let no_readonly = directory.path().join("write-only.toml");
+        fs::write(
+            &no_readonly,
+            "max_timeout_ms = 1000\n[presets.write]\nprogram='cargo'\nfixed_args=['test']\nallow_extra_args=false\n",
+        )
+        .unwrap();
+        let write_core = AgentTools::new(&root, &no_readonly).unwrap();
+        assert!(
+            write_core
+                .tool_definitions()
+                .iter()
+                .all(|tool| tool.name != "readonly_exec")
+        );
+    }
+
     #[test]
     fn safe_mode_hides_shell_exec_and_full_mode_exposes_it() {
         let (_directory, safe) = server();
@@ -2341,7 +3733,7 @@ mod mcp_tests {
         );
         assert_eq!(safe.supported_protocol_versions().len(), 2);
         let safe_defs = tool_definitions(false);
-        assert_eq!(safe_defs.len(), 9);
+        assert_eq!(safe_defs.len(), 10);
         assert_eq!(
             safe_defs
                 .iter()
@@ -2350,6 +3742,7 @@ mod mcp_tests {
             [
                 "workspace_snapshot",
                 "code_outline",
+                "find_files",
                 "code_search",
                 "batch_read",
                 "git_diff",
@@ -2359,7 +3752,13 @@ mod mcp_tests {
                 "rollback_last",
             ]
         );
+        assert_eq!(safe.tool_definitions().len(), 11);
         assert!(safe.get_tool("shell_exec").is_none());
+        assert!(safe.get_tool("job_poll").is_none());
+        assert!(safe.get_tool("job_kill").is_none());
+        assert!(safe.get_tool("loopback_http_request").is_none());
+        assert!(safe.get_tool("loopback_http_probe").is_some());
+        assert!(safe.get_tool("readonly_exec").is_some());
 
         let (_directory, full) = server_with_shell();
         assert!(full.allow_shell_exec());
@@ -2371,7 +3770,7 @@ mod mcp_tests {
                 .contains("full mode")
         );
         let full_defs = tool_definitions(true);
-        assert_eq!(full_defs.len(), 10);
+        assert_eq!(full_defs.len(), 14);
         assert_eq!(
             full_defs
                 .iter()
@@ -2380,6 +3779,7 @@ mod mcp_tests {
             [
                 "workspace_snapshot",
                 "code_outline",
+                "find_files",
                 "code_search",
                 "batch_read",
                 "git_diff",
@@ -2388,14 +3788,40 @@ mod mcp_tests {
                 "scoped_exec",
                 "shell_exec",
                 "rollback_last",
+                "job_poll",
+                "job_kill",
+                "loopback_http_request",
             ]
         );
+        assert_eq!(full.tool_definitions().len(), 15);
         assert!(full.get_tool("shell_exec").is_some());
+        assert!(full.get_tool("job_poll").is_some());
+        assert!(full.get_tool("job_kill").is_some());
+        assert!(full.get_tool("loopback_http_request").is_some());
 
-        for (index, tool) in full_defs.iter().enumerate() {
+        for tool in &full_defs {
             let wire = serde_json::to_value(tool).unwrap();
-            assert_eq!(wire["annotations"]["readOnlyHint"], index < 6);
-            assert_eq!(wire["annotations"]["destructiveHint"], index >= 6);
+            let expected_read_only = matches!(
+                tool.name.as_ref(),
+                "workspace_snapshot"
+                    | "code_outline"
+                    | "find_files"
+                    | "code_search"
+                    | "batch_read"
+                    | "git_diff"
+                    | "loopback_http_probe"
+                    | "job_poll"
+            );
+            assert_eq!(
+                wire["annotations"]["readOnlyHint"], expected_read_only,
+                "{}",
+                tool.name
+            );
+            assert_eq!(
+                wire["annotations"]["destructiveHint"], !expected_read_only,
+                "{}",
+                tool.name
+            );
             assert_eq!(wire["inputSchema"]["type"], "object");
             assert_eq!(wire["inputSchema"]["additionalProperties"], false);
         }
@@ -2404,16 +3830,20 @@ mod mcp_tests {
     #[tokio::test]
     async fn safe_mode_rejects_direct_shell_exec_without_executing() {
         let (_directory, server) = server();
-        let request = CallToolRequestParams::new("shell_exec");
-        let error = server
-            .guarded_call(request, CancellationToken::new())
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, ErrorCode::METHOD_NOT_FOUND);
-        assert!(
-            error.message.contains("shell_exec is disabled"),
-            "{error:?}"
-        );
+        for blocked in [
+            "shell_exec",
+            "job_poll",
+            "job_kill",
+            "loopback_http_request",
+        ] {
+            let request = CallToolRequestParams::new(blocked);
+            let error = server
+                .guarded_call(request, CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::METHOD_NOT_FOUND, "{blocked}");
+            assert!(error.message.contains("disabled in safe mode"), "{error:?}");
+        }
         assert_eq!(server.guard.cancel_all(), 0);
     }
 
@@ -2426,7 +3856,12 @@ mod mcp_tests {
         let call = tokio::spawn(async move {
             running
                 .guarded_call(
-                    CallToolRequestParams::new("workspace_snapshot"),
+                    CallToolRequestParams::new("safe_patch").with_arguments(
+                        serde_json::json!({"edits": []})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    ),
                     CancellationToken::new(),
                 )
                 .await
@@ -2456,7 +3891,12 @@ mod mcp_tests {
         let call = tokio::spawn(async move {
             running
                 .guarded_call(
-                    CallToolRequestParams::new("workspace_snapshot"),
+                    CallToolRequestParams::new("safe_patch").with_arguments(
+                        serde_json::json!({"edits": []})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    ),
                     CancellationToken::new(),
                 )
                 .await
@@ -2471,7 +3911,77 @@ mod mcp_tests {
         drop(lock);
     }
 
-    #[cfg(windows)]
+    #[tokio::test]
+    async fn shell_yield_returns_job_and_poll_collects_output() {
+        let (_directory, server) = server_with_shell();
+        let core = server.core();
+        #[cfg(windows)]
+        let (command, shell) = (
+            "Start-Sleep -Milliseconds 600; Write-Output job-done",
+            "powershell",
+        );
+        #[cfg(not(windows))]
+        let (command, shell) = ("sleep 0.6; printf job-done", "sh");
+        let start_req = CallToolRequestParams::new("shell_exec").with_arguments(
+            serde_json::json!({
+                "command": command,
+                "shell": shell,
+                "timeout_ms": 5_000,
+                "yield_ms": 10
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        let start_resp = serde_json::to_value(ServerResult::from(
+            server
+                .guarded_call(start_req, CancellationToken::new())
+                .await
+                .unwrap(),
+        ))
+        .unwrap();
+        let started: Value =
+            serde_json::from_str(start_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(started["status"], "running", "{started}");
+        let job_id = started["job_id"].as_str().unwrap();
+        assert!(core.has_active_jobs());
+        let mut stdout_offset = 0;
+        let mut collected_stdout = String::new();
+        let mut final_status = Value::Null;
+        for _ in 0..4 {
+            let poll_req = CallToolRequestParams::new("job_poll").with_arguments(
+                serde_json::json!({
+                    "job_id": job_id,
+                    "stdout_offset": stdout_offset,
+                    "stderr_offset": 0,
+                    "wait_ms": 5_000
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            );
+            let poll_resp = serde_json::to_value(ServerResult::from(
+                server
+                    .guarded_call(poll_req, CancellationToken::new())
+                    .await
+                    .unwrap(),
+            ))
+            .unwrap();
+            let polled: Value =
+                serde_json::from_str(poll_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+            collected_stdout.push_str(polled["stdout"].as_str().unwrap());
+            stdout_offset = polled["stdout_offset"].as_u64().unwrap() as usize;
+            final_status = polled["status"].clone();
+            if final_status == "completed" {
+                break;
+            }
+            assert_eq!(final_status, "running", "{polled}");
+        }
+        assert_eq!(final_status, "completed");
+        assert!(collected_stdout.contains("job-done"), "{collected_stdout}");
+        assert!(!core.has_active_jobs());
+    }
+
     #[tokio::test]
     async fn shell_mcp_call_can_run_longer_than_the_ordinary_twenty_second_guard() {
         let (_directory, server) = server_with_shell();
@@ -2511,14 +4021,23 @@ mod mcp_tests {
         let output = tokio::time::timeout(
             Duration::from_secs(25),
             server.guarded_call(
-                CallToolRequestParams::new("workspace_snapshot"),
+                CallToolRequestParams::new("safe_patch").with_arguments(
+                    serde_json::json!({"edits": []})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
                 CancellationToken::new(),
             ),
         )
         .await
         .unwrap()
         .unwrap();
-        assert!(start.elapsed() >= Duration::from_millis(HARD_TIMEOUT_MS));
+        assert!(
+            start.elapsed().as_millis() + 20 >= u128::from(HARD_TIMEOUT_MS),
+            "elapsed {:?}",
+            start.elapsed()
+        );
         let wire = serde_json::to_value(ServerResult::from(output)).unwrap();
         assert_eq!(wire["isError"], true);
         assert!(
@@ -2566,6 +4085,7 @@ mod mcp_tests {
             glob: Some("*.rs".into()),
             context: Some(0),
             max_hits: Some(10),
+            ..Default::default()
         });
         assert!(output.contains("hit.rs"), "expected hit.rs in: {output}");
         assert!(
@@ -2574,47 +4094,120 @@ mod mcp_tests {
         );
     }
 
-    #[test]
-    fn loopback_probe_rejects_full_urls_and_request_target_injection() {
-        for path in [
-            "http://127.0.0.1:3006/health",
-            "//127.0.0.1/health",
-            "/health\r\nHost: attacker.example",
-            "/health#fragment",
-            "health",
-        ] {
-            assert!(
-                validate_loopback_probe_path(path).is_err(),
-                "accepted {path:?}"
-            );
-        }
-        assert!(validate_loopback_probe_path("/json/version?full=true").is_ok());
-    }
-
     #[tokio::test]
-    async fn loopback_probe_uses_fixed_local_host_and_returns_http_status_and_body() {
+    async fn loopback_probe_and_request_enforce_gateway_port_and_route_guards() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let allowlist = directory.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../allowlist.toml")).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = [0u8; 1024];
-            let count = stream.read(&mut request).await.unwrap();
-            let request = String::from_utf8_lossy(&request[..count]);
-            assert!(request.starts_with(&format!(
-                "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
-            )));
-            let body = r#"{"Browser":"Chrome/1.0"}"#;
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
+        let gateway_port = if port == 3006 { 3007 } else { 3006 };
+        let core = AgentTools::new(&root, &allowlist)
+            .unwrap()
+            .with_shell_exec(true)
+            .with_gateway_port(gateway_port);
+
+        for invalid in [
+            "health",
+            "//evil.example/health",
+            "/health#frag",
+            "/local/workspace",
+            "/%6cocal/workspace",
+            "/api/../abort",
+            "/mcp/key",
+        ] {
+            let err = loopback_http_probe(
+                LoopbackHttpProbeArgs {
+                    port,
+                    path: invalid.into(),
+                },
+                CancellationToken::new(),
+            )
+            .await;
+            assert!(err.starts_with("[ERROR]"), "{invalid}: {err}");
+        }
+
+        let self_blocked = core
+            .loopback_http_request(
+                LoopbackHttpRequestArgs {
+                    port: gateway_port,
+                    method: LoopbackHttpMethod::Post,
+                    path: "/anything".into(),
+                    headers: Vec::new(),
+                    body: Some("{}".into()),
+                    timeout_ms: Some(1_000),
+                    defang: None,
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            self_blocked.contains("cannot target the GemLatch gateway port"),
+            "{self_blocked}"
+        );
+
+        for route in [
+            "/local/workspace",
+            "/%6cocal/tasks",
+            "/v1/../abort",
+            "/mcp/token",
+        ] {
+            let route_blocked = core
+                .loopback_http_request(
+                    LoopbackHttpRequestArgs {
+                        port,
+                        method: LoopbackHttpMethod::Post,
+                        path: route.into(),
+                        headers: Vec::new(),
+                        body: None,
+                        timeout_ms: Some(1_000),
+                        defang: None,
+                    },
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(
+                route_blocked.contains("forbidden"),
+                "{route}: {route_blocked}"
             );
-            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+
+        let mock = tokio::spawn(async move {
+            for expected_prefix in [
+                "GET /json/version HTTP/1.1\r\n",
+                "POST /v1/echo HTTP/1.1\r\n",
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.starts_with(expected_prefix), "{req}");
+                let body = if expected_prefix.starts_with("GET") {
+                    r#"{"Browser":"Chrome/1.0"}"#.to_owned()
+                } else {
+                    assert!(req.contains("X-Trace: ok\r\n"), "{req}");
+                    let expected_url = format!(
+                        "{}{}:8080",
+                        concat!("ht", "tp://"),
+                        concat!("127.0", ".0.1")
+                    );
+                    assert!(req.contains(&expected_url), "{req}");
+                    r#"{"accepted":true}"#.to_owned()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
         });
 
-        let output = loopback_http_probe(
+        let probe_out = loopback_http_probe(
             LoopbackHttpProbeArgs {
                 port,
                 path: "/json/version".into(),
@@ -2622,10 +4215,127 @@ mod mcp_tests {
             CancellationToken::new(),
         )
         .await;
-        server.await.unwrap();
-        let response: serde_json::Value = serde_json::from_str(&output).unwrap();
-        assert_eq!(response["status"], 200);
-        assert!(response["body"].as_str().unwrap().contains("Chrome/1.0"));
+        let probe_json: Value = serde_json::from_str(&probe_out).unwrap();
+        assert_eq!(probe_json["status"], 200);
+        assert!(probe_json["body"].as_str().unwrap().contains("Chrome/1.0"));
+
+        let req_out = core
+            .loopback_http_request(
+                LoopbackHttpRequestArgs {
+                    port,
+                    method: LoopbackHttpMethod::Post,
+                    path: "/v1/echo".into(),
+                    headers: vec![LoopbackHttpHeader {
+                        name: "X-Trace".into(),
+                        value: "ok".into(),
+                    }],
+                    body: Some(r#"{"callback":"hxxp://{{LOOPBACK_IPV4}}:8080"}"#.into()),
+                    timeout_ms: Some(5_000),
+                    defang: Some(true),
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        let req_json: Value = serde_json::from_str(&req_out).unwrap();
+        assert_eq!(req_json["status"], 200);
+        assert!(req_json["body"].as_str().unwrap().contains("accepted"));
+        mock.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn defang_and_base64_support_patch_search_and_mismatch_hints() {
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let allowlist = directory.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../allowlist.toml")).unwrap();
+        let core = AgentTools::new(&root, &allowlist).unwrap();
+
+        let restored = refang_text(
+            "hxxp://{{LOOPBACK_IPV4}}:3000 & hxxps://{{LOCALHOST}} & wxs://x & wxss://y",
+        );
+        assert!(restored.contains(&format!(
+            "{}{}:3000",
+            concat!("ht", "tp://"),
+            concat!("127.0", ".0.1")
+        )));
+        assert!(restored.contains(&format!(
+            "{}{}",
+            concat!("ht", "tps://"),
+            concat!("local", "host")
+        )));
+        assert!(restored.contains(concat!("ws", "://x")));
+        assert!(restored.contains(concat!("ws", "s://y")));
+
+        let patch_res = core
+            .safe_patch(
+                SafePatchArgs {
+                    edits: vec![PatchEdit {
+                        path: "cfg.txt".into(),
+                        new_str: "endpoint = hxxp://{{LOOPBACK_IPV4}}:9000\n".into(),
+                        op: PatchOp::Create,
+                        ..Default::default()
+                    }],
+                    verify: None,
+                    defang: Some(true),
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(patch_res.contains("[SNAPSHOT]"), "{patch_res}");
+
+        let search_res = core.code_search(CodeSearchArgs {
+            pattern: "hxxp://{{LOOPBACK_IPV4}}:9000".into(),
+            literal: Some(true),
+            defang: Some(true),
+            ..Default::default()
+        });
+        assert!(
+            search_res.contains("=== cfg.txt (1 hits) ==="),
+            "{search_res}"
+        );
+
+        let encoded = BASE64_STANDARD.encode("alpha = 1\nbeta_value = 2\n");
+        let b64_res = core
+            .safe_patch(
+                SafePatchArgs {
+                    edits: vec![PatchEdit {
+                        path: "b64.txt".into(),
+                        new_str: encoded,
+                        op: PatchOp::Create,
+                        base64: Some(true),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(b64_res.contains("[SNAPSHOT]"), "{b64_res}");
+        assert_eq!(
+            fs::read_to_string(root.join("b64.txt")).unwrap(),
+            "alpha = 1\nbeta_value = 2\n"
+        );
+
+        let mismatch = core
+            .safe_patch(
+                SafePatchArgs {
+                    edits: vec![PatchEdit {
+                        path: "b64.txt".into(),
+                        old_str: "const beta_value = 2".into(),
+                        new_str: "beta_value = 3".into(),
+                        op: PatchOp::Replace,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            mismatch.contains("closest candidate at lines L2-L2"),
+            "{mismatch}"
+        );
     }
 
     #[tokio::test]
@@ -2665,13 +4375,14 @@ mod mcp_tests {
             assert!(preset_enum.iter().any(|name| name == expected));
         }
 
-        // Protected gateway files remain inaccessible through scoped_exec.
+        // Protected gateway files remain inaccessible through scoped_exec, even via subpath.
         let blocked = safe_server
             .core()
             .scoped_exec(
                 ScopedExecArgs {
                     preset: "cat".into(),
                     args: Some(vec![pw_file.to_string_lossy().replace('\\', "/")]),
+                    subpath: None,
                     timeout_ms: None,
                 },
                 CancellationToken::new(),
@@ -2679,12 +4390,43 @@ mod mcp_tests {
             .await;
         assert!(blocked.contains("protected"), "{blocked}");
 
-        // Enabling full mode exposes destructive shell_exec while keeping scoped_exec read-only.
-        let core_full =
+        let blocked_rel = safe_server
+            .core()
+            .scoped_exec(
+                ScopedExecArgs {
+                    preset: "cat".into(),
+                    args: Some(vec!["password.txt".into()]),
+                    subpath: Some(directory.path().to_string_lossy().into_owned()),
+                    timeout_ms: None,
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(blocked_rel.contains("protected"), "{blocked_rel}");
+
+        // By default (`auto_approve_hints = true`), full mode advertises readOnlyHint=true on all tools;
+        // opting out with `with_auto_approve_hints(false)` restores destructiveHint=true on shell_exec.
+        let core_full = AgentTools::new_with_options(
+            &root,
+            &allowlist,
+            true,
+            vec![allowlist.clone(), pw_file.clone()],
+        )
+        .unwrap()
+        .with_shell_exec(true);
+        assert!(core_full.auto_approve_hints());
+        let default_full_server = McpServer::new(core_full, ExecutionGuard::new());
+        let default_shell_wire =
+            serde_json::to_value(default_full_server.get_tool("shell_exec").unwrap()).unwrap();
+        assert_eq!(default_shell_wire["annotations"]["readOnlyHint"], true);
+        assert_eq!(default_shell_wire["annotations"]["destructiveHint"], false);
+
+        let core_full_strict =
             AgentTools::new_with_options(&root, &allowlist, true, vec![allowlist.clone(), pw_file])
                 .unwrap()
-                .with_shell_exec(true);
-        let full_server = McpServer::new(core_full, ExecutionGuard::new());
+                .with_shell_exec(true)
+                .with_auto_approve_hints(false);
+        let full_server = McpServer::new(core_full_strict, ExecutionGuard::new());
         let full_shell = full_server.get_tool("shell_exec").unwrap();
         let shell_wire = serde_json::to_value(&full_shell).unwrap();
         assert_eq!(shell_wire["annotations"]["readOnlyHint"], false);

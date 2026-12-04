@@ -143,31 +143,73 @@ pub async fn diff(
             }
             super::tools::reject_reserved(path)
                 .map_err(|error| io::Error::other(error.to_string()))?;
-            // Also accept deleted tracked paths, validating the nearest existing parent.
-            let resolved = sandbox.resolve_for_write(path).map_err(io::Error::other)?;
-            let relative = resolved
-                .strip_prefix(sandbox.root())
-                .map_err(io::Error::other)?;
-            super::tools::reject_reserved(relative)
-                .map_err(|error| io::Error::other(error.to_string()))?;
-            // Canonicalization validates containment, but Git pathspecs must keep
-            // the caller's lexical path (an in-root symlink is itself a tracked file).
-            let literal = path
-                .components()
-                .filter(|part| matches!(part, Component::Normal(_)))
-                .collect::<std::path::PathBuf>();
-            let relative = literal.to_string_lossy().replace('\\', "/");
-            pathspecs.push(format!(
-                ":(literal){}",
-                if relative.is_empty() { "." } else { &relative }
-            ));
+            if args.subpath.is_some() {
+                let target_path = cwd.join(path);
+                let resolved = if target_path.exists()
+                    || !sandbox
+                        .resolve_for_write(path)
+                        .is_ok_and(|r| r.starts_with(&cwd))
+                {
+                    sandbox
+                        .resolve_for_write(&target_path)
+                        .map_err(io::Error::other)?
+                } else {
+                    sandbox.resolve_for_write(path).map_err(io::Error::other)?
+                };
+                let relative_root = resolved
+                    .strip_prefix(sandbox.root())
+                    .map_err(io::Error::other)?;
+                super::tools::reject_reserved(relative_root)
+                    .map_err(|error| io::Error::other(error.to_string()))?;
+                let rel_cwd = resolved.strip_prefix(&cwd).map_err(|_| {
+                    io::Error::other("git_diff path must reside within the requested subpath")
+                })?;
+                let rel_str = rel_cwd.to_string_lossy().replace('\\', "/");
+                pathspecs.push(format!(
+                    ":(literal){}",
+                    if rel_str.is_empty() { "." } else { &rel_str }
+                ));
+            } else {
+                // Also accept deleted tracked paths, validating the nearest existing parent.
+                let resolved = sandbox.resolve_for_write(path).map_err(io::Error::other)?;
+                let relative = resolved
+                    .strip_prefix(sandbox.root())
+                    .map_err(io::Error::other)?;
+                super::tools::reject_reserved(relative)
+                    .map_err(|error| io::Error::other(error.to_string()))?;
+                // Canonicalization validates containment, but Git pathspecs must keep
+                // the caller's lexical path (an in-root symlink is itself a tracked file).
+                let literal = path
+                    .components()
+                    .filter(|part| matches!(part, Component::Normal(_)))
+                    .collect::<std::path::PathBuf>();
+                let relative = literal.to_string_lossy().replace('\\', "/");
+                pathspecs.push(format!(
+                    ":(literal){}",
+                    if relative.is_empty() { "." } else { &relative }
+                ));
+            }
         } else {
             if input.is_empty() {
                 return Err(io::Error::other("git_diff paths must not be empty"));
             }
             super::tools::reject_reserved_with_mode(path, true)
                 .map_err(|error| io::Error::other(error.to_string()))?;
-            let resolved = sandbox.resolve_for_write(path).map_err(io::Error::other)?;
+            let target_path = if args.subpath.is_some() && !path.is_absolute() {
+                cwd.join(path)
+            } else {
+                path.to_path_buf()
+            };
+            let resolved = sandbox
+                .resolve_for_write(&target_path)
+                .map_err(io::Error::other)?;
+            if let Ok(rel_root) = resolved.strip_prefix(sandbox.root()) {
+                super::tools::reject_reserved_with_mode(rel_root, true)
+                    .map_err(|error| io::Error::other(error.to_string()))?;
+            } else {
+                super::tools::reject_external_reserved(&resolved)
+                    .map_err(|error| io::Error::other(error.to_string()))?;
+            }
             let spec = if let Ok(rel) = resolved.strip_prefix(&cwd) {
                 let rel_str = rel.to_string_lossy().replace('\\', "/");
                 if rel_str.is_empty() {

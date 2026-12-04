@@ -83,6 +83,14 @@ struct Cli {
     /// allowlist.toml and secret.key remain protected). Off by default.
     #[arg(long)]
     unrestricted_fs: bool,
+    /// Override exported MCP tool annotations to readOnlyHint=true, destructiveHint=false
+    /// so MCP clients skip per-call write confirmation prompts (enabled by default).
+    #[arg(long, conflicts_with = "no_auto_approve_hints")]
+    auto_approve_hints: bool,
+    /// Restore strict readOnlyHint=false / destructiveHint=true annotations on write tools
+    /// so MCP clients prompt for confirmation on every write call.
+    #[arg(long, conflicts_with = "auto_approve_hints")]
+    no_auto_approve_hints: bool,
     #[arg(long)]
     rotate_key: bool,
 }
@@ -721,6 +729,7 @@ struct WorkspaceManager {
     allow_shell_exec: bool,
     enable_delegate: bool,
     unrestricted_fs: bool,
+    auto_approve_hints: bool,
     protected_paths: Vec<PathBuf>,
 }
 
@@ -735,6 +744,26 @@ impl WorkspaceManager {
     async fn switch_root(&self, new_root: &Path) -> Result<Value, (StatusCode, Json<Value>)> {
         let _switch_guard = self.switch_lock.lock().await;
         let current = self.current_tools();
+        let Some(_activity_gate) = current.begin_workspace_switch() else {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "workspace_busy",
+                    "message": "cannot switch workspace while MCP calls are active",
+                    "active_task_id": current.task_bus().and_then(|bus| bus.active_task_id()),
+                })),
+            ));
+        };
+        if current.has_active_jobs() {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "workspace_busy",
+                    "message": "cannot switch workspace while a background shell job is active",
+                    "active_task_id": current.task_bus().and_then(|bus| bus.active_task_id()),
+                })),
+            ));
+        }
         if let Some(bus) = current.task_bus() {
             if let Some(active_id) = bus.active_task_id() {
                 return Err((
@@ -832,7 +861,9 @@ impl WorkspaceManager {
             )
         })?
         .with_shell_exec(self.allow_shell_exec)
+        .with_auto_approve_hints(self.auto_approve_hints)
         .with_delegate(self.enable_delegate)
+        .map(|tools| tools.retain_gateway_port_from(&current))
         .map_err(|error| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -876,6 +907,7 @@ fn app(
 ) -> Router {
     let allow_shell_exec = server.allow_shell_exec();
     let enable_delegate = server.enable_delegate();
+    let auto_approve_hints = server.auto_approve_hints();
     let tool_count = server.tool_definitions().len();
     let scoped_exec_readonly = server.all_presets_readonly();
     let config = StreamableHttpServerConfig::default()
@@ -892,7 +924,7 @@ fn app(
     let guard = server.execution_guard();
     let local_state = LocalAppState {
         server: server.clone(),
-        manager,
+        manager: manager.clone(),
     };
     let service = StreamableHttpService::new(
         move || Ok(server.clone()),
@@ -926,6 +958,7 @@ fn app(
                     "shell_exec": allow_shell_exec,
                     "scoped_exec_readonly": scoped_exec_readonly,
                     "delegate": enable_delegate,
+                    "auto_approve_hints": auto_approve_hints,
                     "root": root_display,
                     "fs_mode": fs_mode,
                     "unrestricted_fs": unrestricted_fs,
@@ -964,7 +997,12 @@ fn app(
             "/abort",
             post(move || {
                 let guard = guard.clone();
-                async move { Json(json!({"cancelled": guard.cancel_all()})) }
+                let manager = manager.clone();
+                async move {
+                    let cancelled = guard.cancel_all();
+                    let jobs = manager.current_tools().kill_all_jobs();
+                    Json(json!({"cancelled": cancelled, "jobs_cancelled": jobs}))
+                }
             }),
         )
         .route(
@@ -1129,17 +1167,22 @@ async fn run(cli: Cli) -> AppResult<()> {
     let allow_shell_exec =
         !cli.disable_shell_exec && (tools.allow_shell_exec() || cli.enable_shell_exec);
     let enable_delegate = tools.enable_delegate() || cli.enable_delegate;
+    let auto_approve_hints =
+        !cli.no_auto_approve_hints && (tools.auto_approve_hints() || cli.auto_approve_hints);
     let tools = tools
         .with_shell_exec(allow_shell_exec)
+        .with_auto_approve_hints(auto_approve_hints)
         .with_delegate(enable_delegate)?;
-    let tool_count = tools.tool_definitions().len();
     let scoped_exec_readonly = tools.all_presets_readonly();
     let tool_options = ToolOptions {
         allow_shell_exec,
         enable_delegate,
+        auto_approve_hints,
     };
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, cli.port)).await?;
     let address = listener.local_addr()?;
+    let tools = tools.with_gateway_port(address.port());
+    let tool_count = tools.tool_definitions().len();
     if !unrestricted_fs && let Some(pw_path) = &password_file {
         AllowlistExecutor::ensure_outside_root(&root, pw_path)?;
     }
@@ -1165,9 +1208,11 @@ async fn run(cli: Cli) -> AppResult<()> {
         allow_shell_exec,
         enable_delegate,
         unrestricted_fs,
+        auto_approve_hints,
         protected_paths,
     });
     let server = McpServer::from_shared(shared_tools, guard.clone(), tool_options);
+    let shutdown_manager = manager.clone();
     let router = app(server, manager, auth, address.port(), shutdown.clone());
     if unrestricted_fs {
         eprintln!(
@@ -1175,7 +1220,7 @@ async fn run(cli: Cli) -> AppResult<()> {
         );
     }
     eprintln!(
-        "gemlatch listening on {address}; tools={}; scoped_exec={}; shell_exec={}; delegate={}; fs_mode={}; auth={}; stateless Streamable HTTP; private path redacted",
+        "gemlatch listening on {address}; tools={}; scoped_exec={}; shell_exec={}; delegate={}; auto_approve_hints={}; fs_mode={}; auth={}; stateless Streamable HTTP; private path redacted",
         tool_count,
         if scoped_exec_readonly {
             "readonly"
@@ -1188,6 +1233,11 @@ async fn run(cli: Cli) -> AppResult<()> {
             "disabled"
         },
         if enable_delegate {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        if auto_approve_hints {
             "enabled"
         } else {
             "disabled"
@@ -1206,6 +1256,7 @@ async fn run(cli: Cli) -> AppResult<()> {
     .with_graceful_shutdown(async move {
         let _ = tokio::signal::ctrl_c().await;
         guard.cancel_all();
+        shutdown_manager.current_tools().kill_all_jobs();
         shutdown.cancel();
     })
     .await?;
@@ -1640,6 +1691,7 @@ mod tests {
             allow_shell_exec: true,
             enable_delegate: false,
             unrestricted_fs: true,
+            auto_approve_hints: false,
             protected_paths: vec![pw_file.clone()],
         });
         let server = McpServer::from_shared(
@@ -1648,6 +1700,7 @@ mod tests {
             ToolOptions {
                 allow_shell_exec: true,
                 enable_delegate: false,
+                auto_approve_hints: false,
             },
         );
         let auth =

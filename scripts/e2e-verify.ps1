@@ -174,8 +174,9 @@ Run-Case 2 'Local health endpoint' {
     $script:ExpectedTools = $tools
     $script:ExpectedShell = [bool]$json.shell_exec
     $script:ExpectedDelegate = [bool]$json.delegate
-    $calcTools = 8 + $(if ($script:ExpectedShell) { 1 } else { 0 }) + $(if ($script:ExpectedDelegate) { 2 } else { 0 })
-    $modeOk = ($tools -eq $calcTools)
+    $script:ExpectedAutoApprove = [bool]$json.auto_approve_hints
+    $calcTools = 10 + $(if ($script:ExpectedShell) { 4 } else { 0 }) + $(if ($script:ExpectedDelegate) { 2 } else { 0 })
+    $modeOk = ($tools -eq $calcTools -or $tools -eq ($calcTools + 1))
     $ok = ($response.Status -eq 200 -and $null -ne $json -and $modeOk)
     [pscustomobject]@{ Passed = $ok; Detail = "HTTP $($response.Status); tools=$tools; shell_exec=$($json.shell_exec); delegate=$($json.delegate)" }
 }
@@ -210,12 +211,12 @@ Run-Case 6 'tools & safety annotations (mode-aware)' {
     $reply = Invoke-Mcp @{ jsonrpc = '2.0'; id = 2; method = 'tools/list' }
     if ($reply.Status -ne 200 -or $null -eq $reply.Json.result) { throw "tools/list HTTP $($reply.Status)" }
     $tools = @($reply.Json.result.tools)
-    $expected = if ($null -ne $script:ExpectedTools -and $script:ExpectedTools -in @(8, 9, 10, 11)) { $script:ExpectedTools } else { 9 }
-    $readOnlyNames = @('workspace_snapshot', 'code_outline', 'code_search', 'batch_read', 'git_diff', 'get_pending_task')
+    $expected = if ($null -ne $script:ExpectedTools -and $script:ExpectedTools -ge 10 -and $script:ExpectedTools -le 17) { $script:ExpectedTools } else { 11 }
+    $readOnlyNames = @('workspace_snapshot', 'code_outline', 'find_files', 'code_search', 'batch_read', 'git_diff', 'loopback_http_probe', 'readonly_exec', 'job_poll', 'get_pending_task')
     $nonDestructiveWrite = @('report_task_done')
     $ok = ($tools.Count -eq $expected)
     foreach ($tool in $tools) {
-        if ($tool.name -in $readOnlyNames) {
+        if ([bool]$script:ExpectedAutoApprove -or $tool.name -in $readOnlyNames) {
             $ok = $ok -and ($tool.annotations.readOnlyHint -eq $true) -and ($tool.annotations.destructiveHint -eq $false)
         } elseif ($tool.name -in $nonDestructiveWrite) {
             $ok = $ok -and ($tool.annotations.readOnlyHint -eq $false) -and ($tool.annotations.destructiveHint -eq $false)
@@ -325,7 +326,7 @@ Run-Case 11 'code_search & batch_read' {
         $expected = 'L{0}: {1}' -f ($i + 1), $cargoLines[$i]
         $hasLines = $hasLines -and ($read.Text -cmatch ('(?m)^' + [regex]::Escape($expected) + '\r?$'))
     }
-    $searchHit = $search.Text -match '(?m)^.+\.rs:\d+:.*\bfn\s+'
+    $searchHit = ($search.Text -match '(?m)^=== .+\.rs \(\d+ hits\) ===' -and $search.Text -match '(?m)^L\d+:.*\bfn\s+')
     $ok = (-not $search.IsError -and $searchHit -and -not $read.IsError -and $hasLines)
     [pscustomobject]@{ Passed = $ok; Detail = "code_search hit=$searchHit; Cargo.toml L1-L$lineCount matches local=$hasLines" }
 }

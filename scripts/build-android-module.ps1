@@ -144,7 +144,7 @@ foreach ($f in $textFiles) {
 }
 
 $versionLine = (Get-Content (Join-Path $moduleSrc 'module.prop') | Where-Object { $_ -like 'version=*' } | Select-Object -First 1)
-$version = if ($versionLine) { ($versionLine -split '=', 2)[1].Trim() } else { 'v0.4.1-root' }
+$version = if ($versionLine) { ($versionLine -split '=', 2)[1].Trim() } else { 'v0.5.0-root' }
 
 New-Item -ItemType Directory -Path $distDir -Force | Out-Null
 if (-not $OutZip) {

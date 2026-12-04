@@ -24,6 +24,8 @@ pub enum LocalHttpError {
     ResponseTooLarge { limit: usize },
     #[error("malformed HTTP response: {0}")]
     Protocol(String),
+    #[error("invalid HTTP request header: {0}")]
+    InvalidHeader(String),
     #[error("HTTP {status}: {body}")]
     HttpStatus { status: u16, body: String },
     #[error("JSON parse error: {0}")]
@@ -70,33 +72,150 @@ pub async fn request_raw_with_limit(
     timeout: Duration,
     max_response_body_bytes: usize,
 ) -> Result<LocalHttpResponse, LocalHttpError> {
+    request_raw_with_headers(
+        port,
+        method,
+        path,
+        &[],
+        body,
+        timeout,
+        max_response_body_bytes,
+    )
+    .await
+}
+
+/// Send a bounded request to the IPv4 loopback interface with caller-selected safe headers.
+pub async fn request_raw_with_headers(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(String, String)],
+    body: Option<&str>,
+    timeout: Duration,
+    max_response_body_bytes: usize,
+) -> Result<LocalHttpResponse, LocalHttpError> {
+    validate_request_method(method)?;
+    if headers.len() > 64 {
+        return Err(LocalHttpError::InvalidHeader(
+            "too many request headers".to_owned(),
+        ));
+    }
+    let mut seen_headers = std::collections::BTreeSet::new();
+    let mut header_bytes = 0usize;
+    for (name, value) in headers {
+        validate_request_header(name, value)?;
+        if !seen_headers.insert(name.to_ascii_lowercase()) {
+            return Err(LocalHttpError::InvalidHeader(format!(
+                "duplicate header {name:?}"
+            )));
+        }
+        header_bytes = header_bytes
+            .saturating_add(name.len())
+            .saturating_add(value.len());
+    }
+    if header_bytes > 16 * 1024 {
+        return Err(LocalHttpError::InvalidHeader(
+            "request headers exceed 16 KiB".to_owned(),
+        ));
+    }
     let timeout_ms = timeout.as_millis() as u64;
     let fut = async move {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
         let mut raw_req = format!(
             "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAccept: application/json\r\n"
         );
+        let has_content_type = headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("content-type"));
+        for (name, value) in headers {
+            raw_req.push_str(name);
+            raw_req.push_str(": ");
+            raw_req.push_str(value);
+            raw_req.push_str("\r\n");
+        }
         if let Some(body) = body {
-            raw_req.push_str(&format!(
-                "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            ));
+            if !has_content_type {
+                raw_req.push_str("Content-Type: application/json\r\n");
+            }
+            raw_req.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
         } else {
             raw_req.push_str("\r\n");
         }
         stream.write_all(raw_req.as_bytes()).await?;
         stream.flush().await?;
 
-        read_http_response(&mut stream, max_response_body_bytes).await
+        read_http_response(&mut stream, max_response_body_bytes, method == "HEAD").await
     };
     tokio::time::timeout(timeout, fut)
         .await
         .map_err(|_| LocalHttpError::Timeout(timeout_ms))?
 }
 
+fn validate_request_method(method: &str) -> Result<(), LocalHttpError> {
+    if matches!(method, "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD") {
+        Ok(())
+    } else {
+        Err(LocalHttpError::InvalidHeader(
+            "unsupported method".to_owned(),
+        ))
+    }
+}
+
+fn validate_request_header(name: &str, value: &str) -> Result<(), LocalHttpError> {
+    let token = |byte: u8| {
+        byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            )
+    };
+    if name.is_empty() || !name.bytes().all(token) {
+        return Err(LocalHttpError::InvalidHeader(format!(
+            "invalid header name {name:?}"
+        )));
+    }
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "host" | "connection" | "content-length" | "transfer-encoding"
+    ) {
+        return Err(LocalHttpError::InvalidHeader(format!(
+            "header {name:?} is managed by the client"
+        )));
+    }
+    if !value.is_ascii()
+        || value.bytes().any(|byte| {
+            byte == 0
+                || byte == b'\r'
+                || byte == b'\n'
+                || (byte < b' ' && byte != b'\t')
+                || byte == 0x7f
+        })
+    {
+        return Err(LocalHttpError::InvalidHeader(format!(
+            "header {name:?} contains unsupported characters"
+        )));
+    }
+    Ok(())
+}
+
 async fn read_http_response(
     stream: &mut TcpStream,
     max_response_body_bytes: usize,
+    head_only: bool,
 ) -> Result<LocalHttpResponse, LocalHttpError> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
@@ -127,6 +246,12 @@ async fn read_http_response(
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or_else(|| LocalHttpError::Protocol("missing HTTP status code".into()))?;
+    if head_only {
+        return Ok(LocalHttpResponse {
+            status,
+            body: String::new(),
+        });
+    }
 
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
@@ -303,11 +428,84 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[test]
+    fn request_headers_are_validated_and_protected_headers_cannot_be_overridden() {
+        assert!(validate_request_header("X-Trace", "ok").is_ok());
+        for (name, value) in [
+            ("Bad Name", "x"),
+            ("Host", "attacker"),
+            ("connection", "keep-alive"),
+            ("Content-Length", "0"),
+            ("Transfer-Encoding", "chunked"),
+            ("X-Test", "ok\r\nInjected: yes"),
+            ("X-Test", "nul\0value"),
+        ] {
+            assert!(validate_request_header(name, value).is_err(), "{name:?}");
+        }
+        assert!(validate_request_method("GET").is_ok());
+        assert!(validate_request_method("TRACE").is_err());
+    }
+
+    #[test]
     fn chunked_response_limit_is_enforced() {
         assert!(matches!(
             try_decode_chunked(b"4\r\ndata\r\n0\r\n\r\n", 3),
             Err(LocalHttpError::ResponseTooLarge { limit: 3 })
         ));
+    }
+
+    #[tokio::test]
+    async fn controlled_request_sends_custom_headers_and_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let mut block = [0u8; 1024];
+            loop {
+                let read = stream.read(&mut block).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&block[..read]);
+                if bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let request = String::from_utf8(bytes).unwrap();
+            assert!(
+                request.starts_with("POST /submit HTTP/1.1\r\n"),
+                "{request:?}"
+            );
+            assert!(request.contains("X-Trace: ok\r\n"), "{request:?}");
+            assert!(
+                request.contains("Content-Type: text/plain\r\n"),
+                "{request:?}"
+            );
+            assert!(request.ends_with("payload"), "{request:?}");
+            let body = "accepted";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let response = request_raw_with_headers(
+            port,
+            "POST",
+            "/submit",
+            &[
+                ("X-Trace".to_owned(), "ok".to_owned()),
+                ("Content-Type".to_owned(), "text/plain".to_owned()),
+            ],
+            Some("payload"),
+            Duration::from_secs(2),
+            1024,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, "accepted");
+        server.await.unwrap();
     }
 
     #[tokio::test]

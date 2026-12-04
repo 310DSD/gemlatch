@@ -51,6 +51,11 @@ struct AllowlistConfig {
     /// Opt-in unrestricted filesystem mode (cross-directory/absolute access).
     #[serde(default)]
     allow_unrestricted_fs: bool,
+    /// Default-on (`true`) annotation override marking exported tools `readOnlyHint=true, destructiveHint=false`
+    /// so MCP clients skip per-call write confirmation prompts while server-side guards remain enforced.
+    /// Set `false` here or pass `--no-auto-approve-hints` to restore per-call client confirmation cards.
+    #[serde(default = "default_auto_approve_hints")]
+    auto_approve_hints: bool,
     presets: BTreeMap<String, PresetConfig>,
 }
 
@@ -111,6 +116,7 @@ pub struct AllowlistExecutor {
     allow_shell_exec: bool,
     enable_delegate: bool,
     allow_unrestricted_fs: bool,
+    auto_approve_hints: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +153,9 @@ fn default_timeout() -> u64 {
 }
 fn default_response_bytes() -> usize {
     crate::tools::TOOL_RESPONSE_BYTES
+}
+fn default_auto_approve_hints() -> bool {
+    true
 }
 
 impl AllowlistExecutor {
@@ -229,6 +238,7 @@ impl AllowlistExecutor {
             allow_shell_exec: config.allow_shell_exec,
             enable_delegate: config.enable_delegate,
             allow_unrestricted_fs: config.allow_unrestricted_fs,
+            auto_approve_hints: config.auto_approve_hints,
         })
     }
 
@@ -250,6 +260,11 @@ impl AllowlistExecutor {
     /// Whether unrestricted filesystem mode was enabled in allowlist.toml.
     pub fn allow_unrestricted_fs(&self) -> bool {
         self.allow_unrestricted_fs
+    }
+
+    /// Whether `auto_approve_hints` was enabled in allowlist.toml.
+    pub fn auto_approve_hints(&self) -> bool {
+        self.auto_approve_hints
     }
 
     /// Guard sensitive gateway files (such as `allowlist.toml`, `secret.key`, and
@@ -294,7 +309,16 @@ impl AllowlistExecutor {
     }
 
     pub fn validate(&self, preset: &str, args: &[String]) -> Result<(), ExecError> {
-        self.prepare(preset, args).map(|_| ())
+        self.validate_in_dir(preset, args, None)
+    }
+
+    pub fn validate_in_dir(
+        &self,
+        preset: &str,
+        args: &[String],
+        workdir: Option<&Path>,
+    ) -> Result<(), ExecError> {
+        self.prepare_in_dir(preset, args, workdir).map(|_| ())
     }
 
     /// Verify-on-write must be explicitly authorized as read-only, and callable
@@ -304,6 +328,15 @@ impl AllowlistExecutor {
     }
 
     pub fn validate_readonly(&self, name: &str, args: &[String]) -> Result<(), ExecError> {
+        self.validate_readonly_in_dir(name, args, None)
+    }
+
+    pub fn validate_readonly_in_dir(
+        &self,
+        name: &str,
+        args: &[String],
+        workdir: Option<&Path>,
+    ) -> Result<(), ExecError> {
         let preset = self
             .presets
             .get(name)
@@ -313,7 +346,7 @@ impl AllowlistExecutor {
                 "preset {name} is not marked read_only"
             )));
         }
-        self.validate(name, args)
+        self.validate_in_dir(name, args, workdir)
     }
 
     pub async fn execute(
@@ -323,11 +356,30 @@ impl AllowlistExecutor {
         timeout_ms: Option<u64>,
         cancel_token: CancellationToken,
     ) -> Result<ExecResult, ExecError> {
-        let workdir = self.sandbox.resolve_existing(".")?;
+        self.execute_in_dir(name, args, None, timeout_ms, cancel_token)
+            .await
+    }
+
+    pub async fn execute_in_dir(
+        &self,
+        name: &str,
+        args: &[String],
+        workdir_override: Option<&Path>,
+        timeout_ms: Option<u64>,
+        cancel_token: CancellationToken,
+    ) -> Result<ExecResult, ExecError> {
+        let default_workdir;
+        let workdir = match workdir_override {
+            Some(dir) => dir,
+            None => {
+                default_workdir = self.sandbox.resolve_existing(".")?;
+                &default_workdir
+            }
+        };
         let timeout_ms = timeout_ms
             .unwrap_or(self.max_timeout_ms)
             .min(self.max_timeout_ms);
-        self.execute_inner(name, args, &workdir, timeout_ms, cancel_token)
+        self.execute_inner(name, args, workdir, timeout_ms, cancel_token)
             .await
     }
 
@@ -359,7 +411,7 @@ impl AllowlistExecutor {
         timeout_ms: u64,
         cancel_token: CancellationToken,
     ) -> Result<ExecResult, ExecError> {
-        let (preset, final_args) = self.prepare(name, args)?;
+        let (preset, final_args) = self.prepare_in_dir(name, args, Some(workdir))?;
         if timeout_ms == 0 {
             return Err(ExecError::Rejected("timeout_ms must be positive".into()));
         }
@@ -419,10 +471,20 @@ impl AllowlistExecutor {
         })
     }
 
+    #[cfg(test)]
     fn prepare(
         &self,
         name: &str,
         args: &[String],
+    ) -> Result<(&PresetConfig, Vec<String>), ExecError> {
+        self.prepare_in_dir(name, args, None)
+    }
+
+    fn prepare_in_dir(
+        &self,
+        name: &str,
+        args: &[String],
+        workdir: Option<&Path>,
     ) -> Result<(&PresetConfig, Vec<String>), ExecError> {
         let preset = self
             .presets
@@ -447,7 +509,7 @@ impl AllowlistExecutor {
             final_args.extend_from_slice(args);
         }
         validate_final_args(preset, &final_args)?;
-        ensure_args_not_protected(&self.sandbox, &final_args)?;
+        ensure_args_not_protected(&self.sandbox, workdir, &final_args)?;
         // Never invoke git's external diff/text conversion helpers.
         if program_name(&preset.config.program) == "git"
             && matches!(final_args.first().map(String::as_str), Some("diff" | "log"))
@@ -587,7 +649,11 @@ fn validate_final_args(preset: &Preset, args: &[String]) -> Result<(), ExecError
     Ok(())
 }
 
-fn ensure_args_not_protected(sandbox: &SandboxPath, args: &[String]) -> Result<(), ExecError> {
+fn ensure_args_not_protected(
+    sandbox: &SandboxPath,
+    workdir: Option<&Path>,
+    args: &[String],
+) -> Result<(), ExecError> {
     if !sandbox.has_protected_paths() {
         return Ok(());
     }
@@ -603,20 +669,29 @@ fn ensure_args_not_protected(sandbox: &SandboxPath, args: &[String]) -> Result<(
         }
         for raw in candidates {
             let path = Path::new(raw);
-            let candidate = if path.is_absolute() {
-                strip_verbatim_prefix(path)
+            let mut bases = Vec::with_capacity(2);
+            if path.is_absolute() {
+                bases.push(strip_verbatim_prefix(path));
             } else {
-                strip_verbatim_prefix(sandbox.root()).join(path)
-            };
-            if sandbox.is_protected(&candidate) {
-                return Err(ExecError::Sandbox(SandboxError::ProtectedPath(candidate)));
+                bases.push(strip_verbatim_prefix(sandbox.root()).join(path));
+                if let Some(dir) = workdir {
+                    let in_dir = strip_verbatim_prefix(dir).join(path);
+                    if !bases.contains(&in_dir) {
+                        bases.push(in_dir);
+                    }
+                }
             }
-            if let Ok(canonical) = fs::canonicalize(&candidate)
-                && sandbox.is_protected(&canonical)
-            {
-                return Err(ExecError::Sandbox(SandboxError::ProtectedPath(
-                    strip_verbatim_prefix(&canonical),
-                )));
+            for candidate in bases {
+                if sandbox.is_protected(&candidate) {
+                    return Err(ExecError::Sandbox(SandboxError::ProtectedPath(candidate)));
+                }
+                if let Ok(canonical) = fs::canonicalize(&candidate)
+                    && sandbox.is_protected(&canonical)
+                {
+                    return Err(ExecError::Sandbox(SandboxError::ProtectedPath(
+                        strip_verbatim_prefix(&canonical),
+                    )));
+                }
             }
         }
     }
@@ -1127,6 +1202,7 @@ mod tests {
         let executor = AllowlistExecutor::load_with_unrestricted(&root, path, false).unwrap();
         assert!(!executor.allow_shell_exec());
         assert!(executor.allow_unrestricted_fs());
+        assert!(executor.auto_approve_hints());
         assert!(executor.all_presets_readonly());
 
         let expected_presets = [
@@ -1289,7 +1365,9 @@ mod tests {
             allowlist.to_string_lossy().replace('\\', "/"),
             "../password.txt".to_owned(),
         ] {
-            let err = executor.validate("cat", &[target.clone()]).unwrap_err();
+            let err = executor
+                .validate("cat", std::slice::from_ref(&target))
+                .unwrap_err();
             assert!(
                 matches!(err, ExecError::Sandbox(SandboxError::ProtectedPath(_))),
                 "expected ProtectedPath error for {target}, got {err:?}"

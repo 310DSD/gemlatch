@@ -2,12 +2,13 @@
 //! by SandboxPath; this does not constrain shell commands, paths, filesystem
 //! access, network access, or privileges. This is not an OS sandbox.
 
-use std::io;
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use schemars::JsonSchema;
 use serde::Deserialize;
+use tempfile::NamedTempFile;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -81,6 +82,13 @@ pub async fn execute_with_sandbox(
     .await
 }
 
+pub struct ShellExecutionOptions {
+    pub timeout_ms: u64,
+    pub max_timeout_ms: u64,
+    pub max_output_bytes: usize,
+    pub stream: Option<tokio::sync::mpsc::Sender<process::ProcessOutputChunk>>,
+}
+
 pub async fn execute_with_sandbox_limit(
     sandbox: &SandboxPath,
     command: &str,
@@ -90,11 +98,47 @@ pub async fn execute_with_sandbox_limit(
     max_timeout_ms: u64,
     cancel: CancellationToken,
 ) -> io::Result<ProcessResult> {
-    let timeout_ms = validate_arguments_with_limit(command, Some(timeout_ms), max_timeout_ms)?;
+    execute_with_sandbox_limits_and_output(
+        sandbox,
+        command,
+        subpath,
+        shell,
+        cancel,
+        ShellExecutionOptions {
+            timeout_ms,
+            max_timeout_ms,
+            max_output_bytes: MAX_OUTPUT_BYTES,
+            stream: None,
+        },
+    )
+    .await
+}
+
+pub async fn execute_with_sandbox_limits_and_output(
+    sandbox: &SandboxPath,
+    command: &str,
+    subpath: Option<&str>,
+    shell: Shell,
+    cancel: CancellationToken,
+    options: ShellExecutionOptions,
+) -> io::Result<ProcessResult> {
+    let timeout_ms =
+        validate_arguments_with_limit(command, Some(options.timeout_ms), options.max_timeout_ms)?;
+    if options.max_output_bytes == 0 {
+        return Err(invalid("output buffer limit must be positive"));
+    }
     let cwd = resolve_cwd_with_sandbox(sandbox, subpath)?;
-    let mut invocation = build_command(command, shell)?;
+    let (mut invocation, _script_lifetime) = build_command(command, shell)?;
     invocation.current_dir(strip_verbatim_prefix(cwd));
-    process::run(invocation, timeout_ms, MAX_OUTPUT_BYTES, cancel).await
+    process::run_with_capture_stream(
+        invocation,
+        timeout_ms,
+        options.max_output_bytes,
+        process::CaptureMode::HeadTail,
+        cancel,
+        options.stream,
+    )
+    .await
 }
 
 fn validate_arguments(command: &str, timeout_ms: Option<u64>) -> io::Result<u64> {
@@ -166,30 +210,49 @@ fn validate_relative_subpath(subpath: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn build_command(command: &str, shell: Shell) -> io::Result<Command> {
-    match shell {
+fn build_command(command: &str, shell: Shell) -> io::Result<(Command, Option<NamedTempFile>)> {
+    let invocation = match shell {
         Shell::PowerShell => {
             let mut invocation = Command::new(powershell_program());
             let script = powershell_script(command);
             let utf16le: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-            invocation.args([
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-EncodedCommand",
-                &STANDARD.encode(utf16le),
-            ]);
-            Ok(invocation)
+            let encoded = STANDARD.encode(utf16le);
+            if encoded.len() < 24_000 {
+                invocation.args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-EncodedCommand",
+                    &encoded,
+                ]);
+                return Ok((invocation, None));
+            }
+            let mut script_file = tempfile::Builder::new().suffix(".ps1").tempfile()?;
+            script_file.write_all(b"\xEF\xBB\xBF")?;
+            script_file.write_all(script.as_bytes())?;
+            script_file.as_file().sync_all()?;
+            invocation
+                .args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                ])
+                .arg(script_file.path());
+            return Ok((invocation, Some(script_file)));
         }
-        Shell::Cmd => cmd_command(command),
-        Shell::Sh => sh_command(command),
-    }
+        Shell::Cmd => cmd_command(command)?,
+        Shell::Sh => sh_command(command)?,
+    };
+    Ok((invocation, None))
 }
 
 fn sh_command(command: &str) -> io::Result<Command> {
     #[cfg(target_os = "android")]
     {
-        return android_root_sh_command(command);
+        android_root_sh_command(command)
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -341,6 +404,7 @@ fn powershell_program() -> PathBuf {
     PathBuf::from("pwsh")
 }
 
+#[cfg(any(windows, test))]
 fn find_program_in_path(program: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     let path = path?;
     std::env::split_paths(path)
@@ -455,7 +519,8 @@ mod tests {
 
     #[test]
     fn powershell_argument_is_utf16le_base64_with_encoding_prelude() {
-        let command = build_command("Write-Output '中文🙂'", Shell::PowerShell).unwrap();
+        let (command, _script_file) =
+            build_command("Write-Output '中文🙂'", Shell::PowerShell).unwrap();
         let args: Vec<_> = command
             .as_std()
             .get_args()
@@ -499,6 +564,41 @@ mod tests {
         let empty = tempfile::tempdir().unwrap();
         let path = std::env::join_paths([empty.path()]).unwrap();
         assert_eq!(find_program_in_path("pwsh.exe", Some(&path)), None);
+    }
+
+    #[test]
+    fn long_powershell_script_uses_bom_temp_file_and_file_mode() {
+        let (command, script_file) = build_command(
+            &format!("Write-Output '{}'", "中".repeat(20_000)),
+            Shell::PowerShell,
+        )
+        .unwrap();
+        let file = script_file.expect("long scripts keep a temporary script alive");
+        let args = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            &args[..6],
+            &[
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File"
+            ]
+        );
+        assert_eq!(
+            &std::fs::read(file.path()).unwrap()[..3],
+            &[0xEF, 0xBB, 0xBF]
+        );
+        assert!(
+            std::fs::read_to_string(file.path())
+                .unwrap()
+                .contains(&"中".repeat(100))
+        );
     }
 
     #[cfg(windows)]

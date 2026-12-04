@@ -117,6 +117,7 @@ fn configured_limits_apply_to_batch_and_search_in_both_directions() {
             glob: None,
             context: Some(0),
             max_hits: Some(1800),
+            ..Default::default()
         });
         assert!(search.len() <= budget);
         if budget > 96 * 1024 {
@@ -293,7 +294,7 @@ async fn shell_exec_is_safe_by_default_and_opt_in_exposes_it() {
     let (_workspace, tools) = Workspace::new(None);
     assert!(!tools.allow_shell_exec());
     let safe = tool_definitions(false);
-    assert_eq!(safe.len(), 9);
+    assert_eq!(safe.len(), 10);
     assert!(safe.iter().all(|tool| tool.name != "shell_exec"));
     let output = tools
         .shell_exec(
@@ -302,12 +303,14 @@ async fn shell_exec_is_safe_by_default_and_opt_in_exposes_it() {
                 subpath: None,
                 shell: None,
                 timeout_ms: Some(1_000),
+                yield_ms: None,
+                defang: None,
             },
             CancellationToken::new(),
         )
         .await;
     assert!(output.contains("disabled"), "{output}");
-    assert_eq!(tool_definitions(true).len(), 10);
+    assert_eq!(tool_definitions(true).len(), 14);
     assert!(
         tool_definitions(true)
             .iter()
@@ -345,6 +348,8 @@ async fn shell_tool_returns_json_and_persists_audit_on_success_failure_timeout()
                     subpath: Some("中文目录".into()),
                     shell: Some(shell),
                     timeout_ms: Some(timeout),
+                    yield_ms: None,
+                    defang: None,
                 },
                 CancellationToken::new(),
             )
@@ -447,6 +452,7 @@ async fn unrestricted_fs_allows_cross_dir_tools_and_protects_control_files() {
         glob: None,
         context: Some(0),
         max_hits: Some(10),
+        ..Default::default()
     });
     assert!(search_out.contains("ext_hello"), "{search_out}");
 
@@ -478,8 +484,12 @@ async fn unrestricted_fs_allows_cross_dir_tools_and_protects_control_files() {
                     old_str: "allow_shell_exec = false".into(),
                     new_str: "allow_shell_exec = true".into(),
                     expect: Some(1),
+                    op: PatchOp::Replace,
+                    eol: LineEndingMode::Preserve,
+                    ..Default::default()
                 }],
                 verify: None,
+                defang: None,
             },
             CancellationToken::new(),
         )
@@ -495,8 +505,12 @@ async fn unrestricted_fs_allows_cross_dir_tools_and_protects_control_files() {
                     old_str: "    1".into(),
                     new_str: "    42".into(),
                     expect: Some(1),
+                    op: PatchOp::Replace,
+                    eol: LineEndingMode::Preserve,
+                    ..Default::default()
                 }],
                 verify: None,
+                defang: None,
             },
             CancellationToken::new(),
         )
@@ -514,18 +528,19 @@ async fn unrestricted_fs_allows_cross_dir_tools_and_protects_control_files() {
     assert!(restored.contains("[RESTORED]"), "{restored}");
     assert!(fs::read_to_string(&ext_file).unwrap().contains("    1"));
 
-    // git_diff with subpath in external git repo works in unrestricted mode.
+    // git_diff and readonly_exec with subpath (+ relative paths) in external git repo work in unrestricted mode.
     git(&external, &["init"]);
     git(&external, &["config", "user.email", "test@example.com"]);
     git(&external, &["config", "user.name", "Test"]);
     git(&external, &["add", "lib.rs"]);
     git(&external, &["commit", "-m", "init"]);
     fs::write(&ext_file, "pub fn ext_hello() -> i32 {\n    99\n}\n").unwrap();
+    fs::write(external.join("other.rs"), "pub fn ignored() {}\n").unwrap();
     let diff = tools
         .git_diff(
             GitDiffArgs {
                 subpath: Some(external.display().to_string()),
-                paths: None,
+                paths: Some(vec!["lib.rs".into()]),
                 staged: None,
                 base_ref: None,
                 context_lines: None,
@@ -535,4 +550,34 @@ async fn unrestricted_fs_allows_cross_dir_tools_and_protects_control_files() {
         )
         .await;
     assert!(diff.contains("+    99"), "{diff}");
+
+    let ro_git = tools
+        .readonly_exec(
+            ScopedExecArgs {
+                preset: "git_readonly".into(),
+                args: Some(vec!["status".into(), "--short".into()]),
+                subpath: Some(external.display().to_string()),
+                timeout_ms: None,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(ro_git.contains("status: Pass"), "{ro_git}");
+    assert!(ro_git.contains("lib.rs"), "{ro_git}");
+
+    let safe_denied_subpath = safe_tools
+        .readonly_exec(
+            ScopedExecArgs {
+                preset: "git_readonly".into(),
+                args: Some(vec!["status".into(), "--short".into()]),
+                subpath: Some(external.display().to_string()),
+                timeout_ms: None,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(
+        safe_denied_subpath.starts_with("[ERROR]"),
+        "{safe_denied_subpath}"
+    );
 }

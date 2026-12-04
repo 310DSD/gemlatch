@@ -34,7 +34,19 @@ pub enum CaptureMode {
     Prefix,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessStream {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProcessOutputChunk {
+    pub stream: ProcessStream,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct ProcessResult {
     pub exit_code: Option<i32>,
     pub stdout: String,
@@ -75,11 +87,22 @@ pub async fn run(
 /// capture budget is rejected. Unlike shell::execute, this generic runner does
 /// not impose the shell-specific 300-second timeout cap.
 pub async fn run_with_capture(
+    command: Command,
+    timeout_ms: u64,
+    max_bytes: usize,
+    capture_mode: CaptureMode,
+    cancel: CancellationToken,
+) -> io::Result<ProcessResult> {
+    run_with_capture_stream(command, timeout_ms, max_bytes, capture_mode, cancel, None).await
+}
+
+pub async fn run_with_capture_stream(
     mut command: Command,
     timeout_ms: u64,
     max_bytes: usize,
     capture_mode: CaptureMode,
     cancel: CancellationToken,
+    stream: Option<tokio::sync::mpsc::Sender<ProcessOutputChunk>>,
 ) -> io::Result<ProcessResult> {
     if timeout_ms == 0 || max_bytes == 0 {
         return Err(io::Error::new(
@@ -123,8 +146,20 @@ pub async fn run_with_capture(
         let execution = async {
             tokio::try_join!(
                 wait(&mut child, &mut status),
-                drain(&mut stdout_pipe, &mut stdout),
-                drain(&mut stderr_pipe, &mut stderr),
+                drain(
+                    &mut stdout_pipe,
+                    &mut stdout,
+                    stream
+                        .as_ref()
+                        .map(|tx| (tx.clone(), ProcessStream::Stdout))
+                ),
+                drain(
+                    &mut stderr_pipe,
+                    &mut stderr,
+                    stream
+                        .as_ref()
+                        .map(|tx| (tx.clone(), ProcessStream::Stderr))
+                ),
             )?;
             Ok(())
         };
@@ -153,8 +188,20 @@ pub async fn run_with_capture(
             let _ = tokio::time::timeout(CLEANUP_TIMEOUT, async {
                 tokio::try_join!(
                     wait(&mut child, &mut status),
-                    drain(&mut stdout_pipe, &mut stdout),
-                    drain(&mut stderr_pipe, &mut stderr),
+                    drain(
+                        &mut stdout_pipe,
+                        &mut stdout,
+                        stream
+                            .as_ref()
+                            .map(|tx| (tx.clone(), ProcessStream::Stdout))
+                    ),
+                    drain(
+                        &mut stderr_pipe,
+                        &mut stderr,
+                        stream
+                            .as_ref()
+                            .map(|tx| (tx.clone(), ProcessStream::Stderr))
+                    ),
                 )
             })
             .await;
@@ -174,7 +221,11 @@ async fn wait(child: &mut Child, status: &mut Option<ExitStatus>) -> io::Result<
     Ok(())
 }
 
-async fn drain(reader: &mut (impl AsyncRead + Unpin), capture: &mut Capture) -> io::Result<()> {
+async fn drain(
+    reader: &mut (impl AsyncRead + Unpin),
+    capture: &mut Capture,
+    stream: Option<(tokio::sync::mpsc::Sender<ProcessOutputChunk>, ProcessStream)>,
+) -> io::Result<()> {
     let mut buffer = [0u8; 8192];
     loop {
         let count = reader.read(&mut buffer).await?;
@@ -182,6 +233,14 @@ async fn drain(reader: &mut (impl AsyncRead + Unpin), capture: &mut Capture) -> 
             return Ok(());
         }
         capture.push(&buffer[..count]);
+        if let Some((sender, kind)) = &stream {
+            let _ = sender
+                .send(ProcessOutputChunk {
+                    stream: *kind,
+                    bytes: buffer[..count].to_vec(),
+                })
+                .await;
+        }
     }
 }
 

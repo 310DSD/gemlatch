@@ -314,6 +314,7 @@
     <label class="check-row"><input type="checkbox" id="ALLOW_SHELL_EXEC" checked> <span>开放全能 Root Shell (<code>shell_exec</code>, uid=0；关闭则仅开放只读查询 <code>scoped_exec</code> 等工具)</span></label>
     <label class="check-row"><input type="checkbox" id="UNRESTRICTED_FS" checked> <span>启用全盘自由读写 (<code>--unrestricted-fs</code>)</span></label>
     <label class="check-row"><input type="checkbox" id="ENABLE_DELEGATE"> <span>启用 Delegate 任务总线工具</span></label>
+    <label class="check-row"><input type="checkbox" id="AUTO_APPROVE_HINTS" checked> <span>免弹窗自动审批注解 (<code>--auto-approve-hints</code>，向 Gemini 客户端声明工具为只读以跳过每次写操作确认卡片)</span></label>
 
     <div class="btn-row">
       <button class="primary" style="width: 100%;" onclick="saveAndRestart()">保存配置并重启服务</button>
@@ -488,6 +489,7 @@ function renderState(data) {
   document.getElementById('ALLOW_SHELL_EXEC').checked = cfg.ALLOW_SHELL_EXEC !== '0';
   document.getElementById('UNRESTRICTED_FS').checked = cfg.UNRESTRICTED_FS !== '0';
   document.getElementById('ENABLE_DELEGATE').checked = cfg.ENABLE_DELEGATE === '1';
+  document.getElementById('AUTO_APPROVE_HINTS').checked = cfg.AUTO_APPROVE_HINTS !== '0';
 }
 
 async function refreshState() {
@@ -612,7 +614,8 @@ async function saveAndRestart() {
     DOZE_MODE: document.getElementById('DOZE_MODE').value || 'deep',
     ALLOW_SHELL_EXEC: document.getElementById('ALLOW_SHELL_EXEC').checked ? '1' : '0',
     UNRESTRICTED_FS: document.getElementById('UNRESTRICTED_FS').checked ? '1' : '0',
-    ENABLE_DELEGATE: document.getElementById('ENABLE_DELEGATE').checked ? '1' : '0'
+    ENABLE_DELEGATE: document.getElementById('ENABLE_DELEGATE').checked ? '1' : '0',
+    AUTO_APPROVE_HINTS: document.getElementById('AUTO_APPROVE_HINTS').checked ? '1' : '0'
   };
 
   let envText = '';

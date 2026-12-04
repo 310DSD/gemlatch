@@ -9,6 +9,7 @@ current-mcp-url.txt
 *.log
 .mcp-trash/
 .claude/
+gemini_memory.md
 .DS_Store
 Thumbs.db
 __pycache__/
