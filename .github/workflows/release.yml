@@ -104,7 +104,7 @@ jobs:
           cp allowlist.toml "build/${WIN_DIR}/allowlist.toml"
           cp -r examples/. "build/${WIN_DIR}/examples/"
           cp docs/*.md "build/${WIN_DIR}/docs/"
-          cp scripts/start.ps1 scripts/stop.ps1 scripts/rotate-key.ps1 scripts/verify-public.ps1 "build/${WIN_DIR}/scripts/"
+          cp scripts/start.ps1 scripts/stop.ps1 scripts/rotate-key.ps1 scripts/verify-public.ps1 scripts/e2e-verify.ps1 scripts/start-chrome-cdp.ps1 "build/${WIN_DIR}/scripts/"
           cp README.md README.zh-CN.md LICENSE "build/${WIN_DIR}/"
           ( cd build && zip -r -X "../out/${WIN_DIR}.zip" "${WIN_DIR}" )
 
