@@ -1,10 +1,23 @@
 # Changelog / 更新说明
 
+## 0.5.2 (2026-12-05)
+
+### ⚡ 免 9222 Extension Bridge（Antigravity 直连日常 Chrome）与 Thinking 续杯加固
+
+- **免 `9222` 端口的 Extension Bridge 委派桥接（`src/ext_bridge.rs`、`src/delegate.rs`、`src/main.rs`、`chrome-extension/`）**：
+  - 新增本地回环桥接器 `BridgeBroker` 与双重来源校验端点 `/local/bridge/poll|reply|exec|status`（仅放行本机回环 + `chrome-extension://` Origin，并在 `/health` 暴露 `"extension_bridge_connected"`）；
+  - `gemlatch delegate`、`gemlatch delegate-batch`、`examples/dispatch-delegate.*` 与 `gemlatch task probe-cdp` 现可直接通过已加载 `chrome-extension/` 的日常默认 Chrome / Edge 完成开页、续接会话、`--ui-mode` / `--web-model` 发前硬性门禁切换、`@gemlatch` 唤醒、多轮断点自动续杯与 `--cross-review` 交叉审查，**彻底无需 `--remote-debugging-port=9222`、无顶部 `debugger` 黄色横幅、零 Cookie 权限且不抢占系统窗口焦点**（`:9222` CDP 仍保留为无缝回退通道）。
+- **根治 Thinking 折叠块导致的直聊自动续杯漏检与热重载优化（`chrome-extension/content.js`、`chrome-extension/background.js`、`src/gemini_dom.rs`）**：
+  - 修复 `<model-response>` 顶部存在折叠 `<model-thoughts>` 思考块时 `querySelector` 误抓隐藏 `.markdown` 导致 `innerText` 为空早退的问题：现显式排除 `model-thoughts` 子树并校验可见性，同时过滤操作栏 Material 图标文本噪音；
+  - 新增初始页面加载/切页历史签名种子（`baselineSeeded`），并在点击建议芯片（`<Elicitation>`）或后台标签页生成新回复时可靠武装检测，兼顾历史会话零误触与全场景 100% 触发；
+  - 支持扩展安装/点击刷新（Reload ↻）时自动向已打开的 `gemini.google.com` 标签页热注入新脚本并优雅清理旧定时器与监听器（`__GEMLATCH_CLEANUP__`），免手动按 `F5`；
+  - 为 `execute_delegate_internal` 与 `watchdog_loop` 补加 `Box::pin`，消除 Windows 默认 `1 MiB` 主线程栈在 Debug 构建下的栈溢出隐患。
+
 ## 0.5.1 (2026-12-05)
 
 ### 🚀 自动续杯、免 9222 浏览器扩展与高吞吐调优
 
-- **免 9222 端口的日常浏览器自动续杯与 Antigravity 委派桥接扩展（`chrome-extension/`、`src/ext_bridge.rs`、`src/delegate.rs`、`src/main.rs`）**：新增零构建 Manifest V3 扩展 `GemLatch Auto-Relay & Bridge`（无需 `--remote-debugging-port=9222`、无需独立配置目录重登账号，零 `debugger` 黄色横幅、零 Cookie 权限），精准提取末条回复非 `<model-thoughts>` `.markdown` 正文（彻底免疫折叠思考块、围栏代码块与历史会话切页），支持点击建议芯片或后台标签页生成后的可靠武装、扩展重载免 F5 自动热注入、`1.5s` 发前取消胶囊与审批礼让；同时通过 `/local/bridge/*` 长轮询桥接，让 `gemlatch delegate` / `delegate-batch` / `task probe-cdp` 直接驱动日常默认 Chrome 完成免 `9222` 闭环派单。
+- **免 9222 端口的日常浏览器自动续杯扩展（`chrome-extension/`、`src/main.rs`）**：新增零构建 Manifest V3 扩展 `GemLatch Auto-Relay`（无需 `--remote-debugging-port=9222`、无需独立配置目录重登账号，零 `debugger`/Cookie 权限），精准提取末条回复 `.markdown` 正文（忽略围栏代码块与历史会话切页），支持 Shadow DOM `1.5s` 发前取消胶囊、审批卡与输入框非空自动礼让；配套新增仅限本机回环 + 扩展来源的 `/local/relay/extension-state` 与 `/local/relay/extension-ack` 端点，实现本机网关配额计数同步重置与 `gemlatch delegate` 活跃任务自动避让。
 - **单轮工具配额软着陆与双模 Chrome CDP 自动接力（`src/relay.rs`、`src/gemini_dom.rs`、`src/delegate.rs`、`scripts/start-chrome-cdp.ps1`）**：新增 `TurnQuotaTracker`（默认阈值 `relay_call_threshold = 8`、最大连击熔断 `max_auto_relays = 5`、慢思考防误清零窗口 `IDLE_TURN_RESET = 90s`），在触达宿主硬截断前自动注入软着陆断点提示（JSON 工具无损注入 `_gemlatch_quota_notice` 字段）；同时支持直聊后台 `:9222` CDP 守护协程与 `gemlatch delegate` Watchdog 双模识别尾部独立行 `GEMLATCH_RELAY: CONTINUE` 无感续接。
 - **60s 本地超时对齐、写操作并发自动合并与后台任务防早醒（`src/guard.rs`、`src/exec.rs`、`src/jobs.rs`、`src/tools.rs`、`src/task_bus.rs`）**：
   - 将本地工具请求守卫、`scoped_exec`/`readonly_exec`、`git_diff`、`loopback_http_request`、`shell_exec.yield_ms` 与 `job_poll.wait_ms` 上限统一提升至 `60s`；
