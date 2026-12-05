@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "GemLatch Auto-Relay",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Zero-CDP auto-continuation for everyday Chrome: detects standalone tail GEMLATCH_RELAY: CONTINUE on Gemini Web and submits continuation safely.",
   "permissions": [
     "storage"

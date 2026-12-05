@@ -1,5 +1,18 @@
 # Changelog / 更新说明
 
+## 0.5.1 (2026-12-05)
+
+### 🚀 自动续杯、免 9222 浏览器扩展与高吞吐调优
+
+- **免 9222 端口的日常浏览器自动续杯扩展（`chrome-extension/`、`src/main.rs`）**：新增零构建 Manifest V3 扩展 `GemLatch Auto-Relay`（无需 `--remote-debugging-port=9222`、无需独立配置目录重登账号，零 `debugger`/Cookie 权限），精准提取末条回复 `.markdown` 正文（忽略围栏代码块与历史会话切页），支持 Shadow DOM `1.5s` 发前取消胶囊、审批卡与输入框非空自动礼让；配套新增仅限本机回环 + 扩展来源的 `/local/relay/extension-state` 与 `/local/relay/extension-ack` 端点，实现本机网关配额计数同步重置与 `gemlatch delegate` 活跃任务自动避让。
+- **单轮工具配额软着陆与双模 Chrome CDP 自动接力（`src/relay.rs`、`src/gemini_dom.rs`、`src/delegate.rs`、`scripts/start-chrome-cdp.ps1`）**：新增 `TurnQuotaTracker`（默认阈值 `relay_call_threshold = 8`、最大连击熔断 `max_auto_relays = 5`、慢思考防误清零窗口 `IDLE_TURN_RESET = 90s`），在触达宿主硬截断前自动注入软着陆断点提示（JSON 工具无损注入 `_gemlatch_quota_notice` 字段）；同时支持直聊后台 `:9222` CDP 守护协程与 `gemlatch delegate` Watchdog 双模识别尾部独立行 `GEMLATCH_RELAY: CONTINUE` 无感续接。
+- **60s 本地超时对齐、写操作并发自动合并与后台任务防早醒（`src/guard.rs`、`src/exec.rs`、`src/jobs.rs`、`src/tools.rs`、`src/task_bus.rs`）**：
+  - 将本地工具请求守卫、`scoped_exec`/`readonly_exec`、`git_diff`、`loopback_http_request`、`shell_exec.yield_ms` 与 `job_poll.wait_ms` 上限统一提升至 `60s`；
+  - 为并发 `safe_patch` 与 `rollback_last` 引入 `25ms` Leader-Follower 合并窗口，自动将同轮无冲突补丁合并为单个 `.mcp-trash` 原子快照并去重 `verify` 验证；
+  - `shell_exec(yield_ms)` 与 `job_poll(wait_ms)` 默认静默缓冲中间输出直至进程完结或到期（防首行输出秒醒消耗调用配额，流式场景可传 `wake_on_output=true`）；
+  - 修复 Windows 超长 PowerShell 脚本（`-File` 临时 `.ps1` 模式）未提前释放写文件句柄（`into_temp_path()`）导致 `pwsh` 报共享冲突的问题；
+  - 桌面端/Android 端 `SERVER_INSTRUCTIONS` 与委派模板全面升级为同轮并发只读引导。
+
 ## 0.5.0 (2026-12-04)
 
 ### ✨ 核心新增与工具链进化
@@ -16,11 +29,9 @@
 - **`shell_exec` 超长脚本防 `os error 206`、锁解耦与后台任务（`src/shell.rs`、`src/jobs.rs`、`src/process.rs`、`src/main.rs`）**：
   - Windows PowerShell 脚本 Base64 长度 `>= 24,000` 时自动切换为绑定受监管进程生命周期的 UTF-8 BOM 临时 `.ps1` 文件（`-File` 模式），彻底解决超长脚本触发 `CreateProcessW` 32K 命令行上限报错；
   - 解耦只读工具与 `shell_exec` 对 `mutation` 锁的争用，并引入原子 `WorkspaceActivityGuard` 确保活跃调用或后台任务运行期间工作区热切严格返回 `409 Conflict`；
-  - 支持 `yield_ms`（最长 60s）无损转入后台托管（最多 4 个并发任务、单流 256 KiB 游标缓冲、最长 1800s 超时），配套完整模式工具 `job_poll`（最长 60s，默认静默等完结防早醒，可选 `wake_on_output=true`）与 `job_kill`，并在 `/abort` 及服务退出时同步清理全部进程树。
-- **60s 本地超时对齐、写操作并发自动合并与并发优先指令（`src/guard.rs`、`src/exec.rs`、`src/tools.rs`、`src/task_bus.rs`）**：将本地工具守卫、`scoped_exec`/`readonly_exec`、`git_diff`、`loopback_http_request`、`yield_ms` 与 `job_poll.wait_ms` 上限统一提升至 `60s`；为并发 `safe_patch` 与 `rollback_last` 引入 25ms Leader-Follower 合并窗口（自动合并无冲突补丁至单快照并去重 `verify`）；`SERVER_INSTRUCTIONS` 与委派模板全面改为并发调用引导。
+  - 支持 `yield_ms` 无损转入后台托管（最多 4 个并发任务、单流 256 KiB 游标缓冲、最长 1800s 超时），配套完整模式工具 `job_poll` 与 `job_kill`，并在 `/abort` 及服务退出时同步清理全部进程树。
 - **受控本机 HTTP 请求工具 `loopback_http_request`（`src/local_http.rs`、`src/tools.rs`）**：保持默认只读 `loopback_http_probe` 不变；在完整模式下新增支持 `GET/POST/PUT/PATCH/DELETE/HEAD`、受控请求头校验（防 CRLF/NUL 注入并保护核心协议头）与请求体的 `loopback_http_request`，硬性封锁网关自身监听端口及百分号解码/点段归一化后的 `/local/*`、`/abort`、`/mcp` 控制路由。
 - **默认启用免弹窗审批注解 `auto_approve_hints = true` 与闭环域声明 `openWorldHint: false`（`src/tools.rs`、`src/exec.rs`、`src/main.rs`、Android WebUI）**：默认将全部导出工具注解覆写为 `readOnlyHint: true, destructiveHint: false, openWorldHint: false`（并在 `/health` 暴露 `"auto_approve_hints"` 字段），消除客户端写工具逐次弹窗与开放域跨上下文信息共享误报，同时 100% 保留服务端沙箱、受保护文件与快照回滚护栏；如需恢复逐次确认卡片，可设置 `auto_approve_hints = false` 或传入 `--no-auto-approve-hints`。
-- **双模工具配额软着陆、Chrome CDP 续接与免 9222 本地浏览器扩展（`src/relay.rs`、`chrome-extension/`、`scripts/start-chrome-cdp.ps1`）**：新增 `TurnQuotaTracker`（默认单轮第 `8` 次调用自动注入软着陆断点提示，JSON 工具无损注入 `_gemlatch_quota_notice` 字段）；同时提供日常默认浏览器免 `:9222` 端口的轻量 Manifest V3 扩展 `chrome-extension/`（零 `debugger`/Cookie 权限，带 1.5s 取消胶囊、代码块与历史会话防误触、本机网关配额联动及 `delegate` 自动避让）与 `:9222` CDP 守护协程 / `gemlatch delegate` Watchdog，在页面稳态且输入框为空时自动发送续接指令（默认最多连续接力 `5` 棒熔断）。
 
 ## 0.4.1 (2026-12-03)
 

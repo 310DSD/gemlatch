@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use tempfile::NamedTempFile;
+use tempfile::TempPath;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -210,7 +210,7 @@ fn validate_relative_subpath(subpath: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn build_command(command: &str, shell: Shell) -> io::Result<(Command, Option<NamedTempFile>)> {
+fn build_command(command: &str, shell: Shell) -> io::Result<(Command, Option<TempPath>)> {
     let invocation = match shell {
         Shell::PowerShell => {
             let mut invocation = Command::new(powershell_program());
@@ -231,6 +231,9 @@ fn build_command(command: &str, shell: Shell) -> io::Result<(Command, Option<Nam
             script_file.write_all(b"\xEF\xBB\xBF")?;
             script_file.write_all(script.as_bytes())?;
             script_file.as_file().sync_all()?;
+            // Close the write handle via into_temp_path() before spawning: pwsh.exe opens
+            // `-File` scripts with FileShare.Read, which rejects open write handles on Windows.
+            let script_path = script_file.into_temp_path();
             invocation
                 .args([
                     "-NoLogo",
@@ -240,8 +243,8 @@ fn build_command(command: &str, shell: Shell) -> io::Result<(Command, Option<Nam
                     "Bypass",
                     "-File",
                 ])
-                .arg(script_file.path());
-            return Ok((invocation, Some(script_file)));
+                .arg(&script_path);
+            return Ok((invocation, Some(script_path)));
         }
         Shell::Cmd => cmd_command(command)?,
         Shell::Sh => sh_command(command)?,
@@ -590,15 +593,34 @@ mod tests {
                 "-File"
             ]
         );
-        assert_eq!(
-            &std::fs::read(file.path()).unwrap()[..3],
-            &[0xEF, 0xBB, 0xBF]
-        );
+        assert_eq!(&std::fs::read(&file).unwrap()[..3], &[0xEF, 0xBB, 0xBF]);
         assert!(
-            std::fs::read_to_string(file.path())
+            std::fs::read_to_string(&file)
                 .unwrap()
                 .contains(&"中".repeat(100))
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn long_powershell_script_executes_end_to_end_without_handle_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let long_cmd = format!(
+            "$pad = '{}'; Write-Output ('LEN=' + $pad.Length)",
+            "汉".repeat(12_000)
+        );
+        let res = execute(
+            root.path(),
+            &long_cmd,
+            None,
+            Shell::PowerShell,
+            Some(20_000),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.exit_code, Some(0), "stderr={}", res.stderr);
+        assert!(res.stdout.contains("LEN=12000"), "stdout={}", res.stdout);
     }
 
     #[cfg(windows)]
