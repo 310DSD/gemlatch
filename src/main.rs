@@ -695,6 +695,49 @@ fn local_headers(headers: &HeaderMap) -> bool {
         .is_some_and(|authority| matches!(authority.host(), "127.0.0.1" | "localhost"))
 }
 
+fn extension_local_headers(headers: &HeaderMap) -> bool {
+    if [
+        "cf-connecting-ip",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-real-ip",
+        "true-client-ip",
+        "via",
+        "forwarded",
+    ]
+    .iter()
+    .any(|name| headers.contains_key(*name))
+    {
+        return false;
+    }
+    if let Some(origin) = headers.get("origin") {
+        let Ok(origin_str) = origin.to_str() else {
+            return false;
+        };
+        if !(origin_str.starts_with("chrome-extension://")
+            || origin_str.starts_with("moz-extension://"))
+        {
+            return false;
+        }
+    }
+    headers
+        .get(HOST)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<Authority>().ok())
+        .is_some_and(|authority| matches!(authority.host(), "127.0.0.1" | "localhost"))
+}
+
+async fn extension_local_only(request: Request, next: Next) -> Result<Response, StatusCode> {
+    let peer_is_local = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_some_and(|ConnectInfo(peer)| peer.ip().is_loopback());
+    if !peer_is_local || !extension_local_headers(request.headers()) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(next.run(request).await)
+}
+
 async fn local_only(request: Request, next: Next) -> Result<Response, StatusCode> {
     let peer_is_local = request
         .extensions()
@@ -1163,11 +1206,70 @@ fn app(
                 }
             }),
         )
-        .with_state(local_state)
+        .with_state(local_state.clone())
         .route_layer(middleware::from_fn(local_only));
+    let extension_relay = Router::new()
+        .route(
+            "/local/relay/extension-state",
+            get(|State(state): State<LocalAppState>| async move {
+                let snap = state.server.quota_tracker().snapshot();
+                let has_active_delegate = state
+                    .manager
+                    .current_tools()
+                    .task_bus()
+                    .and_then(|bus| bus.active_task_id())
+                    .is_some();
+                Json(json!({
+                    "ok": true,
+                    "enabled": snap.enabled,
+                    "threshold": snap.threshold,
+                    "auto_relay": snap.auto_relay,
+                    "max_auto_relays": snap.max_auto_relays,
+                    "calls_in_turn": snap.calls_in_turn,
+                    "consecutive_relays": snap.consecutive_relays,
+                    "total_auto_relays": snap.total_auto_relays,
+                    "armed": snap.armed,
+                    "has_active_delegate": has_active_delegate,
+                }))
+            }),
+        )
+        .route(
+            "/local/relay/extension-ack",
+            post(
+                |State(state): State<LocalAppState>, body: Option<Json<RelayResetRequest>>| async move {
+                    let has_active_delegate = state
+                        .manager
+                        .current_tools()
+                        .task_bus()
+                        .and_then(|bus| bus.active_task_id())
+                        .is_some();
+                    if has_active_delegate {
+                        return Json(json!({
+                            "ok": false,
+                            "reason": "delegate_active",
+                            "has_active_delegate": true,
+                        }));
+                    }
+                    let req = body.map(|Json(v)| v).unwrap_or_default();
+                    let tracker = state.server.quota_tracker();
+                    let accepted = tracker.reset_for_relay(req.increment_streak);
+                    let snap = tracker.snapshot();
+                    Json(json!({
+                        "ok": accepted,
+                        "consecutive_relays": snap.consecutive_relays,
+                        "max_auto_relays": snap.max_auto_relays,
+                        "total_auto_relays": snap.total_auto_relays,
+                        "has_active_delegate": false,
+                    }))
+                },
+            ),
+        )
+        .with_state(local_state)
+        .route_layer(middleware::from_fn(extension_local_only));
     Router::new()
         .merge(mcp)
         .merge(local)
+        .merge(extension_relay)
         .fallback(|| async { StatusCode::NOT_FOUND })
 }
 
@@ -1679,6 +1781,27 @@ mod tests {
         }
         headers.insert(HOST, "tunnel.example".parse().unwrap());
         assert!(!local_headers(&headers));
+
+        let mut ext_headers = HeaderMap::new();
+        ext_headers.insert(HOST, "127.0.0.1:3006".parse().unwrap());
+        assert!(extension_local_headers(&ext_headers));
+        ext_headers.insert(
+            "Origin",
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop"
+                .parse()
+                .unwrap(),
+        );
+        assert!(extension_local_headers(&ext_headers));
+        ext_headers.insert("Origin", "https://gemini.google.com".parse().unwrap());
+        assert!(!extension_local_headers(&ext_headers));
+        ext_headers.insert(
+            "Origin",
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop"
+                .parse()
+                .unwrap(),
+        );
+        ext_headers.insert("X-Forwarded-For", "1.2.3.4".parse().unwrap());
+        assert!(!extension_local_headers(&ext_headers));
     }
 
     #[test]

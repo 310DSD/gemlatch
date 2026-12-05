@@ -21,7 +21,7 @@ pub const DEFAULT_CDP_PORT: u16 = 9222;
 pub const DEFAULT_CONTINUE_PROMPT: &str = "继续";
 
 const IDLE_TURN_RESET: Duration = Duration::from_secs(90);
-const POST_HINT_TURN_RESET: Duration = Duration::from_secs(20);
+const POST_HINT_TURN_RESET: Duration = Duration::from_secs(6);
 const RELAY_STREAK_RESET: Duration = Duration::from_secs(300);
 const ARMED_WINDOW_DURATION: Duration = Duration::from_secs(180);
 
