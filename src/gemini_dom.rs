@@ -161,6 +161,21 @@ pub struct SentinelDone {
 pub const RELAY_CONTINUE_SENTINEL: &str = "GEMLATCH_RELAY: CONTINUE";
 
 pub fn has_relay_continue_sentinel(reply_text: &str) -> bool {
+    const UI_ICON_NOISE: &[&str] = &[
+        "content_copy",
+        "thumb_up",
+        "thumb_down",
+        "refresh",
+        "share",
+        "more_vert",
+        "volume_up",
+        "google",
+        "keep",
+        "edit",
+        "spark",
+        "expand_more",
+        "expand_less",
+    ];
     let mut fence: Option<&str> = None;
     let mut matched = false;
     for line in reply_text.lines() {
@@ -179,10 +194,16 @@ pub fn has_relay_continue_sentinel(reply_text: &str) -> bool {
             fence = Some("~~~");
             continue;
         }
-        let cleaned = trimmed.trim_matches(['*', '`', ' ']);
+        let cleaned = trimmed.trim_matches(['*', '`', '_', '~', '>', ' ']);
+        if cleaned.is_empty() {
+            continue;
+        }
         if cleaned.eq_ignore_ascii_case(RELAY_CONTINUE_SENTINEL) {
             matched = true;
-        } else if !cleaned.is_empty() {
+        } else if !UI_ICON_NOISE
+            .iter()
+            .any(|noise| cleaned.eq_ignore_ascii_case(noise))
+        {
             // Sentinel must appear at the tail of the reply, not buried mid-message.
             matched = false;
         }

@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
-  <title>GemLatch Auto-Relay</title>
+  <title>GemLatch Auto-Relay &amp; Bridge</title>
   <style>
     :root {
       color-scheme: dark;
@@ -16,7 +16,7 @@
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      width: 320px;
+      width: 332px;
       padding: 14px;
       background: var(--bg);
       color: var(--text);
@@ -100,17 +100,24 @@
 </head>
 <body>
   <div class="header">
-    <div class="title">⚡ GemLatch Auto-Relay</div>
-    <span class="badge">免 9222</span>
+    <div class="title">⚡ GemLatch Bridge</div>
+    <span class="badge">免 9222 双通</span>
   </div>
 
   <div class="card">
     <div class="row">
       <div>
-        <label for="enabled"><strong>启用断点自动续杯</strong></label>
+        <label for="enabled"><strong>直聊断点自动续杯</strong></label>
         <div class="sub">识别尾部独立行 GEMLATCH_RELAY: CONTINUE</div>
       </div>
       <input type="checkbox" id="enabled" checked>
+    </div>
+    <div class="row">
+      <div>
+        <label for="bridgeEnabled"><strong>Antigravity 委派桥接</strong></label>
+        <div class="sub">免 9222 直接响应 gemlatch delegate 派单</div>
+      </div>
+      <input type="checkbox" id="bridgeEnabled" checked>
     </div>
   </div>
 
@@ -118,6 +125,10 @@
     <div class="row">
       <span class="sub">本地网关联动</span>
       <span id="gwStatus" class="sub"><span class="status-dot"></span>检测中…</span>
+    </div>
+    <div class="row">
+      <span class="sub">Delegate 桥接</span>
+      <span id="bridgeStatus" class="sub"><span class="status-dot"></span>检测中…</span>
     </div>
     <div class="row">
       <span class="sub">当前标签页连击</span>
@@ -152,7 +163,7 @@
   </div>
 
   <div class="sub" style="text-align:center;">
-    零 Cookie 接触 · 遇审批卡或输入框非空自动礼让
+    零 debugger 横幅 · 零 Cookie 接触 · 审批卡自动礼让
   </div>
   <script src="popup.js"></script>
 </body>

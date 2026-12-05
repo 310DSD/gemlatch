@@ -4,7 +4,7 @@
 
 ### 🚀 自动续杯、免 9222 浏览器扩展与高吞吐调优
 
-- **免 9222 端口的日常浏览器自动续杯扩展（`chrome-extension/`、`src/main.rs`）**：新增零构建 Manifest V3 扩展 `GemLatch Auto-Relay`（无需 `--remote-debugging-port=9222`、无需独立配置目录重登账号，零 `debugger`/Cookie 权限），精准提取末条回复 `.markdown` 正文（忽略围栏代码块与历史会话切页），支持 Shadow DOM `1.5s` 发前取消胶囊、审批卡与输入框非空自动礼让；配套新增仅限本机回环 + 扩展来源的 `/local/relay/extension-state` 与 `/local/relay/extension-ack` 端点，实现本机网关配额计数同步重置与 `gemlatch delegate` 活跃任务自动避让。
+- **免 9222 端口的日常浏览器自动续杯与 Antigravity 委派桥接扩展（`chrome-extension/`、`src/ext_bridge.rs`、`src/delegate.rs`、`src/main.rs`）**：新增零构建 Manifest V3 扩展 `GemLatch Auto-Relay & Bridge`（无需 `--remote-debugging-port=9222`、无需独立配置目录重登账号，零 `debugger` 黄色横幅、零 Cookie 权限），精准提取末条回复非 `<model-thoughts>` `.markdown` 正文（彻底免疫折叠思考块、围栏代码块与历史会话切页），支持点击建议芯片或后台标签页生成后的可靠武装、扩展重载免 F5 自动热注入、`1.5s` 发前取消胶囊与审批礼让；同时通过 `/local/bridge/*` 长轮询桥接，让 `gemlatch delegate` / `delegate-batch` / `task probe-cdp` 直接驱动日常默认 Chrome 完成免 `9222` 闭环派单。
 - **单轮工具配额软着陆与双模 Chrome CDP 自动接力（`src/relay.rs`、`src/gemini_dom.rs`、`src/delegate.rs`、`scripts/start-chrome-cdp.ps1`）**：新增 `TurnQuotaTracker`（默认阈值 `relay_call_threshold = 8`、最大连击熔断 `max_auto_relays = 5`、慢思考防误清零窗口 `IDLE_TURN_RESET = 90s`），在触达宿主硬截断前自动注入软着陆断点提示（JSON 工具无损注入 `_gemlatch_quota_notice` 字段）；同时支持直聊后台 `:9222` CDP 守护协程与 `gemlatch delegate` Watchdog 双模识别尾部独立行 `GEMLATCH_RELAY: CONTINUE` 无感续接。
 - **60s 本地超时对齐、写操作并发自动合并与后台任务防早醒（`src/guard.rs`、`src/exec.rs`、`src/jobs.rs`、`src/tools.rs`、`src/task_bus.rs`）**：
   - 将本地工具请求守卫、`scoped_exec`/`readonly_exec`、`git_diff`、`loopback_http_request`、`shell_exec.yield_ms` 与 `job_poll.wait_ms` 上限统一提升至 `60s`；

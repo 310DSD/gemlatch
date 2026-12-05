@@ -1,13 +1,18 @@
 {
   "manifest_version": 3,
-  "name": "GemLatch Auto-Relay",
-  "version": "0.5.1",
-  "description": "Zero-CDP auto-continuation for everyday Chrome: detects standalone tail GEMLATCH_RELAY: CONTINUE on Gemini Web and submits continuation safely.",
+  "name": "GemLatch Auto-Relay & Bridge",
+  "version": "0.5.2",
+  "description": "Zero-CDP everyday Chrome companion for GemLatch: auto-relays GEMLATCH_RELAY: CONTINUE and bridges `gemlatch delegate` without port 9222.",
   "permissions": [
-    "storage"
+    "storage",
+    "tabs",
+    "alarms",
+    "scripting"
   ],
   "host_permissions": [
-    "http://127.0.0.1/*"
+    "https://gemini.google.com/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
   ],
   "background": {
     "service_worker": "background.js"
@@ -24,7 +29,7 @@
     }
   ],
   "action": {
-    "default_title": "GemLatch Auto-Relay",
+    "default_title": "GemLatch Auto-Relay & Bridge",
     "default_popup": "popup.html",
     "default_icon": {
       "16": "icons/icon16.png",

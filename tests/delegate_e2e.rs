@@ -1165,3 +1165,233 @@ async fn candidate_model_fallback_cross_review_and_batch_queue_work() {
     assert_eq!(abort_rep["skipped"], 1);
     assert_eq!(abort_rep["items"][1]["status"], "skipped");
 }
+
+#[tokio::test]
+async fn extension_bridge_drives_delegate_and_auto_relay_without_cdp_port() {
+    let gw = GatewayGuard::spawn(true).await;
+    let closed_cdp_port = free_port();
+    let gw_port = gw.port;
+    let gw_key = gw.key.clone();
+
+    type RecordedPrompt = (Option<String>, String);
+    let sent_prompts: Arc<Mutex<Vec<RecordedPrompt>>> = Arc::new(Mutex::new(Vec::new()));
+    let sent_ref = sent_prompts.clone();
+
+    // Simulate the MV3 Chrome Extension Service Worker polling /local/bridge/poll on the gateway.
+    let stop_bridge = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = stop_bridge.clone();
+    let bridge_worker = tokio::spawn(async move {
+        let state_reply = Arc::new(Mutex::new(String::new()));
+        let reply_count = Arc::new(Mutex::new(0usize));
+        let selected_model = Arc::new(Mutex::new("Neon".to_owned()));
+
+        while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            let poll_res: Result<Value, _> = get_json(
+                gw_port,
+                "/local/bridge/poll?timeout_ms=1500&version=0.5.2",
+                Duration::from_secs(3),
+            )
+            .await;
+            let Ok(body) = poll_res else {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                continue;
+            };
+            let Some(cmd) = body.get("command").filter(|v| !v.is_null()) else {
+                continue;
+            };
+            let id = cmd["id"].as_u64().unwrap();
+            let action = cmd["action"].as_str().unwrap_or("");
+            let params = &cmd["params"];
+
+            let data = match action {
+                "list_tabs" => json!({
+                    "tabs": [{
+                        "id": "ext-tab-101",
+                        "tab_id": 101,
+                        "title": "Gemini",
+                        "url": "https://gemini.google.com/app/ext_session_101",
+                        "status": "complete"
+                    }]
+                }),
+                "open_tab" => json!({
+                    "id": "ext-tab-101",
+                    "tab_id": 101,
+                    "title": "Gemini",
+                    "url": "https://gemini.google.com/app/ext_session_101",
+                    "status": "complete"
+                }),
+                "activate_tab" => json!({ "ok": true }),
+                "ensure_ui_mode" => json!({
+                    "matched": true,
+                    "observed": params["expected_mode"].as_str().unwrap_or("task")
+                }),
+                "ensure_web_model" => {
+                    *selected_model.lock().unwrap() = "Pro".to_owned();
+                    json!({ "matched": true, "observed": "Pro" })
+                }
+                "probe_page" => {
+                    let r = state_reply.lock().unwrap().clone();
+                    let rc = *reply_count.lock().unwrap();
+                    let m = selected_model.lock().unwrap().clone();
+                    json!({
+                        "url": "https://gemini.google.com/app/ext_session_101",
+                        "ready_state": "complete",
+                        "logged_in": true,
+                        "login_redirect": false,
+                        "captcha_or_rate_limit": false,
+                        "input_ready": true,
+                        "send_enabled": true,
+                        "generating": false,
+                        "approval_card_visible": false,
+                        "reply_count": rc,
+                        "last_reply_len": r.len(),
+                        "last_reply_preview": r,
+                        "ui_mode": "task",
+                        "web_model": m,
+                    })
+                }
+                "read_last_reply" => {
+                    let r = state_reply.lock().unwrap().clone();
+                    json!({ "text": r })
+                }
+                "send_prompt" => {
+                    let mention = params["mention"].as_str().map(str::to_owned);
+                    let text = params["text"].as_str().unwrap_or("").to_owned();
+                    sent_ref.lock().unwrap().push((mention, text.clone()));
+
+                    if let Some(pos) = text.find("task_id=\"") {
+                        let rest = &text[pos + 9..];
+                        if let Some(end) = rest.find('"') {
+                            let tid = rest[..end].to_owned();
+                            let key = gw_key.clone();
+                            let sr = state_reply.clone();
+                            let rc = reply_count.clone();
+                            tokio::spawn(async move {
+                                let claim = json!({
+                                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                    "params": { "name": "get_pending_task", "arguments": { "task_id": tid } }
+                                })
+                                .to_string();
+                                mcp_post(gw_port, &key, &claim).await;
+                                // Emit checkpoint with GEMLATCH_RELAY: CONTINUE so watchdog auto-relays!
+                                *sr.lock().unwrap() =
+                                    "Phase 1 checkpoint saved.\nGEMLATCH_RELAY: CONTINUE"
+                                        .to_owned();
+                                *rc.lock().unwrap() = 1;
+                            });
+                        }
+                    } else if text.contains("继续执行任务 ") {
+                        let after = text.split("继续执行任务 ").nth(1).unwrap_or("");
+                        let tid: String = after
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .collect();
+                        let key = gw_key.clone();
+                        let sr = state_reply.clone();
+                        let rc = reply_count.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            *sr.lock().unwrap() = "All done via extension bridge!".to_owned();
+                            *rc.lock().unwrap() = 2;
+                            let done = json!({
+                                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                "params": {
+                                    "name": "report_task_done",
+                                    "arguments": {
+                                        "task_id": tid,
+                                        "status": "completed",
+                                        "summary": "Completed via zero-9222 Extension Bridge after 1 auto-relay.",
+                                        "changed_files": ["src/ext_bridge.rs"],
+                                        "verification": "cargo test ok"
+                                    }
+                                }
+                            })
+                            .to_string();
+                            mcp_post(gw_port, &key, &done).await;
+                        });
+                    }
+                    json!({ "sent": true })
+                }
+                _ => json!({}),
+            };
+
+            let reply_body = json!({ "id": id, "ok": true, "data": data }).to_string();
+            if let Ok(mut stream) = tokio::net::TcpStream::connect(("127.0.0.1", gw_port)).await {
+                let req = format!(
+                    "POST /local/bridge/reply HTTP/1.1\r\nHost: 127.0.0.1:{gw_port}\r\nOrigin: chrome-extension://abcdefghijklmnopabcdefghijklmnop\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply_body}",
+                    reply_body.len()
+                );
+                let _ = stream.write_all(req.as_bytes()).await;
+                let mut sink = Vec::new();
+                let _ = stream.read_to_end(&mut sink).await;
+            }
+        }
+    });
+
+    // Wait until /health reports extension_bridge_connected = true
+    let wait_bridge = Instant::now() + Duration::from_secs(3);
+    loop {
+        let h: Value = get_json(gw.port, "/health", Duration::from_secs(1))
+            .await
+            .unwrap();
+        if h["extension_bridge_connected"] == true {
+            break;
+        }
+        assert!(
+            Instant::now() < wait_bridge,
+            "extension bridge did not connect: {h}"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // Also verify `task probe-cdp --port <gw.port> --cdp-port <closed_cdp_port>` succeeds via extension_bridge!
+    let probe_out = run_cli(vec![
+        "task".into(),
+        "probe-cdp".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        closed_cdp_port.to_string(),
+    ])
+    .await;
+    assert_eq!(probe_out.status.code(), Some(0));
+    let probe_json: Value = serde_json::from_slice(&probe_out.stdout).unwrap();
+    assert_eq!(probe_json["transport"], "extension_bridge");
+    assert_eq!(probe_json["ok"], true);
+
+    // Run `gemlatch delegate` with closed `--cdp-port` -> falls back to connected Extension Bridge,
+    // enforces ui_mode="task" and web_model="Hydrogen,Pro" (-> Pro), auto-relays once, and completes!
+    let del_out = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "Test zero-CDP delegation".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        closed_cdp_port.to_string(),
+        "--mention".into(),
+        "gemlatch".into(),
+        "--ui-mode".into(),
+        "task".into(),
+        "--web-model".into(),
+        "Hydrogen,Pro".into(),
+        "--timeout-sec".into(),
+        "30".into(),
+    ])
+    .await;
+    stop_bridge.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = bridge_worker.await;
+
+    assert_eq!(
+        del_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&del_out.stderr)
+    );
+    let rep: Value = serde_json::from_slice(&del_out.stdout).unwrap();
+    assert_eq!(rep["status"], "completed");
+    assert_eq!(rep["ui_mode"], "task");
+    assert_eq!(rep["web_model"], "Pro");
+    assert_eq!(rep["auto_relays"], 1);
+    assert_eq!(sent_prompts.lock().unwrap().len(), 2);
+}

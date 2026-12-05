@@ -19,10 +19,11 @@ use gemlatch::android;
 use gemlatch::delegate::{
     BatchCliOptions, DelegateError, DelegateErrorKind, DelegateOptions, MAX_COMPACT_REPORT_BYTES,
     OutputFormat, emit_error_json, parse_web_model_candidates, run_delegate, run_delegate_batch,
-    run_probe_cdp, run_task_cancel, run_task_status, run_task_submit, run_workspace_get,
+    run_probe_browser, run_task_cancel, run_task_status, run_task_submit, run_workspace_get,
     run_workspace_set,
 };
 use gemlatch::exec::AllowlistExecutor;
+use gemlatch::ext_bridge::{BridgeBroker, BridgeExecRequest, BridgeReplyRequest};
 use gemlatch::guard::ExecutionGuard;
 use gemlatch::relay::{
     DEFAULT_MAX_AUTO_RELAYS, RelayOptions, TurnQuotaTracker, spawn_interactive_relay_watcher,
@@ -335,8 +336,10 @@ struct DelegateBatchArgs {
 
 #[derive(Subcommand)]
 enum TaskAction {
-    /// Probe Chrome CDP connection, Gemini tab, login status and DOM selectors.
+    /// Probe Chrome Extension Bridge or CDP connection, Gemini tab, login status and DOM selectors.
     ProbeCdp {
+        #[arg(long)]
+        port: Option<u16>,
         #[arg(long, default_value_t = 9222)]
         cdp_port: u16,
         #[arg(long)]
@@ -755,6 +758,12 @@ struct WaitQuery {
     after_seq: Option<u64>,
 }
 
+#[derive(serde::Deserialize, Default)]
+struct BridgePollQuery {
+    timeout_ms: Option<u64>,
+    version: Option<String>,
+}
+
 fn task_bus_status(error: &TaskBusError) -> StatusCode {
     match error {
         TaskBusError::Conflict(_) => StatusCode::CONFLICT,
@@ -966,11 +975,13 @@ struct RelayResetRequest {
 struct LocalAppState {
     server: McpServer,
     manager: Arc<WorkspaceManager>,
+    bridge: Arc<BridgeBroker>,
 }
 
 fn app(
     server: McpServer,
     manager: Arc<WorkspaceManager>,
+    bridge: Arc<BridgeBroker>,
     auth: AuthSecret,
     port: u16,
     shutdown: CancellationToken,
@@ -995,6 +1006,7 @@ fn app(
     let local_state = LocalAppState {
         server: server.clone(),
         manager: manager.clone(),
+        bridge,
     };
     let service = StreamableHttpService::new(
         move || Ok(server.clone()),
@@ -1016,6 +1028,7 @@ fn app(
                 let tools = state.manager.current_tools();
                 let bus = tools.task_bus();
                 let relay = state.server.quota_tracker().snapshot();
+                let bridge = state.bridge.status();
                 let root_display = strip_verbatim_prefix(tools.root()).display().to_string();
                 let unrestricted_fs = tools.is_unrestricted();
                 let fs_mode = if unrestricted_fs {
@@ -1032,6 +1045,7 @@ fn app(
                     "auto_approve_hints": auto_approve_hints,
                     "relay_threshold": relay.threshold,
                     "auto_relay": relay.auto_relay,
+                    "extension_bridge_connected": bridge.connected,
                     "root": root_display,
                     "fs_mode": fs_mode,
                     "unrestricted_fs": unrestricted_fs,
@@ -1095,6 +1109,30 @@ fn app(
                         "ok": accepted,
                         "relay": tracker.snapshot(),
                     }))
+                },
+            ),
+        )
+        .route(
+            "/local/bridge/status",
+            get(|State(state): State<LocalAppState>| async move {
+                Json(json!(state.bridge.status()))
+            }),
+        )
+        .route(
+            "/local/bridge/exec",
+            post(
+                |State(state): State<LocalAppState>, Json(req): Json<BridgeExecRequest>| async move {
+                    match state.bridge.execute(req).await {
+                        Ok(data) => (
+                            StatusCode::OK,
+                            Json(json!({ "ok": true, "data": data })),
+                        ),
+                        Err((code, msg)) => {
+                            let status = StatusCode::from_u16(code)
+                                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                            (status, Json(json!({ "ok": false, "error": msg })))
+                        }
+                    }
                 },
             ),
         )
@@ -1264,6 +1302,31 @@ fn app(
                 },
             ),
         )
+        .route(
+            "/local/bridge/poll",
+            get(
+                |State(state): State<LocalAppState>, Query(query): Query<BridgePollQuery>| async move {
+                    let wait_ms = query.timeout_ms.unwrap_or(20_000).clamp(500, 25_000);
+                    let cmd = state
+                        .bridge
+                        .poll(Duration::from_millis(wait_ms), query.version)
+                        .await;
+                    Json(json!({
+                        "ok": true,
+                        "command": cmd,
+                    }))
+                },
+            ),
+        )
+        .route(
+            "/local/bridge/reply",
+            post(
+                |State(state): State<LocalAppState>, Json(reply): Json<BridgeReplyRequest>| async move {
+                    let matched = state.bridge.submit_reply(reply);
+                    Json(json!({ "ok": matched }))
+                },
+            ),
+        )
         .with_state(local_state)
         .route_layer(middleware::from_fn(extension_local_only));
     Router::new()
@@ -1374,18 +1437,21 @@ async fn run(cli: Cli) -> AppResult<()> {
     });
     let server = McpServer::from_shared(shared_tools, guard.clone(), tool_options)
         .with_quota_tracker(quota_tracker.clone());
+    let bridge = BridgeBroker::new();
     let _relay_watcher = if relay_options.auto_relay && relay_options.threshold > 0 {
         let watcher_manager = manager.clone();
-        let has_active_delegate = Arc::new(move || {
-            watcher_manager
-                .current_tools()
-                .task_bus()
-                .and_then(|bus| bus.active_task_id())
-                .is_some()
+        let watcher_bridge = bridge.clone();
+        let should_skip_cdp = Arc::new(move || {
+            watcher_bridge.is_connected()
+                || watcher_manager
+                    .current_tools()
+                    .task_bus()
+                    .and_then(|bus| bus.active_task_id())
+                    .is_some()
         });
         Some(spawn_interactive_relay_watcher(
             quota_tracker,
-            has_active_delegate,
+            should_skip_cdp,
             relay_options.selectors_path.clone(),
             shutdown.clone(),
         ))
@@ -1393,7 +1459,14 @@ async fn run(cli: Cli) -> AppResult<()> {
         None
     };
     let shutdown_manager = manager.clone();
-    let router = app(server, manager, auth, address.port(), shutdown.clone());
+    let router = app(
+        server,
+        manager,
+        bridge,
+        auth,
+        address.port(),
+        shutdown.clone(),
+    );
     if unrestricted_fs {
         eprintln!(
             "WARNING: gemlatch --unrestricted-fs is ENABLED (absolute/cross-directory filesystem access; allowlist.toml and auth files remain protected)"
@@ -1642,9 +1715,10 @@ async fn main() {
         Some(Commands::Task { action }) => {
             let code = match action {
                 TaskAction::ProbeCdp {
+                    port,
                     cdp_port,
                     selectors,
-                } => run_probe_cdp(cdp_port, selectors.as_deref()).await,
+                } => run_probe_browser(port, cdp_port, selectors.as_deref()).await,
                 TaskAction::Status { port, task_id } => {
                     run_task_status(port, task_id.as_deref()).await
                 }
@@ -1911,7 +1985,14 @@ mod tests {
             .await
             .unwrap();
         let port = listener.local_addr().unwrap().port();
-        let router = app(server, manager, auth, port, CancellationToken::new());
+        let router = app(
+            server,
+            manager,
+            BridgeBroker::new(),
+            auth,
+            port,
+            CancellationToken::new(),
+        );
         let task = tokio::spawn(async move {
             let _ = axum::serve(
                 listener,

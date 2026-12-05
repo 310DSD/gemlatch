@@ -2,6 +2,7 @@ pub mod android;
 pub mod cdp;
 pub mod delegate;
 pub mod exec;
+pub mod ext_bridge;
 pub mod gemini_dom;
 pub mod git_diff;
 pub mod guard;

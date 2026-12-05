@@ -10,6 +10,11 @@ use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 
 use crate::cdp::{CdpClient, CdpTarget, list_targets, open_tab};
+use crate::ext_bridge::{
+    BridgeTab, client_activate_tab, client_ensure_ui_mode, client_ensure_web_model_candidates,
+    client_list_tabs, client_open_tab, client_probe_page, client_read_last_reply,
+    client_send_prompt, client_status as bridge_client_status,
+};
 use crate::gemini_dom::{
     DomError, DomSelectors, PageProbe, ensure_ui_mode, ensure_web_model_candidates,
     has_relay_continue_sentinel, parse_sentinel, probe_page, read_last_reply, send_prompt,
@@ -325,7 +330,121 @@ pub fn exit_reason_for_status(status: TaskStatus) -> &'static str {
     exit_reason_for_code(exit_code_for_status(status))
 }
 
+enum WebBackend {
+    Extension {
+        port: u16,
+    },
+    Cdp {
+        cdp_port: u16,
+        targets: Vec<CdpTarget>,
+    },
+}
+
+enum WebTabSession {
+    Extension { port: u16, tab_id: i64 },
+    Cdp(CdpClient),
+}
+
+impl WebTabSession {
+    async fn probe_page(&self, selectors: &DomSelectors) -> Result<PageProbe, DomError> {
+        match self {
+            Self::Extension { port, tab_id } => client_probe_page(*port, *tab_id, selectors).await,
+            Self::Cdp(cdp) => probe_page(cdp, selectors).await,
+        }
+    }
+
+    async fn read_last_reply(&self, selectors: &DomSelectors) -> Result<String, DomError> {
+        match self {
+            Self::Extension { port, tab_id } => {
+                client_read_last_reply(*port, *tab_id, selectors).await
+            }
+            Self::Cdp(cdp) => read_last_reply(cdp, selectors).await,
+        }
+    }
+
+    async fn ensure_ui_mode(
+        &self,
+        selectors: &DomSelectors,
+        expected_mode: &str,
+    ) -> Result<String, DomError> {
+        match self {
+            Self::Extension { port, tab_id } => {
+                client_ensure_ui_mode(*port, *tab_id, selectors, expected_mode).await
+            }
+            Self::Cdp(cdp) => ensure_ui_mode(cdp, selectors, expected_mode).await,
+        }
+    }
+
+    async fn ensure_web_model_candidates(
+        &self,
+        selectors: &DomSelectors,
+        candidates: &[String],
+    ) -> Result<String, DomError> {
+        match self {
+            Self::Extension { port, tab_id } => {
+                client_ensure_web_model_candidates(*port, *tab_id, selectors, candidates).await
+            }
+            Self::Cdp(cdp) => ensure_web_model_candidates(cdp, selectors, candidates).await,
+        }
+    }
+
+    async fn send_prompt(
+        &self,
+        selectors: &DomSelectors,
+        mention: Option<&str>,
+        text: &str,
+    ) -> Result<(), DomError> {
+        match self {
+            Self::Extension { port, tab_id } => {
+                let _ = client_send_prompt(*port, *tab_id, selectors, mention, text, false).await?;
+                Ok(())
+            }
+            Self::Cdp(cdp) => send_prompt(cdp, selectors, mention, text).await,
+        }
+    }
+
+    async fn send_prompt_quiet(
+        &self,
+        selectors: &DomSelectors,
+        text: &str,
+    ) -> Result<bool, DomError> {
+        match self {
+            Self::Extension { port, tab_id } => {
+                client_send_prompt(*port, *tab_id, selectors, None, text, true).await
+            }
+            Self::Cdp(cdp) => send_prompt_quiet(cdp, selectors, text).await,
+        }
+    }
+
+    async fn eval_current_url(&self, selectors: &DomSelectors) -> Option<String> {
+        match self {
+            Self::Extension { port, tab_id } => client_probe_page(*port, *tab_id, selectors)
+                .await
+                .ok()
+                .map(|p| p.url)
+                .filter(|u| !u.is_empty()),
+            Self::Cdp(cdp) => tokio::time::timeout(
+                Duration::from_millis(800),
+                cdp.eval_json("location.href || ''"),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .filter(|u| !u.is_empty()),
+        }
+    }
+}
+
 pub async fn run_probe_cdp(cdp_port: u16, selectors_path: Option<&Path>) -> i32 {
+    run_probe_browser(None, cdp_port, selectors_path).await
+}
+
+pub async fn run_probe_browser(
+    gateway_port: Option<u16>,
+    cdp_port: u16,
+    selectors_path: Option<&Path>,
+) -> i32 {
     let selectors = match DomSelectors::load_optional(selectors_path) {
         Ok(s) => s,
         Err(err) => {
@@ -333,16 +452,41 @@ pub async fn run_probe_cdp(cdp_port: u16, selectors_path: Option<&Path>) -> i32 
             return 1;
         }
     };
+
+    let check_bridge_port = gateway_port.or(if cdp_port == 9222 { Some(3006) } else { None });
+    if let Some(gw_port) = check_bridge_port
+        && cdp_port == 9222
+        && let Some(st) = bridge_client_status(gw_port).await
+        && st.connected
+    {
+        return probe_via_extension_bridge(gw_port, cdp_port, &selectors, st.extension_version)
+            .await;
+    }
+
     let targets = match list_targets(cdp_port, Duration::from_secs(3)).await {
         Ok(t) => t,
         Err(err) => {
+            if let Some(gw_port) = check_bridge_port
+                && let Some(st) = bridge_client_status(gw_port).await
+                && st.connected
+            {
+                return probe_via_extension_bridge(
+                    gw_port,
+                    cdp_port,
+                    &selectors,
+                    st.extension_version,
+                )
+                .await;
+            }
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "ok": false,
+                    "transport": "none",
                     "cdp_port": cdp_port,
+                    "gateway_port": check_bridge_port,
                     "error": err.to_string(),
-                    "hint": format!("Start Chrome with: chrome.exe --remote-debugging-port={cdp_port}")
+                    "hint": format!("Load chrome-extension/ in everyday Chrome (zero-CDP mode) or start Chrome with: chrome.exe --remote-debugging-port={cdp_port}")
                 }))
                 .unwrap_or_default()
             );
@@ -372,6 +516,7 @@ pub async fn run_probe_cdp(cdp_port: u16, selectors_path: Option<&Path>) -> i32 
         "{}",
         serde_json::to_string_pretty(&json!({
             "ok": probe_error.is_none(),
+            "transport": "cdp",
             "cdp_port": cdp_port,
             "page_tabs": page_targets.len(),
             "gemini_tab_found": gemini_tab.is_some(),
@@ -382,6 +527,57 @@ pub async fn run_probe_cdp(cdp_port: u16, selectors_path: Option<&Path>) -> i32 
         .unwrap_or_default()
     );
     if probe_error.is_none() { 0 } else { 1 }
+}
+
+async fn probe_via_extension_bridge(
+    gw_port: u16,
+    cdp_port: u16,
+    selectors: &DomSelectors,
+    extension_version: Option<String>,
+) -> i32 {
+    match client_list_tabs(gw_port).await {
+        Ok(tabs) => {
+            let gemini_tab = tabs.iter().find(|t| t.url.contains("gemini.google.com"));
+            let mut probe_result: Option<PageProbe> = None;
+            let mut probe_error: Option<String> = None;
+            if let Some(tab) = gemini_tab {
+                match client_probe_page(gw_port, tab.tab_id, selectors).await {
+                    Ok(p) => probe_result = Some(p),
+                    Err(e) => probe_error = Some(e.to_string()),
+                }
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": probe_error.is_none(),
+                    "transport": "extension_bridge",
+                    "gateway_port": gw_port,
+                    "cdp_port": cdp_port,
+                    "extension_version": extension_version,
+                    "page_tabs": tabs.len(),
+                    "gemini_tab_found": gemini_tab.is_some(),
+                    "gemini_tab": gemini_tab.map(|t| json!({"id": t.id, "tab_id": t.tab_id, "title": t.title, "url": t.url})),
+                    "probe": probe_result,
+                    "error": probe_error,
+                }))
+                .unwrap_or_default()
+            );
+            if probe_error.is_none() { 0 } else { 1 }
+        }
+        Err(err) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": false,
+                    "transport": "extension_bridge",
+                    "gateway_port": gw_port,
+                    "error": err,
+                }))
+                .unwrap_or_default()
+            );
+            1
+        }
+    }
 }
 
 pub async fn run_task_status(port: u16, task_id: Option<&str>) -> i32 {
@@ -564,7 +760,7 @@ pub fn emit_error_json(err: &DelegateError) -> String {
 pub async fn run_delegate(opts: DelegateOptions) -> i32 {
     let format = opts.format;
     let max_stdout_bytes = opts.max_stdout_bytes;
-    match execute_delegate_internal(opts).await {
+    match Box::pin(execute_delegate_internal(opts)).await {
         Ok(report) => {
             emit_report(&report, format, max_stdout_bytes);
             report.exit_code
@@ -668,17 +864,7 @@ async fn execute_delegate_internal(opts: DelegateOptions) -> Result<DelegateRepo
         }
     }
 
-    let targets = list_targets(opts.cdp_port, Duration::from_secs(3))
-        .await
-        .map_err(|err| {
-            DelegateError::new(
-                DelegateErrorKind::CdpUnavailable,
-                format!(
-                    "Chrome CDP on 127.0.0.1:{} unavailable ({err}). Launch Chrome with --remote-debugging-port={}",
-                    opts.cdp_port, opts.cdp_port
-                ),
-            )
-        })?;
+    let backend = resolve_web_backend(opts.port, opts.cdp_port).await?;
 
     let mode = if opts.continue_chat {
         "continue"
@@ -716,44 +902,21 @@ async fn execute_delegate_internal(opts: DelegateOptions) -> Result<DelegateRepo
     } else {
         None
     };
-    let (target, skip_mention) = match select_or_open_tab(
-        opts.cdp_port,
-        &targets,
-        session.as_ref(),
-        opts.continue_chat,
-    )
-    .await
-    {
-        Ok(pair) => pair,
-        Err(err) => {
-            let _ = cancel_remote(opts.port, &task_id, false).await;
-            return Err(DelegateError::new(DelegateErrorKind::CdpUnavailable, err));
-        }
-    };
-    let Some(ws_url) = target.web_socket_debugger_url.as_deref() else {
-        let _ = cancel_remote(opts.port, &task_id, false).await;
-        return Err(DelegateError::new(
-            DelegateErrorKind::CdpUnavailable,
-            "selected Chrome tab has no webSocketDebuggerUrl",
-        ));
-    };
-    let cdp = match CdpClient::connect(ws_url, Duration::from_secs(5)).await {
-        Ok(c) => c,
-        Err(err) => {
-            let _ = cancel_remote(opts.port, &task_id, false).await;
-            return Err(DelegateError::new(
-                DelegateErrorKind::CdpUnavailable,
-                format!("CDP connect failed: {err}"),
-            ));
-        }
-    };
+    let (target_id, initial_url, web, skip_mention) =
+        match open_backend_session(backend, session.as_ref(), opts.continue_chat).await {
+            Ok(quad) => quad,
+            Err(err) => {
+                let _ = cancel_remote(opts.port, &task_id, false).await;
+                return Err(err);
+            }
+        };
 
     let mut baseline_replies;
-    let mut current_url = target.url.clone();
+    let mut current_url = initial_url;
     let mut web_meta = WebSessionMeta::default();
     let ready_deadline = Instant::now() + Duration::from_secs(25);
     loop {
-        if let Ok(probe) = probe_page(&cdp, &selectors).await {
+        if let Ok(probe) = web.probe_page(&selectors).await {
             if !probe.url.is_empty() {
                 current_url = probe.url.clone();
             }
@@ -824,7 +987,7 @@ async fn execute_delegate_internal(opts: DelegateOptions) -> Result<DelegateRepo
                 ));
             }
         } else {
-            match ensure_ui_mode(&cdp, &selectors, req_mode).await {
+            match web.ensure_ui_mode(&selectors, req_mode).await {
                 Ok(observed) => web_meta.ui_mode = Some(observed),
                 Err(err) => {
                     let _ = cancel_remote(opts.port, &task_id, false).await;
@@ -835,7 +998,10 @@ async fn execute_delegate_internal(opts: DelegateOptions) -> Result<DelegateRepo
     }
 
     if !opts.web_model_candidates.is_empty() {
-        match ensure_web_model_candidates(&cdp, &selectors, &opts.web_model_candidates).await {
+        match web
+            .ensure_web_model_candidates(&selectors, &opts.web_model_candidates)
+            .await
+        {
             Ok(observed) => web_meta.web_model = Some(observed),
             Err(err) => {
                 let _ = cancel_remote(opts.port, &task_id, false).await;
@@ -845,7 +1011,7 @@ async fn execute_delegate_internal(opts: DelegateOptions) -> Result<DelegateRepo
     }
 
     if opts.ui_mode.is_some() || !opts.web_model_candidates.is_empty() {
-        match probe_page(&cdp, &selectors).await {
+        match web.probe_page(&selectors).await {
             Ok(verify) => {
                 if let Some(req_mode) = opts.ui_mode.as_deref()
                     && (!opts.continue_chat || verify.ui_mode.is_some())
@@ -901,20 +1067,20 @@ async fn execute_delegate_internal(opts: DelegateOptions) -> Result<DelegateRepo
     let trigger = format!(
         "Please call gemlatch tool `get_pending_task` with task_id=\"{task_id}\" to read the full specification, complete the task using gemlatch tools (batch edits into minimal safe_patch calls with verification), and call `report_task_done` with task_id=\"{task_id}\" when finished. If report_task_done is unavailable, end your final message with a single line: GEMLATCH_DONE: {{\"status\":\"completed\",\"summary\":\"...\"}}"
     );
-    if let Err(err) = send_prompt(&cdp, &selectors, mention_to_use, &trigger).await {
+    if let Err(err) = web.send_prompt(&selectors, mention_to_use, &trigger).await {
         let _ = cancel_remote(opts.port, &task_id, false).await;
         return Err(DelegateError::new(
             DelegateErrorKind::CdpUnavailable,
             format!("failed to send trigger prompt: {err}"),
         ));
     }
-    if let Ok(probe) = probe_page(&cdp, &selectors).await
+    if let Ok(probe) = web.probe_page(&selectors).await
         && !probe.url.is_empty()
     {
         current_url = probe.url;
     }
     let mut session_state = DelegateSession {
-        target_id: target.id.clone(),
+        target_id,
         chat_url: current_url.clone(),
         mentioned_app: opts.mention.clone(),
         ui_mode: web_meta.ui_mode.clone(),
@@ -933,9 +1099,9 @@ async fn execute_delegate_internal(opts: DelegateOptions) -> Result<DelegateRepo
     }
 
     let mut auto_relays = 0u32;
-    let mut report = watchdog_loop(
+    let mut report = Box::pin(watchdog_loop(
         &opts,
-        &cdp,
+        &web,
         &selectors,
         &task_id,
         &mut last_seq,
@@ -947,7 +1113,7 @@ async fn execute_delegate_internal(opts: DelegateOptions) -> Result<DelegateRepo
         workspace_root.as_deref(),
         started,
         &mut auto_relays,
-    )
+    ))
     .await;
     if auto_relays > 0 {
         report.auto_relays = auto_relays;
@@ -1029,7 +1195,8 @@ fn maybe_update_session_chat_url(
 
 async fn refresh_final_chat_url(
     persist_session: bool,
-    cdp: &CdpClient,
+    web: &WebTabSession,
+    selectors: &DomSelectors,
     current_url: &mut String,
     workspace_root: Option<&Path>,
     session: &mut DelegateSession,
@@ -1045,22 +1212,16 @@ async fn refresh_final_chat_url(
         );
         return;
     }
-    if let Ok(Ok(val)) = tokio::time::timeout(
-        Duration::from_millis(800),
-        cdp.eval_json("location.href || ''"),
-    )
-    .await
-        && let Some(fresh_url) = val.as_str()
-        && !fresh_url.is_empty()
-        && is_specific_gemini_chat_url(fresh_url)
+    if let Some(fresh_url) = web.eval_current_url(selectors).await
+        && is_specific_gemini_chat_url(&fresh_url)
     {
-        *current_url = fresh_url.to_owned();
+        *current_url = fresh_url.clone();
         maybe_update_session_chat_url(
             persist_session,
             workspace_root,
             session,
             last_saved_url,
-            fresh_url,
+            &fresh_url,
         );
     }
 }
@@ -1068,7 +1229,7 @@ async fn refresh_final_chat_url(
 #[allow(clippy::too_many_arguments)]
 async fn watchdog_loop(
     opts: &DelegateOptions,
-    cdp: &CdpClient,
+    web: &WebTabSession,
     selectors: &DomSelectors,
     task_id: &str,
     last_seq: &mut u64,
@@ -1096,7 +1257,8 @@ async fn watchdog_loop(
         if Instant::now() >= deadline {
             refresh_final_chat_url(
                 opts.persist_session,
-                cdp,
+                web,
+                selectors,
                 &mut current_url,
                 workspace_root,
                 session,
@@ -1135,7 +1297,7 @@ async fn watchdog_loop(
             *last_seq
         );
         let wait_fut = get_json::<TaskEnvelope>(opts.port, &wait_path, Duration::from_secs(5));
-        let probe_fut = probe_page(cdp, selectors);
+        let probe_fut = web.probe_page(selectors);
 
         let (wait_res, probe_res) = tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -1153,7 +1315,8 @@ async fn watchdog_loop(
             if env.task.status.is_terminal() {
                 refresh_final_chat_url(
                     opts.persist_session,
-                    cdp,
+                    web,
+                    selectors,
                     &mut current_url,
                     workspace_root,
                     session,
@@ -1298,7 +1461,7 @@ async fn watchdog_loop(
             }
 
             if idle_samples >= 3 {
-                let reply_text = read_last_reply(cdp, selectors).await.unwrap_or_default();
+                let reply_text = web.read_last_reply(selectors).await.unwrap_or_default();
                 if parse_sentinel(&reply_text).is_none()
                     && has_relay_continue_sentinel(&reply_text)
                     && *auto_relays < opts.max_auto_relays
@@ -1313,7 +1476,8 @@ async fn watchdog_loop(
                     let relay_msg = format!(
                         "继续执行任务 {task_id}（请从上一轮断点继续，全部完成后调用 report_task_done）。"
                     );
-                    if send_prompt_quiet(cdp, selectors, &relay_msg)
+                    if web
+                        .send_prompt_quiet(selectors, &relay_msg)
                         .await
                         .unwrap_or(false)
                     {
@@ -1333,13 +1497,14 @@ async fn watchdog_loop(
                     nudge_deadline = Some(Instant::now() + Duration::from_secs(30));
                     let nudge =
                         format!("Please call report_task_done for task_id=\"{task_id}\" now.");
-                    let _ = send_prompt(cdp, selectors, None, &nudge).await;
+                    let _ = web.send_prompt(selectors, None, &nudge).await;
                     continue;
                 }
                 if nudge_deadline.is_none_or(|d| Instant::now() >= d) {
                     refresh_final_chat_url(
                         opts.persist_session,
-                        cdp,
+                        web,
+                        selectors,
                         &mut current_url,
                         workspace_root,
                         session,
@@ -1370,6 +1535,121 @@ async fn sleep_remainder(started: Instant, min_interval: Duration) {
     let elapsed = started.elapsed();
     if elapsed < min_interval {
         tokio::time::sleep(min_interval - elapsed).await;
+    }
+}
+
+async fn resolve_web_backend(port: u16, cdp_port: u16) -> Result<WebBackend, DelegateError> {
+    if cdp_port == 9222 {
+        if let Some(st) = bridge_client_status(port).await
+            && st.connected
+        {
+            return Ok(WebBackend::Extension { port });
+        }
+        if let Ok(targets) = list_targets(cdp_port, Duration::from_secs(2)).await {
+            return Ok(WebBackend::Cdp { cdp_port, targets });
+        }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        if let Some(st) = bridge_client_status(port).await
+            && st.connected
+        {
+            return Ok(WebBackend::Extension { port });
+        }
+        return Err(DelegateError::new(
+            DelegateErrorKind::CdpUnavailable,
+            format!(
+                "Neither GemLatch Chrome Extension Bridge (gateway 127.0.0.1:{port}) nor Chrome CDP (127.0.0.1:{cdp_port}) is available. Load `chrome-extension/` in everyday Chrome (`chrome://extensions`) or launch Chrome with `--remote-debugging-port={cdp_port}`."
+            ),
+        ));
+    }
+
+    match list_targets(cdp_port, Duration::from_secs(3)).await {
+        Ok(targets) => Ok(WebBackend::Cdp { cdp_port, targets }),
+        Err(err) => {
+            if let Some(st) = bridge_client_status(port).await
+                && st.connected
+            {
+                return Ok(WebBackend::Extension { port });
+            }
+            Err(DelegateError::new(
+                DelegateErrorKind::CdpUnavailable,
+                format!(
+                    "Chrome CDP on 127.0.0.1:{cdp_port} unavailable ({err}). Load `chrome-extension/` in Chrome or launch Chrome with --remote-debugging-port={cdp_port}"
+                ),
+            ))
+        }
+    }
+}
+
+async fn open_backend_session(
+    backend: WebBackend,
+    session: Option<&DelegateSession>,
+    continue_chat: bool,
+) -> Result<(String, String, WebTabSession, bool), DelegateError> {
+    match backend {
+        WebBackend::Extension { port } => {
+            if continue_chat {
+                let tabs = client_list_tabs(port)
+                    .await
+                    .map_err(|e| DelegateError::new(DelegateErrorKind::CdpUnavailable, e))?;
+                let found: Option<&BridgeTab> = session.and_then(|sess| {
+                    tabs.iter()
+                        .find(|t| t.id == sess.target_id || t.url == sess.chat_url)
+                });
+                let Some(tab) = found else {
+                    return Err(DelegateError::new(
+                        DelegateErrorKind::CdpUnavailable,
+                        "no matching previous delegate session tab found for --continue; start a fresh chat with --new-chat",
+                    ));
+                };
+                let _ = client_activate_tab(port, tab.tab_id).await;
+                Ok((
+                    tab.id.clone(),
+                    tab.url.clone(),
+                    WebTabSession::Extension {
+                        port,
+                        tab_id: tab.tab_id,
+                    },
+                    true,
+                ))
+            } else {
+                let tab = client_open_tab(port, GEMINI_APP_URL).await.map_err(|e| {
+                    DelegateError::new(
+                        DelegateErrorKind::CdpUnavailable,
+                        format!("failed to open Gemini tab via Extension Bridge: {e}"),
+                    )
+                })?;
+                Ok((
+                    tab.id,
+                    tab.url,
+                    WebTabSession::Extension {
+                        port,
+                        tab_id: tab.tab_id,
+                    },
+                    false,
+                ))
+            }
+        }
+        WebBackend::Cdp { cdp_port, targets } => {
+            let (target, skip_mention) =
+                select_or_open_tab(cdp_port, &targets, session, continue_chat)
+                    .await
+                    .map_err(|e| DelegateError::new(DelegateErrorKind::CdpUnavailable, e))?;
+            let Some(ws_url) = target.web_socket_debugger_url.as_deref() else {
+                return Err(DelegateError::new(
+                    DelegateErrorKind::CdpUnavailable,
+                    "selected Chrome tab has no webSocketDebuggerUrl",
+                ));
+            };
+            let cdp = CdpClient::connect(ws_url, Duration::from_secs(5))
+                .await
+                .map_err(|err| {
+                    DelegateError::new(
+                        DelegateErrorKind::CdpUnavailable,
+                        format!("CDP connect failed: {err}"),
+                    )
+                })?;
+            Ok((target.id, target.url, WebTabSession::Cdp(cdp), skip_mention))
+        }
     }
 }
 
@@ -2772,7 +3052,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         };
 
         let item_started = Instant::now();
-        match execute_delegate_internal(item_opts).await {
+        match Box::pin(execute_delegate_internal(item_opts)).await {
             Ok(rep) => {
                 let code = rep.exit_code;
                 let reason = rep.exit_reason.clone();
