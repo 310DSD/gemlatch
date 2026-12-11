@@ -1263,6 +1263,7 @@ fn app(
                     "threshold": snap.threshold,
                     "auto_relay": snap.auto_relay,
                     "max_auto_relays": snap.max_auto_relays,
+                    "in_flight": snap.in_flight,
                     "calls_in_turn": snap.calls_in_turn,
                     "consecutive_relays": snap.consecutive_relays,
                     "total_auto_relays": snap.total_auto_relays,

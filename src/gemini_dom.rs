@@ -160,6 +160,21 @@ pub struct SentinelDone {
 
 pub const RELAY_CONTINUE_SENTINEL: &str = "GEMLATCH_RELAY: CONTINUE";
 
+fn is_relay_continue_line(trimmed: &str) -> bool {
+    let stripped = trimmed
+        .trim_start_matches(['*', '`', '_', '~', '>', '-', '+', '[', '(', ' ', '\t'])
+        .trim_end_matches([
+            '*', '`', '_', '~', ']', ')', '.', '。', '!', '！', ';', '；', ' ', '\t',
+        ]);
+    let Some((lhs, rhs)) = stripped
+        .split_once(':')
+        .or_else(|| stripped.split_once('：'))
+    else {
+        return false;
+    };
+    lhs.trim().eq_ignore_ascii_case("GEMLATCH_RELAY") && rhs.trim().eq_ignore_ascii_case("CONTINUE")
+}
+
 pub fn has_relay_continue_sentinel(reply_text: &str) -> bool {
     const UI_ICON_NOISE: &[&str] = &[
         "content_copy",
@@ -175,6 +190,20 @@ pub fn has_relay_continue_sentinel(reply_text: &str) -> bool {
         "spark",
         "expand_more",
         "expand_less",
+        "copy",
+        "regenerate",
+        "sources",
+        "show drafts",
+        "复制",
+        "分享",
+        "重试",
+        "重新生成",
+        "更多",
+        "朗读",
+        "编辑",
+        "显示思路",
+        "隐藏思路",
+        "来源",
     ];
     let mut fence: Option<&str> = None;
     let mut matched = false;
@@ -198,7 +227,7 @@ pub fn has_relay_continue_sentinel(reply_text: &str) -> bool {
         if cleaned.is_empty() {
             continue;
         }
-        if cleaned.eq_ignore_ascii_case(RELAY_CONTINUE_SENTINEL) {
+        if is_relay_continue_line(trimmed) {
             matched = true;
         } else if !UI_ICON_NOISE
             .iter()
@@ -242,7 +271,43 @@ const VISIBILITY_HELPER: &str = r#"const isVis = (el) => {
     if (!el) return false;
     const r = el.getBoundingClientRect();
     const s = getComputedStyle(el);
-    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0';
+};"#;
+
+const CLEAN_REPLY_HELPER: &str = r#"const THOUGHT_SEL = 'model-thoughts,thought-view,.model-thoughts,.thought-container,[data-test-id*="thought"]';
+const TRAILING_SEL = 'followup-component,follow-up,.followup-container,elicitations-group,suggestion-chip,.suggestion-chips,sources-carousel,citation-list,[data-test-id*="followup"],[data-test-id*="elicitation"],[data-test-id*="suggestion"]';
+const EXCLUDE_REPLY_SEL = `${THOUGHT_SEL},${TRAILING_SEL}`;
+const NON_CHAT_SEL = 'bard-sidenav,side-navigation-content,user-query';
+const readCleanNodeText = (root) => {
+    if (!root) return '';
+    const nested = root.querySelectorAll ? root.querySelectorAll(EXCLUDE_REPLY_SEL) : [];
+    if (!nested || !nested.length) return (root.innerText || '').trim();
+    const clone = root.cloneNode(true);
+    for (const bad of clone.querySelectorAll(EXCLUDE_REPLY_SEL)) bad.remove();
+    for (const br of clone.querySelectorAll('br')) br.replaceWith('\n');
+    for (const blk of clone.querySelectorAll('p,div,li,pre,h1,h2,h3,h4,h5,h6,tr,blockquote,section,article,hr')) {
+        blk.prepend('\n');
+        blk.append('\n');
+    }
+    return (clone.textContent || '').replace(/\n{3,}/g, '\n\n').trim();
+};
+const extractCleanReply = (replyNode) => {
+    if (!replyNode) return '';
+    const md = Array.from(replyNode.querySelectorAll('message-content .markdown, .model-response-text .markdown, .markdown'))
+        .filter(el => !el.closest(THOUGHT_SEL) && !el.closest(TRAILING_SEL) && isVis(el));
+    if (md.length > 0) {
+        const top = md.filter(el => !md.some(o => o !== el && o.contains(el)));
+        const parts = top.map(readCleanNodeText).filter(Boolean);
+        if (parts.length > 0) return parts.join('\n');
+    }
+    const msg = Array.from(replyNode.querySelectorAll('message-content'))
+        .filter(el => !el.closest(THOUGHT_SEL) && !el.closest(TRAILING_SEL) && isVis(el));
+    if (msg.length > 0) {
+        const parts = msg.map(readCleanNodeText).filter(Boolean);
+        if (parts.length > 0) return parts.join('\n');
+    }
+    if (!replyNode.closest(THOUGHT_SEL) && isVis(replyNode)) return readCleanNodeText(replyNode);
+    return '';
 };"#;
 
 pub async fn probe_page(cdp: &CdpClient, selectors: &DomSelectors) -> Result<PageProbe, DomError> {
@@ -250,6 +315,7 @@ pub async fn probe_page(cdp: &CdpClient, selectors: &DomSelectors) -> Result<Pag
     let script = format!(
         r#"(() => {{
             {VISIBILITY_HELPER}
+            {CLEAN_REPLY_HELPER}
             const sel = {sel_json};
             const firstVis = (list) => {{
                 for (const q of list || []) {{
@@ -257,9 +323,18 @@ pub async fn probe_page(cdp: &CdpClient, selectors: &DomSelectors) -> Result<Pag
                 }}
                 return null;
             }};
-            const allVis = (list) => {{
+            const firstVisInChat = (list) => {{
                 for (const q of list || []) {{
-                    const nodes = Array.from(document.querySelectorAll(q)).filter(isVis);
+                    for (const n of document.querySelectorAll(q)) {{
+                        if (isVis(n) && !n.closest(NON_CHAT_SEL)) return n;
+                    }}
+                }}
+                return null;
+            }};
+            const allVisReplies = (list) => {{
+                for (const q of list || []) {{
+                    const nodes = Array.from(document.querySelectorAll(q))
+                        .filter(n => isVis(n) && !n.closest(THOUGHT_SEL));
                     if (nodes.length > 0) return nodes;
                 }}
                 return [];
@@ -267,25 +342,32 @@ pub async fn probe_page(cdp: &CdpClient, selectors: &DomSelectors) -> Result<Pag
             const url = location.href || '';
             const lowerUrl = url.toLowerCase();
             const loginRedirect = lowerUrl.includes('accounts.google.com') || lowerUrl.includes('servicelogin');
-            const hasCaptchaFrame = !!document.querySelector('iframe[src*="recaptcha"],iframe[src*="hcaptcha"],iframe[src*="challenges.cloudflare.com"]');
+            const hasCaptchaFrame = Array.from(document.querySelectorAll('iframe[src*="recaptcha"],iframe[src*="hcaptcha"],iframe[src*="challenges.cloudflare.com"]')).some(f => {{
+                if (!isVis(f) || f.closest('.grecaptcha-badge')) return false;
+                const src = (f.getAttribute('src') || '').toLowerCase();
+                if (src.includes('/anchor')) return false;
+                const r = f.getBoundingClientRect();
+                return r.width >= 120 && r.height >= 120;
+            }});
             const isSorryUrl = lowerUrl.includes('/sorry/');
             const alertNodes = Array.from(document.querySelectorAll('[role="alert"],[role="dialog"],snack-bar-container,.captcha-container'))
                 .filter(n => isVis(n) && !n.closest('model-response,message-content,user-query'));
             const alertText = alertNodes.map(n => (n.innerText || '').toLowerCase()).join(' ');
             const captcha = isSorryUrl || hasCaptchaFrame || alertText.includes('unusual traffic') || alertText.includes('verify you are human') || alertText.includes('too many requests') || alertText.includes('rate limit') || alertText.includes('请求过于频繁') || alertText.includes('人机验证');
             const input = firstVis(sel.input);
-            const sendBtn = firstVis(sel.send_button);
-            const sendEnabled = !!(sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true');
-            const stopBtn = firstVis(sel.stop_button);
-            let approvalVisible = !!firstVis(sel.approval_button);
+            const sendBtn = firstVisInChat(sel.send_button);
+            const sendEnabled = !!(sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true' && !sendBtn.classList.contains('stop'));
+            const stopBtn = firstVisInChat(sel.stop_button);
+            let approvalVisible = !!firstVisInChat(['button[data-test-id*="allow"]']);
             if (!approvalVisible) {{
-                const buttons = Array.from(document.querySelectorAll('button')).filter(isVis);
-                const hasAllow = buttons.some(b => /^(allow|allow once|always allow|允许|仅允许这一次|始终允许)$/i.test((b.innerText || '').trim()));
-                const hasDeny = buttons.some(b => /^(deny|decline|reject|拒绝|不允许)$/i.test((b.innerText || '').trim()));
+                const buttons = Array.from(document.querySelectorAll('button')).filter(b => isVis(b) && !b.closest(NON_CHAT_SEL));
+                const hasAllow = buttons.some(b => /^(allow|allow once|always allow|允许|仅允许这一次|始终允许)$/i.test((b.innerText || '').trim()))
+                    || !!firstVisInChat(sel.approval_button);
+                const hasDeny = buttons.some(b => /^(deny|decline|reject|cancel|拒绝|不允许|取消)$/i.test((b.innerText || '').trim()));
                 approvalVisible = hasAllow && hasDeny;
             }}
-            const replies = allVis(sel.assistant_message);
-            const lastText = replies.length > 0 ? (replies[replies.length - 1].innerText || '').trim() : '';
+            const replies = allVisReplies(sel.assistant_message);
+            const lastText = replies.length > 0 ? extractCleanReply(replies[replies.length - 1]) : '';
             let uiMode = null;
             for (const q of sel.mode_button || []) {{
                 for (const b of document.querySelectorAll(q)) {{
@@ -341,9 +423,11 @@ pub async fn read_last_reply(
     let script = format!(
         r#"(() => {{
             {VISIBILITY_HELPER}
+            {CLEAN_REPLY_HELPER}
             for (const q of {sel_json}) {{
-                const nodes = Array.from(document.querySelectorAll(q)).filter(isVis);
-                if (nodes.length > 0) return (nodes[nodes.length - 1].innerText || '').trim();
+                const nodes = Array.from(document.querySelectorAll(q))
+                    .filter(n => isVis(n) && !n.closest(THOUGHT_SEL));
+                if (nodes.length > 0) return extractCleanReply(nodes[nodes.length - 1]);
             }}
             return '';
         }})()"#
@@ -516,7 +600,7 @@ async fn click_send_button(cdp: &CdpClient, selectors: &DomSelectors) -> Result<
             {VISIBILITY_HELPER}
             for (const q of {sel_json}) {{
                 for (const btn of document.querySelectorAll(q)) {{
-                    if (isVis(btn) && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {{
+                    if (isVis(btn) && !btn.closest('bard-sidenav,side-navigation-content,user-query') && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true' && !btn.classList.contains('stop')) {{
                         btn.click();
                         return true;
                     }}
@@ -952,11 +1036,20 @@ mod tests {
         assert!(has_relay_continue_sentinel(
             "Checkpoint saved.\n`GEMLATCH_RELAY: CONTINUE`\n"
         ));
+        assert!(has_relay_continue_sentinel(
+            "Checkpoint saved.\n- **GEMLATCH_RELAY: CONTINUE**.\n复制\n分享"
+        ));
+        assert!(has_relay_continue_sentinel(
+            "Checkpoint saved.\n[GEMLATCH_RELAY：CONTINUE]。\n"
+        ));
         assert!(!has_relay_continue_sentinel(
             "Example:\n```\nGEMLATCH_RELAY: CONTINUE\n```"
         ));
         assert!(!has_relay_continue_sentinel(
             "Do NOT output GEMLATCH_RELAY: CONTINUE when finished."
+        ));
+        assert!(!has_relay_continue_sentinel(
+            "Note: GEMLATCH_RELAY: CONTINUE"
         ));
         assert!(!has_relay_continue_sentinel(
             "GEMLATCH_RELAY: CONTINUE\nActually everything is already complete."

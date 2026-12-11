@@ -20,10 +20,10 @@ pub const DEFAULT_MAX_AUTO_RELAYS: u32 = 5;
 pub const DEFAULT_CDP_PORT: u16 = 9222;
 pub const DEFAULT_CONTINUE_PROMPT: &str = "继续";
 
-const IDLE_TURN_RESET: Duration = Duration::from_secs(90);
+const IDLE_TURN_RESET: Duration = Duration::from_secs(300);
 const POST_HINT_TURN_RESET: Duration = Duration::from_secs(6);
-const RELAY_STREAK_RESET: Duration = Duration::from_secs(300);
-const ARMED_WINDOW_DURATION: Duration = Duration::from_secs(180);
+const RELAY_STREAK_RESET: Duration = Duration::from_secs(900);
+const ARMED_WINDOW_DURATION: Duration = Duration::from_secs(300);
 
 pub type ActiveDelegateCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
@@ -654,7 +654,7 @@ mod tests {
     }
 
     #[test]
-    fn slow_thinking_gap_under_90s_preserves_turn_count_while_idle_gaps_reset_cleanly() {
+    fn slow_thinking_gap_under_300s_preserves_turn_count_while_idle_gaps_reset_cleanly() {
         let tracker = TurnQuotaTracker::new(RelayOptions {
             threshold: 4,
             auto_relay: true,
@@ -669,26 +669,27 @@ mod tests {
         let _ = g1.finish_and_decorate("ok".into(), false, None);
         assert_eq!(tracker.snapshot().calls_in_turn, 1);
 
-        // Simulate a 65s Thinking pause mid-turn (< 90s IDLE_TURN_RESET): count must NOT reset.
+        // Simulate a 240s deep Thinking + multi-file codegen pause mid-turn (< 300s IDLE_TURN_RESET):
+        // turn count must NOT reset.
         tracker.state.lock().unwrap().last_finished_at =
-            Some(Instant::now() - Duration::from_secs(65));
+            Some(Instant::now() - Duration::from_secs(240));
         let g2 = tracker.begin_call("code_search");
         let _ = g2.finish_and_decorate("ok".into(), false, None);
         assert_eq!(tracker.snapshot().calls_in_turn, 2);
         assert_eq!(tracker.snapshot().consecutive_relays, 1);
 
-        // Simulate a 95s idle gap (>= 90s IDLE_TURN_RESET, < 300s RELAY_STREAK_RESET):
+        // Simulate a 310s idle gap (>= 300s IDLE_TURN_RESET, < 900s RELAY_STREAK_RESET):
         // turn count resets to 1, while relay streak stays intact.
         tracker.state.lock().unwrap().last_finished_at =
-            Some(Instant::now() - Duration::from_secs(95));
+            Some(Instant::now() - Duration::from_secs(310));
         let g3 = tracker.begin_call("find_files");
         let _ = g3.finish_and_decorate("ok".into(), false, None);
         assert_eq!(tracker.snapshot().calls_in_turn, 1);
         assert_eq!(tracker.snapshot().consecutive_relays, 1);
 
-        // Simulate a 305s idle gap (>= 300s RELAY_STREAK_RESET): both turn count and streak reset.
+        // Simulate a 905s idle gap (>= 900s RELAY_STREAK_RESET): both turn count and streak reset.
         tracker.state.lock().unwrap().last_finished_at =
-            Some(Instant::now() - Duration::from_secs(305));
+            Some(Instant::now() - Duration::from_secs(905));
         let g4 = tracker.begin_call("find_files");
         let _ = g4.finish_and_decorate("ok".into(), false, None);
         assert_eq!(tracker.snapshot().calls_in_turn, 1);

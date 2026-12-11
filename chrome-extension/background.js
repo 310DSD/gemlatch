@@ -16,6 +16,7 @@ const DEFAULT_CONFIG = {
 let bridgeLoopRunning = false;
 let pollAbortController = null;
 let bridgeConnected = false;
+const scheduledTabWakes = new Map();
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -121,6 +122,20 @@ async function executeBridgeAction(action, params) {
         status: t.status || ''
       }));
     return { tabs };
+  }
+
+  if (action === 'reinject_tabs') {
+    await injectOpenGeminiTabs();
+    return { ok: true, version: EXTENSION_VERSION };
+  }
+
+  if (action === 'reload_extension') {
+    setTimeout(() => {
+      try {
+        chrome.runtime.reload();
+      } catch (_) {}
+    }, 120);
+    return { ok: true, version: EXTENSION_VERSION };
   }
 
   if (action === 'open_tab') {
@@ -305,9 +320,25 @@ chrome.runtime.onStartup.addListener(async () => {
   void ensureBridgeLoop();
 });
 
+async function wakeOpenGeminiTabs() {
+  try {
+    const cfg = await getStoredConfig();
+    if (!cfg.enabled) return;
+    const tabs = await chrome.tabs.query({ url: 'https://gemini.google.com/*' });
+    for (const tab of tabs) {
+      if (tab && Number.isInteger(tab.id) && tab.status === 'complete') {
+        try {
+          await sendToContentWithAutoInject(tab.id, { type: 'GEMLATCH_WAKE_TICK' });
+        } catch (_) {}
+      }
+    }
+  } catch (_) {}
+}
+
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm && alarm.name === KEEPALIVE_ALARM) {
     void ensureBridgeLoop();
+    void wakeOpenGeminiTabs();
   }
 });
 
@@ -329,6 +360,32 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'GEMLATCH_SW_PING') {
     void ensureBridgeLoop();
     sendResponse({ ok: true, bridgeConnected });
+    return false;
+  }
+
+  if (msg.type === 'GEMLATCH_SW_SLEEP') {
+    const ms = Math.min(15000, Math.max(0, Number(msg.ms) || 0));
+    setTimeout(() => {
+      try {
+        sendResponse({ ok: true });
+      } catch (_) {}
+    }, ms);
+    return true;
+  }
+
+  if (msg.type === 'GEMLATCH_SCHEDULE_TICK' && sender.tab && sender.tab.id != null) {
+    const tabId = sender.tab.id;
+    const delayMs = Math.min(15000, Math.max(80, Number(msg.delayMs) || 1000));
+    const prev = scheduledTabWakes.get(tabId);
+    if (prev) clearTimeout(prev);
+    const timer = setTimeout(async () => {
+      scheduledTabWakes.delete(tabId);
+      try {
+        await chrome.tabs.sendMessage(tabId, { type: 'GEMLATCH_WAKE_TICK' });
+      } catch (_) {}
+    }, delayMs);
+    scheduledTabWakes.set(tabId, timer);
+    sendResponse({ ok: true });
     return false;
   }
 
